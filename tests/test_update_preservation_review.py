@@ -98,7 +98,9 @@ class GuardReview(unittest.TestCase):
     def test_selected_release_does_not_reapply_old_ccc_configuration_migration(self):
         root=Path(__file__).resolve().parents[1]
         manifest=json.loads((root/'FIELD-LAB-RELEASE.json').read_text())
-        self.assertEqual(manifest['tag'],'v0.1.0-alpha.11')
+        tag=manifest['tag']
+        self.assertIn(f'/tree/{tag}/.agents/skills/field-lab',(root/'README.md').read_text())
+        self.assertTrue((root/manifest['release_notes']).read_text().startswith(f'# {tag} '))
         migrations=manifest['workflow_migrations'];self.assertTrue(migrations)
         self.assertNotIn('ccc-date-filter-v1',[item['id'] for item in migrations])
         for item in migrations:self.assertTrue((root/item['procedure']).is_file())
