@@ -2,6 +2,12 @@
 
 Read the entries after the installed version through the selected target before updating. Version boundaries below were checked against Git commits, remote tag targets and published GitHub release metadata; dates for published releases use America/Los_Angeles. A withdrawn draft is not an install target. Detailed historical documents may describe development evidence rather than recipient-machine acceptance.
 
+## v0.1.0-alpha.12 — 2026-12-03
+
+- Routine ingest and indexing use the configured mounted volume name and check that the shoot folder is on that mount. The AI Indexer gives a next step when the drive or shoot folder is unavailable and retries automatically. Existing queue IDs and explicit setup, cutover and CCC checks retain their current format and behavior.
+
+- **Adoption/update impact:** Keep the configured ingest volume name, queue, models, and CCC setup. The manifest retains the preservation procedure. No new weights, data migration, or reindex are required from alpha.11. See [alpha.12 notes](docs/RELEASE-v0.1.0-alpha.12.md).
+
 ## v0.1.0-alpha.11 — 2026-11-15
 
 - Adds explicit recoverable cutover between UUID-owned ingest primaries, separate CCC task sets/date-assignment ledgers per primary, retained old-drive pairs, and the [cutover skill/procedure](docs/MULTI-PRIMARY.md). Desktop Backup follows the accepted active primary; selecting or backing up an older primary does not repoint it.

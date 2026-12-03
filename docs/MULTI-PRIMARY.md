@@ -78,7 +78,7 @@ Connect its registered source and paired backup disk. The multi-volume library l
 
 The equivalent command is `backup-shortcut --home APPLICATION_HOME run --primary OLD_PRIMARY_ID --set-label OLD_SET_LABEL`. It validates source/destination UUIDs, physical independence and registered task existence before invoking CCC. It cannot independently detect that someone manually changed that existing task's endpoints: inspect actual CCC settings/Preview again after such changes.
 
-For a changed inactive mount path, `primary --home APPLICATION_HOME refresh-mount --primary OLD_PRIMARY_ID --volume ACTUAL_MOUNT` verifies UUID and marks its tasks for source-path review. Reconfigure/read back those dedicated tasks through supported CCC UI and re-register before running. Active-primary root changes require coordinated reconciliation; they are rejected by this helper. A same-named wrong disk is never accepted.
+For a changed inactive mount path, `primary --home APPLICATION_HOME refresh-mount --primary OLD_PRIMARY_ID --volume ACTUAL_MOUNT` verifies UUID and marks its tasks for source-path review. Reconfigure/read back those dedicated tasks through supported CCC UI and re-register before running. Active-primary root changes require coordinated reconciliation; they are rejected by this helper. This explicit mount refresh checks the UUID. Routine ingest and indexing use the configured mount name, so give each ingest drive a unique name.
 
 Manual Finder reorganization is allowed but affects CCC membership and file identity. Reconcile renamed/moved dates/card folders and review both current and closed filters; no automatic coverage guarantee follows a reorganization. Never remove originals or old copies to make a plan pass.
 

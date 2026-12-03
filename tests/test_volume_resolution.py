@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
-from ditnotes.ingest_events import mac_volume_info
+from ditnotes.ingest_events import IngestDriveUnavailable, mac_volume_info, mounted_ingest_drive, validate_event
 
 class VolumeResolution(unittest.TestCase):
     def setUp(self):
@@ -63,3 +63,41 @@ class VolumeResolution(unittest.TestCase):
             with self.assertRaises(RuntimeError):mac_volume_info(self.nested)
 
 if __name__=='__main__':unittest.main()
+
+
+class NamedIngestMount(unittest.TestCase):
+    def test_unmounted_directory_is_not_a_drive(self):
+        mount = Path('/Volumes/Field Lab fixture')
+        with patch.object(Path,'is_dir',return_value=True), patch.object(Path,'is_symlink',return_value=False), patch.object(Path,'stat',return_value=os.stat(mount.anchor)):
+            with self.assertRaisesRegex(IngestDriveUnavailable,'Connect Field Lab fixture'):
+                mounted_ingest_drive(mount)
+
+    def test_mounted_drive_uses_filesystem_without_diskutil(self):
+        mount = Path('/Volumes/Field Lab fixture')
+        from types import SimpleNamespace
+        def device(path):
+            return SimpleNamespace(st_dev=100 if path == mount else 1)
+        with patch.object(Path,'is_dir',return_value=True), patch.object(Path,'is_symlink',return_value=False), patch.object(Path,'stat',autospec=True,side_effect=device), patch('ditnotes.ingest_events.subprocess.run') as diskutil:
+            self.assertEqual(mounted_ingest_drive(mount),100)
+            diskutil.assert_not_called()
+
+    def test_routine_event_preserves_job_id_and_full_verification(self):
+        with tempfile.TemporaryDirectory() as folder:
+            mount = Path(folder).resolve()
+            root = mount/'shoot'
+            card = root/'card'
+            card.mkdir(parents=True)
+            config = {'volume_mount':str(mount),'ingest_root':str(root),'volume_uuid':'ORIGINAL'}
+            event = {'FileCopyCompleted_'+k:v for k,v in {
+                'state':'Success','verification_mode':'Source & Destination','startedAt':'20261201183900',
+                'sourcePaths':['/Volumes/Card'],'destinationPath':str(card)
+            }.items()}
+            original=validate_event(event,config,lambda _: {'MountPoint':str(mount),'VolumeUUID':'ORIGINAL'})
+            with patch('ditnotes.ingest_events.check_ingest_folder') as check, patch('ditnotes.ingest_events.subprocess.run') as diskutil:
+                current=validate_event(event,config)
+                self.assertEqual(current['job_id'],original['job_id'])
+                event['FileCopyCompleted_verification_mode']='Source'
+                with self.assertRaisesRegex(ValueError,'full_source_destination_verification_required'):
+                    validate_event(event,config)
+                check.assert_called_once_with(config)
+                diskutil.assert_not_called()

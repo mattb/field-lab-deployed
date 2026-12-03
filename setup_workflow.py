@@ -48,7 +48,7 @@ def main():
     if platform.machine()!='arm64':raise RuntimeError('This bundle requires an Apple Silicon Mac')
     mac_major=int(subprocess.check_output(['/usr/bin/sw_vers','-productVersion'],text=True).split('.')[0])
     if mac_major<27:raise RuntimeError('This bundled FFmpeg/native build currently requires macOS27 or newer')
-    c=config();verify_volume(c)
+    c=config();verify_volume(c, check_identity=True)
     app=Path('/Applications/OffShoot.app')
     if not app.exists():raise RuntimeError('Install and activate OffShoot Pro first, then run Setup again')
     info=plistlib.loads((app/'Contents/Info.plist').read_bytes())

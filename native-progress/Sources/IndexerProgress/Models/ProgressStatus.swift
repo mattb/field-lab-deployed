@@ -19,9 +19,10 @@ struct ProgressStatus: Decodable {
         guard let total, let completed, let failed else { return nil }
         return max(0, total - completed - failed)
     }
-    var code: String { stage ?? phase ?? "waiting" }
+    var code: String { phase == "error" ? "error" : stage ?? phase ?? "waiting" }
     var label: String {
         switch code {
+        case "waiting_for_drive": return "Waiting for the ingest drive"
         case "waiting_for_project": return "Waiting for project"
         case "warming": return "Preparing models"
         case "faces": return "Finding faces"

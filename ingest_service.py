@@ -9,7 +9,7 @@ os.environ.update(PATH=str(ROOT/'bin')+':/usr/bin:/bin:/usr/sbin:/sbin',HF_HUB_O
 from ditnotes.atomic import atomic_json,fsync_dir
 from ditnotes.project_retry import retry_project,is_project_busy
 from ditnotes.native_progress import ProgressState,open_progress
-from ditnotes.ingest_events import enqueue,validate_event,mac_volume_info,RejectedEvent
+from ditnotes.ingest_events import enqueue,validate_event,mac_volume_info,RejectedEvent,IngestDriveUnavailable,check_ingest_folder
 
 def config():
     c=json.loads((ROOT/'config.json').read_text())
@@ -19,7 +19,8 @@ def config():
     c.update(volume_mount=str(mount),ingest_root=str(project),queue_db=str(ROOT/'runtime/queue.sqlite3'))
     return c
 
-def verify_volume(c):
+def verify_volume(c, *, check_identity=False):
+    if not check_identity:return check_ingest_folder(c)
     mount=Path(c['volume_mount'])
     if not mount.is_dir():raise RuntimeError('Configured ingest volume is not mounted')
     info=mac_volume_info(mount)
@@ -44,14 +45,13 @@ def ingest_event(event):
         from ditnotes.primary_routing import rebase_event,read_registry
         if read_registry(ROOT,c) is not None:event=rebase_event(c,event)
         job,added=enqueue(event,c);return {'status':'queued' if added else 'duplicate','job_id':job['job_id']}
-    except (CutoverPending,OfflinePrimary) as e:return {'status':'deferred','reason':str(e)}
+    except (CutoverPending,OfflinePrimary,IngestDriveUnavailable) as e:return {'status':'deferred','reason':str(e)}
     except (RejectedEvent,UnknownPrimary) as e:return {'status':'ignored','reason':str(e)}
 
 def start(cutover_intent=None):
     c=config()
     from ditnotes.primary_routing import ensure_not_cutting_over
-    registry=ensure_not_cutting_over(ROOT,c,cutover_intent)
-    if registry is None:verify_volume(c)
+    ensure_not_cutting_over(ROOT,c,cutover_intent)
     (ROOT/'runtime').mkdir(exist_ok=True)
     open_progress(ROOT,c['port'],ingest_root=c['ingest_root'])
     with (ROOT/'runtime/service.lock').open('a+') as lock:
@@ -124,6 +124,7 @@ class Controller:
                 job=validate_event(event_for_payload(json.loads(row['payload']),self.c),self.c)
                 scopes.append(Path(job['destination']));valid_ids.add(row['job_id'])
             except Exception as e:
+                verify_volume(self.c)
                 with connect(self.c) as db:db.execute("UPDATE jobs SET state='error',last_error=? WHERE job_id=?",(str(e),row['job_id']))
         if scopes:
             result=self.project_call(lambda:reconcile(self.project,input_paths=scopes,models_root=ROOT/'models'))
@@ -173,19 +174,11 @@ class Controller:
         if library is not None:library.refresh()
     def claim_pending(self):
         from ditnotes.primary_routing import for_payload,OfflinePrimary,UnknownPrimary
-        # Never hold the queue write lock while diskutil waits on absent volumes.
         with connect(self.c) as db:
             rows=db.execute("SELECT * FROM jobs WHERE state='pending' ORDER BY enqueued_at").fetchall()
-        probes={};deferred=[]
-        def probe(path):
-            key=str(Path(path))
-            if key not in probes:
-                try:probes[key]=mac_volume_info(path)
-                except Exception as error:probes[key]=error
-            if isinstance(probes[key],Exception):raise probes[key]
-            return probes[key]
+        deferred=[]
         for row in rows:
-            try:candidate=for_payload(ROOT,self.c,json.loads(row['payload']),probe=probe)
+            try:candidate=for_payload(ROOT,self.c,json.loads(row['payload']))
             except OfflinePrimary:
                 deferred.append(row['job_id']);continue
             except UnknownPrimary as exc:
@@ -204,9 +197,19 @@ class Controller:
         self.publish('waiting_for_project',self.native_progress.snapshot().get('current'))
     def project_call(self,call):
         return retry_project(call,stop_event=self.stop,on_wait=self.waiting_for_project)
+    def waiting_for_drive(self, error):
+        self.native_progress.update(stage="waiting_for_drive",current=None)
+        self.publish("waiting_for_drive",error=str(error))
     def reconcile_until_ready(self):
         while not self.stop.is_set():
-            try:self.reconcile();return
+            try:
+                from ditnotes.primary_routing import read_registry
+                if read_registry(ROOT,self.c) is None:verify_volume(self.c)
+                self.reconcile()
+                return
+            except IngestDriveUnavailable as error:
+                self.waiting_for_drive(error)
+                self.stop.wait(2)
             except Exception as error:
                 if not is_project_busy(error):raise
                 self.waiting_for_project();self.stop.wait(1)
@@ -245,13 +248,32 @@ class Controller:
             # Representative model forwards run in background while reconciliation proceeds.
             last_receipt_scan=0.0
             while not self.stop.is_set():
+                drive_error=None
+                try:verify_volume(self.c)
+                except IngestDriveUnavailable as error:drive_error=error
+                if drive_error is None and self.phase == 'waiting_for_drive':
+                    self.reconcile_until_ready()
+                    self.native_progress.update(stage='idle',current=None)
+                    self.publish('ready',error=self.error)
+                from ditnotes.primary_routing import read_registry
+                if drive_error is not None and read_registry(ROOT,self.c) is None:
+                    self.waiting_for_drive(drive_error)
+                    self.stop.wait(2)
+                    continue
                 if time.monotonic()-last_receipt_scan>5:
-                    self.recover_receipts();last_receipt_scan=time.monotonic()
+                    try:self.recover_receipts()
+                    except IngestDriveUnavailable as error:
+                        self.waiting_for_drive(error)
+                        continue
+                    last_receipt_scan=time.monotonic()
                 request=ROOT/'runtime/reconcile.request'
                 if request.exists():
                     self.publish('starting');self.reconcile_until_ready();request.unlink();fsync_dir(request.parent);self.publish('ready',error=self.error)
                 row,job_config=self.claim_pending()
-                if not row:self.stop.wait(1);continue
+                if not row:
+                    if drive_error is not None:self.waiting_for_drive(drive_error)
+                    self.stop.wait(1)
+                    continue
                 awake=None
                 original_c,original_project=self.c,self.project
                 self.c=job_config;self.project=Path(job_config['ingest_root'])
@@ -290,12 +312,21 @@ class Controller:
                     raise
                 except Exception as e:
                     from ditnotes.primary_routing import OfflinePrimary
-                    from ditnotes.primary_routing import read_registry,available
-                    if isinstance(e,OfflinePrimary) or (read_registry(ROOT,self.c) is not None and not available(self.c)):
-                        self.requeue(row['job_id']);self.publish('ready',error=str(e));self.stop.wait(1);continue
+                    drive_error = None
+                    try:verify_volume(self.c)
+                    except IngestDriveUnavailable as error:drive_error = error
+                    if isinstance(e,(OfflinePrimary,IngestDriveUnavailable)) or drive_error is not None:
+                        self.requeue(row['job_id'])
+                        if job_config['ingest_root'] == original_c['ingest_root'] and drive_error is not None:
+                            self.waiting_for_drive(drive_error)
+                        else:
+                            self.native_progress.update(stage='idle',current=None)
+                            self.publish('ready')
+                        continue
                     if is_project_busy(e):
                         self.requeue(row['job_id']);self.waiting_for_project();self.stop.wait(1)
                         continue
+                    print(f'Indexing failed for {row["job_id"]}: {e!r}',file=sys.stderr,flush=True)
                     with connect(self.c) as db:db.execute("UPDATE jobs SET state='error',last_error=? WHERE job_id=?",(str(e),row['job_id']))
                     self.native_progress.update(stage='failed',current=self.native_progress.snapshot().get('current'))
                     self.publish('error',error=str(e))
@@ -303,7 +334,9 @@ class Controller:
                     self.c,self.project=original_c,original_project
                     if awake:awake.terminate();awake.wait(timeout=2)
         except BaseException as e:
-            if not self.stop.is_set():self.publish('error',error=str(e))
+            if not self.stop.is_set():
+                print(f'AI Indexer stopped: {e!r}',file=sys.stderr,flush=True)
+                self.publish('error',error=str(e))
         finally:
             warmer.shutdown(wait=True,cancel_futures=True)
             self.engine.close()
@@ -311,11 +344,8 @@ class Controller:
 def run(cutover_intent=None):
     from ditnotes.server import create_server
     c=config()
-    from ditnotes.primary_routing import ensure_not_cutting_over,available
-    registry=ensure_not_cutting_over(ROOT,c,cutover_intent);project=Path(c['ingest_root'])
-    if registry is None:
-        verify_volume(c);project.mkdir(parents=True,exist_ok=True)
-    elif available(c):project.mkdir(parents=True,exist_ok=True)
+    from ditnotes.primary_routing import ensure_not_cutting_over
+    ensure_not_cutting_over(ROOT,c,cutover_intent);project=Path(c['ingest_root'])
     lock=(ROOT/'runtime/service.lock').open('a+')
     try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BlockingIOError:return
@@ -330,7 +360,7 @@ def run(cutover_intent=None):
         fsync_dir(quarantine);fsync_dir(ROOT/'runtime')
         with connect(c):pass
     atomic_json(ROOT/'runtime/service.json',{'pid':os.getpid(),'root':str(ROOT),'port':c['port'],'started_at':time.time()})
-    stop=threading.Event();server=create_server(project,c['port'],ROOT);snapshot=Snapshots(project);server.catalog=snapshot;server.search_vectors=snapshot.vectors
+    stop=threading.Event();server=create_server(project,c['port'],ROOT,check_project=lambda:verify_volume(c));snapshot=Snapshots(project);server.catalog=snapshot;server.search_vectors=snapshot.vectors
     ctl=Controller(c,server,stop);server.get_status=ctl.status
     def shutdown(*_):stop.set();threading.Thread(target=server.shutdown,daemon=True).start()
     signal.signal(signal.SIGTERM,shutdown);signal.signal(signal.SIGINT,shutdown)

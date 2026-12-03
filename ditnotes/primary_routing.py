@@ -6,7 +6,7 @@ known job's event path under the same UUID, never under the current primary.
 import copy
 import json
 from pathlib import Path
-from .ingest_events import mac_volume_info
+from .ingest_events import check_ingest_folder, mac_volume_info
 
 class OfflinePrimary(RuntimeError):pass
 class CutoverPending(RuntimeError):pass
@@ -54,7 +54,10 @@ def config_for_profile(config,profile):
             '_profile_roots':[str(project),*profile.get('previous_roots',[])]}
 
 
-def available(config,probe=mac_volume_info):
+def available(config,probe=None):
+    if probe is None:
+        try:check_ingest_folder(config);return True
+        except (OSError,ValueError,RuntimeError):return False
     mount=Path(config['volume_mount']);root=Path(config['ingest_root'])
     if not mount.is_dir() or not root.is_dir():return False
     if any(p.is_symlink() for p in [root,*root.parents] if p==mount or mount in p.parents):return False
@@ -66,7 +69,7 @@ def available(config,probe=mac_volume_info):
     except (OSError,ValueError,RuntimeError):return False
 
 
-def profile_configs(root,config,*,probe=mac_volume_info):
+def profile_configs(root,config,*,probe=None):
     state=read_registry(root,config)
     if state is None:return [(None,config)]
     profiles=state['profiles']
@@ -75,7 +78,7 @@ def profile_configs(root,config,*,probe=mac_volume_info):
     return [(identity,config_for_profile(config,profile)) for identity,profile in profiles.items()]
 
 
-def for_payload(root,config,payload,*,probe=mac_volume_info):
+def for_payload(root,config,payload,*,probe=None):
     state=read_registry(root,config)
     if state is None:return config
     if state.get('pending_cutover') and config.get('_cutover_validation')!=state['pending_cutover']['id']:raise CutoverPending('Primary cutover pending')
@@ -114,7 +117,7 @@ def event_for_payload(payload,config):
     return event
 
 
-def for_event(root,config,event,*,probe=mac_volume_info):
+def for_event(root,config,event,*,probe=None):
     state=read_registry(root,config)
     if state is None:return config
     if state.get('pending_cutover') and config.get('_cutover_validation')!=state['pending_cutover']['id']:raise CutoverPending('Primary cutover pending; event retained for reconciliation')
@@ -140,7 +143,7 @@ def for_event(root,config,event,*,probe=mac_volume_info):
                 raise UnknownPrimary('Historical event path uses a symlink')
             observed=destination if destination.exists() else alias
             if observed.exists():
-                try:info=probe(observed)
+                try:info=(probe or mac_volume_info)(observed)
                 except (OSError,ValueError,RuntimeError) as exc:
                     raise OfflinePrimary('Historical event mount cannot be verified; event retained') from exc
                 if str(info.get('VolumeUUID','')).upper()!=str(candidate['volume_uuid']).upper():

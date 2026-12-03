@@ -1,6 +1,6 @@
 # Adopt multi-primary capabilities without changing today's workflow
 
-This is the required `multi-primary-preserve-v1` migration for v0.1.0-alpha.11. The usual repository-URL update request includes this procedure. **It is a software adoption, not a primary cutover or a request to configure backups.** It supersedes historical update instructions that authorized CCC date-filter changes. Read prior changelog entries to understand compatibility, but do not execute an older manifest's task/filter migration during this update.
+This is the required `multi-primary-preserve-v1` migration for v0.1.0-alpha.12. The usual repository-URL update request includes this procedure. **It is a software adoption, not a primary cutover or a request to configure backups.** It supersedes historical update instructions that authorized CCC date-filter changes. Read prior changelog entries to understand compatibility, but do not execute an older manifest's task/filter migration during this update.
 
 ## Preservation contract
 

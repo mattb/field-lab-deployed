@@ -39,7 +39,7 @@ class ControllerContention(unittest.TestCase):
         original=self.ctl.waiting_for_project
         def waiting():original();self.waiting.set()
         self.ctl.waiting_for_project=waiting
-        self.patches=[patch.object(service,'ROOT',self.root),patch('ditnotes.engine.Engine',return_value=self.engine),patch.object(service,'validate_event',return_value={'destination':str(self.scope)}),patch('ditnotes.offshoot_receipts.recover'),patch.object(service.subprocess,'Popen',return_value=Mock()),patch.object(self.ctl,'reconcile',return_value=None)]
+        self.patches=[patch.object(service,'verify_volume'),patch.object(service,'ROOT',self.root),patch('ditnotes.engine.Engine',return_value=self.engine),patch.object(service,'validate_event',return_value={'destination':str(self.scope)}),patch('ditnotes.offshoot_receipts.recover'),patch.object(service.subprocess,'Popen',return_value=Mock()),patch.object(self.ctl,'reconcile',return_value=None)]
         for p in self.patches:p.start();self.addCleanup(p.stop)
         # Exercise timeout/requeue transitions quickly, without changing defaults.
         self.ctl.project_call=lambda call:retry_project(call,timeout=.05,stop_event=self.stop,on_wait=self.ctl.waiting_for_project)
@@ -56,6 +56,53 @@ class ControllerContention(unittest.TestCase):
         thread=threading.Thread(target=server.serve_forever);thread.start()
         self.addCleanup(lambda:(server.shutdown(),thread.join(3),server.server_close()))
         return server
+    def test_progress_endpoint_starts_without_mounted_project(self):
+        missing=self.root/'unmounted'/'shoot'
+        def check():
+            if not missing.is_dir():
+                raise service.IngestDriveUnavailable('Connect the ingest drive to resume indexing.')
+        with patch('ditnotes.server.SearchBackend',return_value=Mock()):
+            server=create_server(missing,0,self.root,check_project=check)
+        thread=threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(lambda:(server.shutdown(),thread.join(3),server.server_close()))
+        client=http.client.HTTPConnection('127.0.0.1',server.server_port,timeout=2)
+        self.addCleanup(client.close)
+        client.request('GET','/api/status')
+        response=client.getresponse()
+        self.assertEqual(response.status,200)
+        response.read()
+        client.request('GET','/api/catalog')
+        response=client.getresponse()
+        self.assertEqual(response.status,503)
+        self.assertEqual(json.loads(response.read())['error'],'Connect the ingest drive to resume indexing.')
+        self.assertFalse(missing.exists())
+
+    def test_missing_drive_waits_and_resumes_the_same_job(self):
+        connected=threading.Event()
+        waiting=threading.Event()
+        original=self.ctl.waiting_for_drive
+        def verify(_):
+            if not connected.is_set():
+                raise service.IngestDriveUnavailable('Connect ThunderBlade 16Tb to resume indexing.')
+        def report(error):
+            original(error)
+            waiting.set()
+        self.ctl.waiting_for_drive=report
+        self.ctl.snapshot=lambda:self.stop.set()
+        with patch.object(service,'verify_volume',side_effect=verify):
+            thread=self.worker()
+            self.assertTrue(waiting.wait(2))
+            self.assertEqual(self.ctl.status()['stage'],'waiting_for_drive')
+            self.assertEqual(self.state()['state'],'pending')
+            self.assertEqual(self.state()['attempts'],0)
+            connected.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(self.state()['state'],'done')
+        self.assertEqual(self.state()['attempts'],1)
+        self.assertEqual(self.engine.calls,1)
+
     def test_publication_collision_requeues_and_reuses_sealed_analysis(self):
         held=threading.Event();release=threading.Event();snapshots=[];results=[]
         def holder():

@@ -97,7 +97,7 @@ def doctor(home):
         run([release/'.venv/bin/python',release/'deploy/bootstrap.py','--release',release,'--check'])
         result['offline']=manager.offline_check(release)
         if result['configured']:
-            run([release/'.venv/bin/python','-c','from ingest_service import config,verify_volume; verify_volume(config())'],cwd=release)
+            run([release/'.venv/bin/python','-c','from ingest_service import config,verify_volume; verify_volume(config(), check_identity=True)'],cwd=release)
     result['ready']=bool(release and result.get('offline',{}).get('ready'))
     return result
 

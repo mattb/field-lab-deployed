@@ -138,7 +138,8 @@ class PrimaryRoutingTests(unittest.TestCase):
             db=real_connect(config);self.addCleanup(db.close);return db
         mock.patch.object(ingest_service,'connect',side_effect=tracked_connect).start()
         mock.patch('ditnotes.sqlite_safety.require_safe_sqlite',return_value={'ready':True}).start()
-        mock.patch.object(ingest_service,'ROOT',self.root).start();mock.patch.object(ingest_service,'mac_volume_info',side_effect=self.probe).start()
+        from ditnotes.primary_routing import available as real_available
+        mock.patch.object(ingest_service,'ROOT',self.root).start();mock.patch('ditnotes.primary_routing.available',side_effect=lambda config, _: real_available(config,self.probe)).start()
         return ingest_service.Controller(self.config,object(),threading.Event())
     def enqueue(self,identity,payload,when):
         with ingest_service.connect(self.config) as db:db.execute('INSERT INTO jobs(job_id,payload,enqueued_at) VALUES(?,?,?)',(identity,json.dumps(payload),when))

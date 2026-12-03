@@ -106,7 +106,7 @@ If the primary exceeds the size of each secondary drive, use the manifest-requir
 
 ## Interrupted work and recovery
 
-After a power loss or interruption, mount the configured drive and start the service. It reconciles sealed AI outputs with work still required. Completed clips are reused; pending clips resume. Unknown ingest folders need valid OffShoot verification evidence. Do not fabricate a success receipt to bypass that requirement.
+After a power loss or interruption, reconnect the configured drive. If AI Progress is open and waiting for the drive, it retries automatically. Otherwise, open Field Lab AI Progress to start the service. Use a unique volume name for each ingest drive. It reconciles sealed AI outputs with work still required. Completed clips are reused; pending clips resume. Unknown ingest folders need valid OffShoot verification evidence. Do not fabricate a success receipt to bypass that requirement.
 
 `Waiting for project` means another local writer currently holds the project lock. The browser remains available while the indexer waits. If a wait outlasts one retry window, the ingest job stays pending and retries automatically; it does not become a failed ingest. Completed clip analysis remains sealed and is reused if index publication must retry. Stopping the service interrupts this wait promptly and leaves the queue resumable.
 

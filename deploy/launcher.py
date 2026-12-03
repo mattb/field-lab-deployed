@@ -8,7 +8,7 @@ def dispatch(root,command):
         return
     if command=='ingest':
         # Validate this machine's chosen destination before waking its apps.
-        subprocess.run([str(root/'.venv/bin/python'),'-c','from ingest_service import config,verify_volume,ROOT; from ditnotes.primary_routing import ensure_not_cutting_over; c=config(); ensure_not_cutting_over(ROOT,c); verify_volume(c)'],check=True,cwd=root)
+        subprocess.run([str(root/'.venv/bin/python'),'-c','from ingest_service import config,verify_volume,ROOT,IngestDriveUnavailable; from ditnotes.primary_routing import ensure_not_cutting_over; c=config(); ensure_not_cutting_over(ROOT,c)\ntry: verify_volume(c)\nexcept IngestDriveUnavailable as error: raise SystemExit(str(error))'],check=True,cwd=root)
         subprocess.run(['/usr/bin/open','-a','/Applications/OffShoot.app'],check=True)
     action='start' if command in ('ingest','library','progress') else command
     subprocess.run([str(root/'.venv/bin/python'),str(root/'ingest_service.py'),action],check=True,cwd=root)
@@ -31,5 +31,6 @@ def main():
         fcntl.flock(lock,fcntl.LOCK_SH)
         root=(home/'current').resolve(strict=True)
         if root.parent!=home/'releases':raise ValueError('Invalid managed release')
-        dispatch(root,a.command)
+        try:dispatch(root,a.command)
+        except subprocess.CalledProcessError as error:raise SystemExit(error.returncode) from None
 if __name__=='__main__':main()

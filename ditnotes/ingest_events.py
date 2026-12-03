@@ -27,6 +27,38 @@ PREFIX = 'FileCopyCompleted_'
 class RejectedEvent(ValueError):
     pass
 
+class IngestDriveUnavailable(RuntimeError):
+    """A temporary blocker with a message the operator can act on."""
+
+
+def mounted_ingest_drive(path):
+    mount = Path(path)
+    try:
+        if mount.parent == Path('/Volumes') and not mount.is_symlink() and mount.is_dir():
+            device = mount.stat().st_dev
+            if device != mount.parent.stat().st_dev:
+                return device
+    except OSError:
+        pass
+    raise IngestDriveUnavailable(f'Connect {mount.name} to resume indexing.')
+
+
+def check_ingest_folder(config):
+    mount = Path(config['volume_mount'])
+    root = Path(config['ingest_root'])
+    device = mounted_ingest_drive(mount)
+    try:
+        if (root != mount and root.is_relative_to(mount) and root.resolve(strict=True) == root
+                and root.is_dir() and root.stat().st_dev == device
+                and os.access(root, os.R_OK | os.W_OK | os.X_OK)):
+            return device
+    except OSError:
+        pass
+    raise IngestDriveUnavailable(
+        f'{mount.name} is connected. Open the shoot folder in Finder and check that you can read and write to it.'
+    )
+
+
 def mac_volume_info(path):
     volume=Path(path).resolve(strict=True)
     if volume.is_file():volume=volume.parent
@@ -63,7 +95,7 @@ def _required(event, key):
 def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
-def validate_event(event, config, volume_probe=mac_volume_info):
+def validate_event(event, config, volume_probe=None):
     if not isinstance(event, dict):
         raise RejectedEvent('event_must_be_object')
     if _required(event, 'state') != 'Success':
@@ -82,6 +114,8 @@ def validate_event(event, config, volume_probe=mac_volume_info):
     elif isinstance(sources,str) and sources.strip():
         sources=sources.strip()
     else:raise RejectedEvent('missing_or_invalid_sourcePaths')
+    if volume_probe is None:
+        check_ingest_folder(config)
     mount = Path(config['volume_mount']).resolve(strict=True)
     root = Path(config['ingest_root']).resolve(strict=True)
     destination = Path(_required(event, 'destinationPath'))
@@ -95,12 +129,13 @@ def validate_event(event, config, volume_probe=mac_volume_info):
     expected_uuid = str(config['volume_uuid']).strip().upper()
     if not expected_uuid:
         raise RejectedEvent('volume_uuid_required')
-    for path in (mount, destination):
-        info = volume_probe(path)
-        if str(info.get('VolumeUUID', '')).upper() != expected_uuid:
-            raise RejectedEvent('volume_uuid_mismatch')
-        if not info.get('MountPoint') or Path(info['MountPoint']).resolve() != mount:
-            raise RejectedEvent('volume_mount_mismatch')
+    if volume_probe is not None:
+        for path in (mount, destination):
+            info = volume_probe(path)
+            if str(info.get('VolumeUUID', '')).upper() != expected_uuid:
+                raise RejectedEvent('volume_uuid_mismatch')
+            if not info.get('MountPoint') or Path(info['MountPoint']).resolve() != mount:
+                raise RejectedEvent('volume_mount_mismatch')
     if destination.stat().st_dev != mount.stat().st_dev:
         raise RejectedEvent('destination_device_mismatch')
     explicit = event.get(PREFIX + 'id') or event.get(PREFIX + 'transferId')
@@ -113,7 +148,7 @@ def validate_event(event, config, volume_probe=mac_volume_info):
             'verification_mode': 'Source & Destination', 'state': 'pending',
             'event': event, 'enqueued_at': time.time()}
 
-def enqueue(event, config, volume_probe=mac_volume_info):
+def enqueue(event, config, volume_probe=None):
     """Commit one idempotent job. Returns (job, inserted). No directory traversal.
 
     queue_db belongs on the Mac's local disk. SQLite locks coordinate concurrent

@@ -142,8 +142,8 @@ def build_snapshot(project, catalog, store):
 
 
 class PremiereBridge:
-    def __init__(self, project, catalog_provider=None):
-        self.project = Path(project).resolve(strict=True)
+    def __init__(self, project, catalog_provider=None, *, allow_unmounted=False):
+        self.project = Path(project).absolute() if allow_unmounted else Path(project).resolve(strict=True)
         self.notes = self.project / '_DIT_NOTES'
         self.exchange = self.notes / 'editorial' / 'bridge'
         self.catalog_provider = catalog_provider
@@ -562,8 +562,8 @@ class PremiereJournalWorker:
     but no next polling cycle starts. Its normal transaction is interruption-safe.
     The worker never configures Premiere, pairs a project, or invokes a model.
     """
-    def __init__(self, project, catalog_provider=None, interval=2.0):
-        self.bridge = PremiereBridge(project, catalog_provider)
+    def __init__(self, project, catalog_provider=None, interval=2.0, *, allow_unmounted=False):
+        self.bridge = PremiereBridge(project, catalog_provider, allow_unmounted=allow_unmounted)
         self.interval = max(.05, float(interval))
         self.stop = threading.Event()
         self.thread = None

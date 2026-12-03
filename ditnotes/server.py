@@ -177,7 +177,7 @@ class _ProjectServer(ThreadingHTTPServer):
     daemon_threads = False
     allow_reuse_address = True
 
-    def __init__(self, project: Path, port: int, tool_root: Path, shoot_library=None):
+    def __init__(self, project: Path, port: int, tool_root: Path, shoot_library=None, check_project=None):
         from .multivolume import MultiVolumeLibrary
         self.shoot_library=shoot_library or MultiVolumeLibrary.discover(tool_root)
         offline_bootstrap=False
@@ -187,9 +187,10 @@ class _ProjectServer(ThreadingHTTPServer):
             self.primary_id=matching[0] if matching else None
             if not matching or not self.shoot_library.available(matching[0]):
                 project=self.shoot_library.bootstrap_project();offline_bootstrap=True
-        self.project = project.resolve(strict=True)
+        self.check_project = None if self.shoot_library else check_project
+        self.project = project.absolute() if self.check_project else project.resolve(strict=True)
         self.tool_root = tool_root.resolve(strict=True)
-        if not self.project.is_dir() or not self.tool_root.is_dir():
+        if (not self.check_project and not self.project.is_dir()) or not self.tool_root.is_dir():
             raise ValueError('Project and tool roots must be directories')
         from .catalog_index import Snapshots
         self.catalog = Snapshots(self.project)
@@ -214,7 +215,15 @@ class _ProjectServer(ThreadingHTTPServer):
             self.premiere_worker=VerifiedPremiereWorker(self.project,self.catalog.read).start()
         else:
             self.metadata=MetadataAPI(self)
-            if not offline_bootstrap:self.premiere_worker=PremiereJournalWorker(self.project,self.catalog.read).start()
+            if self.check_project:
+                check=self.check_project
+                class MountedPremiereWorker(PremiereJournalWorker):
+                    def tick(worker):
+                        try:check()
+                        except RuntimeError:return
+                        return super().tick()
+                self.premiere_worker=MountedPremiereWorker(self.project,self.catalog.read,allow_unmounted=True).start()
+            elif not offline_bootstrap:self.premiere_worker=PremiereJournalWorker(self.project,self.catalog.read).start()
         if self.shoot_library:self.shoot_library.refresh()
         self.chat_init_lock=threading.Lock()
         self.backup_action_lock=threading.Lock();self.backup_status_lock=threading.Lock()
@@ -249,7 +258,17 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
+    def _check_project(self, head=False):
+        check=getattr(self.server,'check_project',None)
+        if check is not None and urlsplit(self.path).path != '/api/status':
+            try:check()
+            except RuntimeError as error:
+                self._json({'error':str(error)},head,503)
+                return False
+        return True
+
     def do_POST(self):
+        if not self._check_project():return
         if getattr(self.server,'shoot_library',None) and urlsplit(self.path).path=='/api/shoot/backup':
             self._backup_request();return
         if self._primary_request(False,post=True):return
@@ -260,10 +279,10 @@ class _Handler(BaseHTTPRequestHandler):
         if not handle_premiere(self) and not handle_chat_post(self) and not handle_post(self):serve_model_request(self,self.server.search_backend)
 
     def do_GET(self):
-        self._serve(False)
+        if self._check_project():self._serve(False)
 
     def do_HEAD(self):
-        self._serve(True)
+        if self._check_project(True):self._serve(True)
 
     def _json(self, value, head, code=200):
         body = json.dumps(value, ensure_ascii=False).encode('utf-8')
@@ -525,9 +544,9 @@ class _Handler(BaseHTTPRequestHandler):
                 pass
 
 
-def create_server(project: Path, port: int = 8766, tool_root: Path = ROOT, *, shoot_library=None):
+def create_server(project: Path, port: int = 8766, tool_root: Path = ROOT, *, shoot_library=None, check_project=None):
     """Construct a server without starting it, useful to embed or test."""
-    return _ProjectServer(Path(project), int(port), Path(tool_root),shoot_library=shoot_library)
+    return _ProjectServer(Path(project), int(port), Path(tool_root),shoot_library=shoot_library,check_project=check_project)
 
 
 def serve(project: Path, port: int = 8766, tool_root: Path = ROOT):

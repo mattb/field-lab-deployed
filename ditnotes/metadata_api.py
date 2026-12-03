@@ -26,6 +26,8 @@ class MetadataAPI:
    self.people_migration_ready=True
  def close(self):self.stop.set();self.changed.set();self.thread.join()
  def store(self,catalog=None):
+  check=getattr(self.server,'check_project',None)
+  if check is not None:check()
   catalog=self.server.catalog.read() if catalog is None else catalog
   identity=catalog.get('project',{}).get('id')
   if identity=='waiting-for-ingest':raise ValueError('No indexed clips yet')

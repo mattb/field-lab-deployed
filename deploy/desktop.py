@@ -19,7 +19,7 @@ SYSTEM_ICONS=Path('/System/Library/CoreServices/CoreTypes.bundle/Contents/Resour
 def script(home,command):
     if command not in {v[0] for v in APPS.values()}:raise ValueError('Unsupported Desktop action')
     shell=shlex.join([str(Path(home)/'run'),command])
-    return 'try\n    do shell script '+json.dumps(shell,ensure_ascii=False)+'\non error errorMessage number errorNumber\n    display alert "Field Lab" message errorMessage as critical buttons {"OK"} default button "OK"\nend try\n'
+    return 'try\n    do shell script '+json.dumps(shell,ensure_ascii=False)+'\non error errorMessage number errorNumber\n    display alert "Field Lab" message errorMessage as warning buttons {"OK"} default button "OK"\nend try\n'
 
 def compile_app(source,destination,title,command,icon,runner=subprocess.run):
     runner(['/usr/bin/osacompile','-o',str(destination),str(source)],check=True,capture_output=True,text=True)

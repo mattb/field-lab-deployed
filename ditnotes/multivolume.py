@@ -101,9 +101,6 @@ def _fallback_documents(catalog):
 class MultiVolumeLibrary:
     def __init__(self,shared,*,probe=None,checkpoint=None):
         self.shared=Path(shared).resolve(strict=True);self.registry_path=self.shared/'shoot.json'
-        if probe is None:
-            from .backup_volumes import mac_identity
-            probe=mac_identity
         self.probe=probe;self.checkpoint=checkpoint or (lambda phase:None)
         self.lock=threading.RLock();self.contexts={};self.signatures={};self._cached={};self.errors={};self.last_refresh={}
         self.registry()
@@ -138,6 +135,11 @@ class MultiVolumeLibrary:
             mount=mount/part
             if mount.is_symlink():raise ValueError('Symlink primary project path')
         if (root/'_DIT_NOTES').is_symlink():raise ValueError('Primary metadata root is a symlink')
+        if self.probe is None:
+            from .ingest_events import check_ingest_folder, IngestDriveUnavailable
+            try:check_ingest_folder({**profile,'ingest_root':str(root)})
+            except IngestDriveUnavailable as error:raise OSError(str(error)) from error
+            return root
         info=self.probe(Path(profile['volume_mount']))
         actual_mount=Path(info.get('mount') or info.get('MountPoint') or '')
         actual_uuid=str(info.get('uuid') or info.get('VolumeUUID') or '').upper()

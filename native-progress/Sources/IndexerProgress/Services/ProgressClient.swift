@@ -4,6 +4,7 @@ import Observation
     var status: ProgressStatus?
     var error: String?
     var lastReceived: Date?
+    private let openedAt = Date()
     let endpoint: URL
     let libraryURL: URL
     let ingestsURL: URL
@@ -26,7 +27,11 @@ import Observation
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
                 status = try JSONDecoder().decode(ProgressStatus.self, from: data)
                 lastReceived = Date(); error = nil
-            } catch { self.error = "Status unavailable: \(error.localizedDescription)" }
+            } catch {
+                if Date().timeIntervalSince(lastReceived ?? openedAt) > 5 {
+                    self.error = "Double-click Field Lab AI Progress on the Desktop to start the indexer again."
+                }
+            }
             try? await Task.sleep(for: .seconds(1))
         }
     }
