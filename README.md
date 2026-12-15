@@ -4,7 +4,7 @@ Offline media indexing for a filmmaker doing camera and data wrangling alone.
 
 **OffShoot Pro → verified media drive → local AI indexer → CCC backup drive.**
 
-OffShoot retains complete cards and verifies each copy. Field Lab queues verified ingests and adds full timestamped transcripts, brief visual notes, searchable stills, face/voice grouping and operator notes. A local browser provides search, identity review and chat with links to footage. Originals stay untouched; generated output and durable operator edits live in each project's `_DIT_NOTES` folder.
+OffShoot retains complete cards and verifies each copy. Field Lab queues verified ingests and adds full timestamped transcripts, brief visual notes, searchable stills, face/voice grouping and operator notes. A local browser provides search, identity review and chat with links to footage. Indexing leaves originals untouched. Only explicit duplicate cleanup removes verified extra copies. Generated output and durable operator edits live in each project's `_DIT_NOTES` folder.
 
 Qwen3.5-4B handles fast ingest visual notes; Qwen3.8-27B handles agentic chat, tool planning and image inspection. Parakeet, both Qwen models, embeddings and reranking run locally using MLX; face detection/embedding uses OpenCV. Text and image retrieval share the Orama architecture. No cloud inference key is required. Model weights are downloaded from pinned upstream revisions and checked; **no footage, weights, saved chats, identities or project metadata are included here**. Third-party model and dependency licenses remain their own. See [model roles and offline preparation](docs/MODELS.md).
 
@@ -20,14 +20,14 @@ On the Field Lab laptop, type only:
 Update this laptop’s Field Lab installation from https://github.com/mattb/field-lab-deployed
 ```
 
-Codex follows the repository's [update entry point](docs/UPDATE.md), resolves the newest published release including prereleases and deploys that exact version. Alpha.11 uses [preservation-only adoption](docs/MULTI-PRIMARY-ADOPTION.md): **your current ingest destination, CCC tasks and Backup binding remain unchanged**. No tag, separate skill-install prompt or long prompt is required. The new multi-volume capabilities are installed without enrolling a primary or cutting over to another drive; those actions need a later explicit request. Old migration instructions are history, not authorization to alter CCC during this update.
+Codex follows the repository's [update entry point](docs/UPDATE.md), resolves the newest published release including prereleases and deploys that exact version. Alpha.13 uses [preservation-only adoption](docs/MULTI-PRIMARY-ADOPTION.md): **your current ingest destination, CCC tasks and Backup binding remain unchanged**. No tag, separate skill-install prompt or long prompt is required. The new multi-volume capabilities are installed without enrolling a primary or cutting over to another drive; those actions need a later explicit request. Old migration instructions are history, not authorization to alter CCC during this update.
 
 ## Install with Codex
 
 Paste this single prompt into Codex on the Mac you want to set up:
 
 ```text
-Install the field-lab Codex skill from https://github.com/mattb/field-lab-deployed/tree/v0.1.0-alpha.12/.agents/skills/field-lab, then read its SKILL.md directly and start the first-time install process for that same release on this Mac. Continue in this turn rather than waiting for automatic skill discovery. OffShoot Pro and CCC are already installed.
+Install the field-lab Codex skill from https://github.com/mattb/field-lab-deployed/tree/v0.1.0-alpha.13/.agents/skills/field-lab, then read its SKILL.md directly and start the first-time install process for that same release on this Mac. Continue in this turn rather than waiting for automatic skill discovery. OffShoot Pro and CCC are already installed.
 ```
 
 This pins both the skill and application to the same tested release. Codex installs the skill, finds or clones the source checkout, checks the Mac, prepares the local software/models, and guides the drive configuration and acceptance tests. It asks for the ingest destination when the actual drive cannot be established from your session. No API key is needed. CCC task setup follows separately after the second physical drive is chosen.
@@ -60,7 +60,7 @@ Source code is MIT licensed. See [THIRD-PARTY.md](THIRD-PARTY.md) for downloaded
 
 See [alpha.8 changes and compatibility](docs/RELEASE-v0.1.0-alpha.8.md) and [read-only static sharing](docs/STATIC-SHARING.md).
 
-The [alpha.12 adoption procedure](docs/MULTI-PRIMARY-ADOPTION.md) preserves the established workflow during an ordinary update. [Backup setup/adoption](docs/BACKUP-ADOPTION.md) remains available for a separately requested configuration change. See [alpha.12 compatibility](docs/RELEASE-v0.1.0-alpha.12.md).
+The [alpha.13 adoption procedure](docs/MULTI-PRIMARY-ADOPTION.md) preserves the established workflow during an ordinary update. [Backup setup/adoption](docs/BACKUP-ADOPTION.md) remains available for a separately requested configuration change. See [alpha.13 compatibility](docs/RELEASE-v0.1.0-alpha.13.md).
 
 ### Additional ingest primaries
 

@@ -1,12 +1,20 @@
 // Bounded metadata-link candidates from the SAME native Orama CLIP512 schema.
 import * as orama from '@orama/orama';
-import {createProjectIndexes,clipCandidates} from './orama_projection.mjs';
+import {createProjectIndexes,clipCandidates,batchClipCandidates} from './orama_projection.mjs';
 import {readFile,realpath} from 'node:fs/promises';
 import {dirname,resolve,relative,isAbsolute} from 'node:path';
 import {fileURLToPath} from 'node:url';
 const ROOT=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 async function main(){
  const a=process.argv.slice(2),arg=k=>{const i=a.indexOf(k);return i<0?null:a[i+1];};
+ if(a.includes('--batch')){
+  let input='';
+  process.stdin.setEncoding('utf8');
+  for await(const chunk of process.stdin)input+=chunk;
+  const {fingerprints,eligible}=JSON.parse(input);
+  process.stdout.write(JSON.stringify(await batchClipCandidates(orama,fingerprints,eligible)));
+  return;
+ }
  if(!arg('--project')||!arg('--content-id'))throw Error('Required: --project LAB_PROJECT --content-id SHA --eligible JSON_ARRAY');
  const project=await realpath(arg('--project'));
  if(project===ROOT)throw Error('Application folder is not a media project');

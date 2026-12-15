@@ -39,6 +39,78 @@ class BridgeTests(unittest.TestCase):
     def receipt(self, op, status='saved', **kwargs):
         return {key: op[key] for key in ('protocol', 'project_id', 'operation_id', 'desired_hash', 'native_project_path')} | {'status': status, 'readback': {'assets': [{'asset_id': 'asset-1', 'path': str(self.project.resolve() / 'clip.mp4')}]}} | kwargs
 
+    def test_progressive_import_and_backpressure_while_premiere_closed(self):
+        from ditnotes.premiere_bridge import PremiereJournalWorker
+        self.cat['inventory_revision'] = 'first'
+        second = dict(self.cat['assets'][0], id='second', content_id='second',
+                      relative_path='later.mp4', duration=0)
+        self.cat['assets'].append(second)
+        self.write_catalog()
+        worker = PremiereJournalWorker(self.project)
+        worker.tick()
+        first = self.bridge.next_operation(self.pair['token'], self.pair['native_project_path'])
+        self.assertEqual([a['asset_id'] for a in first['assets']], ['asset-1'])
+        (self.project/'later.mp4').write_bytes(b'synthetic')
+        second['duration'] = 12
+        self.cat['inventory_revision'] = 'next'
+        self.write_catalog()
+        worker.tick()
+        self.assertEqual(self.bridge.status()['desired_revision'], 1)
+        self.bridge.acknowledge(self.receipt(first))
+        worker.tick()
+        next_op = self.bridge.next_operation(self.pair['token'], self.pair['native_project_path'])
+        self.assertEqual([a['asset_id'] for a in next_op['assets']], ['asset-1','second'])
+
+    def test_concurrent_annotation_during_projection_retries_without_stale_snapshot(self):
+        from ditnotes.premiere_bridge import build_snapshot
+        def edit(*args):
+            with ProjectStore(self.notes/'project.sqlite3', project_id='synthetic') as db:
+                db.add_annotation('sha', 'Old range', start=111, end=120)
+            return build_snapshot(*args)
+        with patch('ditnotes.premiere_bridge.build_snapshot', side_effect=edit):
+            with self.assertRaisesRegex(ValueError, 'retry'):
+                self.bridge.queue_snapshot()
+        self.assertFalse(self.bridge.status()['pending'])
+        asset = self.bridge.queue_snapshot()['assets'][0]
+        self.assertIsNone(next(n for n in asset['notes'] if n['text']=='Old range')['start'])
+        with ProjectStore(self.notes/'project.sqlite3', project_id='synthetic') as db:
+            self.assertEqual(next(n for n in db.annotations('sha') if n['text']=='Old range')['start'],111)
+
+    def test_new_ai_generation_during_projection_follows_in_next_operation(self):
+        from ditnotes.premiere_bridge import build_snapshot, PremiereJournalWorker
+        self.cat['inventory_revision'] = 'probed'
+        self.cat['assets'][0].update(transcript=[], highlights=[])
+        self.write_catalog()
+        worker = PremiereJournalWorker(self.project)
+
+        def finish_analysis(*args):
+            self.cat['assets'][0]['highlights'] = [{'seconds':1, 'note':'A penguin'}]
+            self.cat['inventory_revision'] = 'analysed'
+            self.write_catalog()
+            return build_snapshot(*args)
+
+        with patch('ditnotes.premiere_bridge.build_snapshot', side_effect=finish_analysis):
+            worker.tick()
+        first = json.loads((self.bridge.exchange/'request.json').read_text())
+        self.assertFalse(any(m['source']=='ai_visual_sample' for m in first['assets'][0]['markers']))
+        self.bridge.acknowledge(self.receipt(first))
+        worker.tick()
+        second = json.loads((self.bridge.exchange/'request.json').read_text())
+        self.assertEqual(second['revision'],2)
+        self.assertEqual(second['assets'][0]['asset_id'],first['assets'][0]['asset_id'])
+        self.assertIn('A penguin', [m['name'] for m in second['assets'][0]['markers']])
+
+    def test_exchange_publication_does_not_hold_operator_write_lock(self):
+        from ditnotes.atomic import atomic_json
+        import sqlite3
+        def publish(path, data):
+            if path.name == 'request.json':
+                with sqlite3.connect(self.notes/'project.sqlite3', timeout=.1) as editor:
+                    editor.execute('BEGIN IMMEDIATE')
+            atomic_json(path, data)
+        with patch('ditnotes.premiere_bridge.atomic_json', side_effect=publish):
+            self.bridge.queue_snapshot()
+
     def test_snapshot_tags_notes_sparse_markers_and_idempotent_save(self):
         before = (self.project / 'clip.mp4').read_bytes()
         op = self.bridge.queue_snapshot()

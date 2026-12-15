@@ -186,6 +186,46 @@ class ControllerContention(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertEqual(self.state()['last_error'],'1 media file(s) failed; completed files are retained')
 
+    def test_model_allocation_failure_leaves_inventory_edits_and_premiere_available(self):
+        from ditnotes.premiere_bridge import PremiereBridge, PremiereJournalWorker
+        from ditnotes.catalog_index import Snapshots
+        from ditnotes.metadata_api import MetadataAPI
+        self.engine.prewarm = Mock(side_effect=MemoryError('model cannot load'))
+        preview = threading.Thread(target=self.ctl.preview_loop, args=(self.c,))
+        catalog = Snapshots(self.project)
+        api = MetadataAPI.__new__(MetadataAPI)
+        api.server = SimpleNamespace(project=self.project, catalog=catalog)
+        api.changed = threading.Event()
+        with patch.object(library,'probe_duration',return_value=9):
+            worker = self.worker()
+            try:
+                deadline = time.monotonic()+5
+                while time.monotonic()<deadline and self.ctl.phase != 'error':
+                    time.sleep(.02)
+                self.assertEqual(self.ctl.phase,'error')
+                self.assertEqual(self.state()['state'],'pending')
+                preview.start()
+                while time.monotonic()<deadline:
+                    clips = catalog.read()['assets']
+                    if clips and clips[0]['duration']:
+                        break
+                    time.sleep(.02)
+                self.assertEqual(clips[0]['duration'],9)
+                key = clips[0]['content_id']
+                api._edit_clips('/api/annotation',{'content_id':key,'text':'Under the ice'})
+                bridge = PremiereBridge(self.project, catalog.read)
+                bridge.prepare(str(self.project/'Test.prproj'))
+                PremiereJournalWorker(self.project, catalog.read).tick()
+                request = json.loads((bridge.exchange/'request.json').read_text())
+                self.assertEqual(request['assets'][0]['notes'][0]['text'],'Under the ice')
+                self.assertEqual(request['assets'][0]['duration'],9)
+                self.assertEqual(self.engine.calls,0)
+            finally:
+                self.stop.set()
+                if preview.ident is not None:
+                    preview.join(3)
+                worker.join(3)
+
     def take_lock(self):
         with library._lock(self.project/'_DIT_NOTES'):return True
 

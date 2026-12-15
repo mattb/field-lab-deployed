@@ -29,3 +29,30 @@ export async function clipCandidates(orama,indexes,newContentId,fingerprints,eli
  const r=await orama.search(indexes.images,{mode:'vector',vector:{property:'embedding',value:query.vector},where:{recordKind:{eq:'clip_summary'}},similarity:threshold,limit});
  return r.hits.map(h=>({...packets.get(h.id),cosine:h.score}));
 }
+
+
+// Build once for the whole publication. Use the same native CLIP schema,
+// similarity and model boundary as the single-query tool. Return compact
+// references, since the caller already holds the original summary vectors.
+export async function batchClipCandidates(orama, fingerprints, eligibleIds) {
+ const byRevision = new Map();
+ for (const content of new Set(eligibleIds)) {
+  const packet = fingerprints[content];
+  if (!packet?.model_revision) continue;
+  if (!byRevision.has(packet.model_revision))
+   byRevision.set(packet.model_revision, createProjectIndexes(orama,{documents:[]}));
+  addClipSummary(orama, byRevision.get(packet.model_revision), content, packet);
+ }
+ const results = Object.create(null);
+ for (const [content, packet] of Object.entries(fingerprints)) {
+  const indexes = byRevision.get(packet.model_revision);
+  if (!indexes) continue;
+  const result = await orama.search(indexes.images, {
+   mode:'vector', vector:{property:'embedding',value:packet.vector},
+   where:{recordKind:{eq:'clip_summary'}}, similarity:.9, limit:4
+  });
+  results[content] = result.hits.filter(hit=>hit.document.contentId!==content)
+   .slice(0,3).map(hit=>({content_id:hit.document.contentId,cosine:hit.score}));
+ }
+ return results;
+}

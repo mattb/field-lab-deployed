@@ -40,6 +40,26 @@ class PremiereHTTPTests(unittest.TestCase):
         self.assertEqual(queue['saved_revision'], 0)
         return pairing, queue
 
+    def test_early_media_notes_and_premiere_bypass_unavailable_vector_index(self):
+        from unittest.mock import patch
+        from ditnotes.catalog_index import Snapshots
+        path = self.project / '_DIT_NOTES/catalog.json'
+        cat = json.loads(path.read_text())
+        cat['inventory_revision'] = 'probe'
+        cat['assets'][0]['media_url'] = '/media/clip.mp4'
+        path.write_text(json.dumps(cat))
+        with patch.object(Snapshots, 'publication', side_effect=AssertionError('Search unavailable')):
+            self.assertEqual(self.request('/api/annotation', {'content_id':'sha','text':'Visible'})[0],200)
+            self.assertEqual(fixture.API.request(self, '/media/clip.mp4'), (200,b'synthetic media bytes'))
+            pair, _ = self.pair_and_queue()
+            status, op = self.request('/api/premiere/request?' + urlencode({'native_project_path':self.native}),
+                                      headers={'Authorization':'Bearer '+pair['token']})
+            self.assertEqual(status,200)
+            asset = op['assets'][0]
+            self.assertEqual(asset['notes'][0]['text'], 'Visible')
+            self.assertEqual(asset['transcript'][0]['text'], 'Hello')
+            self.assertEqual(asset['markers'][0]['name'], 'Forest portrait')
+
     def test_web_pair_plugin_poll_applied_then_saved_status_without_token_leak(self):
         pairing, state = self.pair_and_queue()
         auth = {'Authorization': 'Bearer ' + pairing['token']}

@@ -104,6 +104,35 @@ Verify the second copy and check playable media before authorizing card reuse. A
 
 If the primary exceeds the size of each secondary drive, use the manifest-required or explicitly requested [date-filter rotation plan](BACKUP-ROTATION.md). CCC copies originals through dedicated per-disk tasks. Previous tasks include explicit assigned date/card folders; the current task excludes all prior assignments. Preserve private assignments and verification records across updates. The [backup skill](../.agents/skills/field-lab-backup/SKILL.md) guides the supported UI handover; there is no established headless filter configuration API. Do not claim a Desktop action can apply that configuration automatically or change unrelated tasks. A normal update may configure dedicated Field Lab tasks as required by its manifest after the actual endpoints are established.
 
+## Working while AI catches up
+
+Double-click **Field Lab Library** on the Desktop. Open **Files** and select the card folder. Once Field Lab has accepted the verified transfer and listed its media, you can play browser-compatible originals, tag them and add whole-clip notes. A clip marked **AI pending** can still be reviewed. Transcripts, sampled stills, People and semantic results fill in as analysis and search finish. The Library refreshes automatically.
+
+Double-click **Field Lab AI Progress** to check the current step. Folder discovery, unfinished ingests and analysed clips count different things. Transfer verification stays with OffShoot. Field Lab computes a content identifier in the background for each new file so identical footage shares analysis and saved metadata. The time shown for a hash covers that file only. An unchanged file with a saved identifier normally skips this read.
+
+Premiere can import clips once their durations are available. The first update can contain just the footage and your notes. Later updates add transcripts and AI markers as they become available. If AI pauses, you can keep watching footage and writing notes. Leave the paired Field Lab panel open with automatic sync enabled. If Premiere was closed, let it save the pending revision and catch up with subsequent changes. Check the saved revision and clip count before assuming all clips arrived.
+
+### Notes, tags and People
+
+- Open **Notes** and type. You can switch clips immediately. Field Lab saves as you type and retries interrupted requests. **Saved** means the project has the note. If the drive is disconnected, return to the same browser and address to recover the draft. Select **New note** to start another.
+- Leave **From** and **To** empty for a whole-clip note. To mark a range, use **Set in** and **Set out** at the playhead, or type seconds, `01:23` or `00:01:23.500`. You can change the range later.
+- Save the source clip's tags and notes first. In **Notes**, choose **Copy tags and notes from** the previous filename, or **Apply tags and notes to following clips**. Select the first and Shift-click the last checkbox for a range. Check the filenames before applying. The list uses filename order in this folder. Up to 500 targets can receive saved tags and operator notes. **Include timed notes** requires ranges that fit every receiving clip. **Undo last copy** refuses to overwrite conflicting later changes.
+- Open **People**. If several drives are connected, choose the drive you want to edit. Select a person or check several matching cards. Start typing a name. Choose **Combine with** beside an existing person to bring their faces, voices and notes together. Typing the same name without selecting the suggestion lets two people share a name. Use the People history to undo a mistaken combination.
+
+### Free space on the ingest drive
+
+The Library shows each verified clip once per drive. Expand **2 locations** under the clip title to see both paths. While the background check runs, new clips can appear separately. Grouping leaves every file on disk.
+
+After transfers, indexing and backups finish, choose the connected drive in the Library and open **Duplicates**. Click **Delete … permanently** to remove all eligible extra files on that drive. The size shown is the total file size. Shared storage blocks and snapshots can reduce the space recovered. There is no Trash or Undo.
+
+Field Lab keeps the earliest OffShoot transfer, using dated folders and card order when transfer times are missing or tied. It compares each later file byte for byte with the retained original, checks the recorded SHA-256 and checks that the original is still present and unchanged immediately before deletion. Missing or changed originals block removal. Copies already sent to Premiere through Field Lab stay in place. Other editing projects and manual imports are invisible to Field Lab. The next CCC run will see the changed card folders.
+
+If interrupted, reconnect the drive and start Field Lab AI Progress. The next inventory restores any file whose deletion was interrupted before removal and updates the Library for completed deletions. Open **Duplicates** again to remove remaining copies.
+
+### Export diagnostics
+
+While the slowdown is happening, choose **Export diagnostics** in the Library header. Save the JSON download and record the time and action that stalled. It contains recent local request timings, status counts, progress, free space, version information and worker health. It omits footage, paths, note contents, transcripts, names and credentials. It stays on the laptop until you choose to share it. If the local server cannot respond, capture the AI Progress window and the time instead. Do not reset the project or erase a card to troubleshoot.
+
 ## Interrupted work and recovery
 
 After a power loss or interruption, reconnect the configured drive. If AI Progress is open and waiting for the drive, it retries automatically. Otherwise, open Field Lab AI Progress to start the service. Use a unique volume name for each ingest drive. It reconciles sealed AI outputs with work still required. Completed clips are reused; pending clips resume. Unknown ingest folders need valid OffShoot verification evidence. Do not fabricate a success receipt to bypass that requirement.

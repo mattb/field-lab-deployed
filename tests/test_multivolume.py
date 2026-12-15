@@ -130,6 +130,27 @@ class MultiVolumeTests(unittest.TestCase):
         self.assertEqual(first['catalog']['catalog_revision'],first['vectors']['catalog_revision'])
         self.library.checkpoint=lambda phase:None;self.library.refresh('old')
         self.assertEqual(self.library.cached('old')['catalog']['assets'][0]['name'],'new publication.mp4')
+    def test_hung_cache_generation_does_not_block_playback_or_clip_notes(self):
+        server = self.server()
+        entered, resume = threading.Event(), threading.Event()
+        def hang(phase):
+            if phase == 'database_copied':
+                entered.set()
+                resume.wait(10)
+        self.library.checkpoint = hang
+        self.library.signatures.clear()
+        self.library.last_refresh.clear()
+        self.library.schedule_refresh()
+        try:
+            self.assertTrue(entered.wait(3))
+            for route in ['/api/shoot/catalog', '/primaries/annex/media/clip.mp4',
+                          '/primaries/annex/api/annotations-state?content_id=same-content']:
+                self.assertEqual(self.request(server,'GET',route)[0], 200, route)
+            self.assertTrue(self.library.refresh_worker.is_alive())
+        finally:
+            resume.set()
+            self.library.refresh_worker.join(5)
+
     def test_cache_crash_before_publish_retains_old_complete_generation(self):
         self.library.refresh();old=self.library.cached('old')['catalog'];pointer=(self.library._root('old')/'current.json').read_bytes()
         # Changed ordinary fallback does not supersede a valid sealed publication; edit the source seal via build.

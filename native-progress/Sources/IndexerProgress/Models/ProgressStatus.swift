@@ -9,10 +9,21 @@ struct ProgressStatus: Decodable {
     let elapsed: Double?
     let startedAt: Double?
     let updatedAt: Double?
+    let libraryTotal: Int?
+    let libraryReady: Int?
+    let libraryFailed: Int?
+    let bytesRead: Int64?
+    let bytesTotal: Int64?
+    let bytesPerSecond: Int64?
+    let etaSeconds: Int?
+    let pending: Int?
     let phase: String?
     let lastError: String?
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version", stage, current, total, completed, failed, elapsed
+        case libraryTotal = "library_total", libraryReady = "library_ready", libraryFailed = "library_failed"
+        case bytesRead = "bytes_read", bytesTotal = "bytes_total", bytesPerSecond = "bytes_per_second"
+        case etaSeconds = "eta_seconds", pending
         case startedAt = "started_at", updatedAt = "updated_at", phase, lastError = "last_error"
     }
     var remaining: Int? {
@@ -33,10 +44,11 @@ struct ProgressStatus: Decodable {
         case "asr": return "Transcribing audio"
         case "vlm": return "Describing images"
         case "publication": return "Saving notes"
-        case "hashing": return "Checking file"
+        case "hashing": return "Checking for duplicate media"
+        case "inventory": return "Files available in Library"
         case "file_complete": return "File saved"
-        case "reconciling": return "Checking unfinished work"
-        case "scanning": return "Finding files"
+        case "reconciling": return "Checking saved analysis"
+        case "scanning", "discovery": return "Finding files"
         case "extraction": return "Extracting audio and images"
         case "indexing": return "Updating search"
         case "complete": return "Complete"

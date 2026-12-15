@@ -28,7 +28,7 @@ class MetadataAPI:
  def store(self,catalog=None):
   check=getattr(self.server,'check_project',None)
   if check is not None:check()
-  catalog=self.server.catalog.read() if catalog is None else catalog
+  catalog=self._inventory() if catalog is None else catalog
   identity=catalog.get('project',{}).get('id')
   if identity=='waiting-for-ingest':raise ValueError('No indexed clips yet')
   return ProjectStore(self.server.project/'_DIT_NOTES/project.sqlite3',project_id=identity)
@@ -36,16 +36,88 @@ class MetadataAPI:
   # Catalog and vectors remain one sealed publication; edits are immediately
   # visible in metadata state while the shared index catches up atomically.
   return self.server.catalog.read()
+ def _inventory(self):
+  catalog=self.server.catalog
+  return getattr(catalog,'inventory',catalog.read)()
  def _known_asset(self,content_id):
-  known={a.get('content_id') or a['id'] for a in self.server.catalog.read().get('assets',[])}
-  if not isinstance(content_id,str) or content_id not in known:raise ValueError('Clip is not in the project')
+  self._checked_clips([content_id])
+ def _checked_clips(self,ids,connection=None):
+  assets=self._inventory().get('assets',[])
+  known={a.get('content_id') or a['id']:a for a in assets}
+  # Late saves from the pre-hash view may use an asset UUID only after a
+  # verified binding. Legacy asset IDs must never create orphan content.
+  missing=[key for key in ids if isinstance(key,str) and key not in known]
+  if missing:
+   by_id={a['id']:a for a in assets}
+   if not all(key in by_id for key in missing):raise ValueError('Clip is not in the project')
+   from contextlib import nullcontext
+   with nullcontext(connection) if connection else self.store() as store:
+    for key in missing:
+     if key in by_id and store.resolve_content(key)==by_id[key].get('content_id'):
+      known[key]=by_id[key]
+  if not all(isinstance(key,str) and key in known for key in ids):
+   raise ValueError('Clip is not in the project')
+  return known
+ def clip_notes(self,content_id):
+  self._known_asset(content_id)
+  with self.store() as s:
+   s.db.execute('BEGIN')
+   key=s.resolve_content(content_id)
+   event=s.db.execute('''SELECT id,created_at FROM metadata_copies WHERE undone IS NULL
+      AND (source=? OR source IN (SELECT asset_id FROM clip_bindings WHERE sha=?))
+      ORDER BY created_at DESC LIMIT 1''',(key,key)).fetchone()
+   return {'annotations':s.annotations(key),'links':s.links(key,status='suggested'),
+           'last_copy':dict(event) if event else None,'content_id':key,
+           'edit_revision':s.edit_revision,'indexed_edit_revision':s.indexed_edit_revision,
+           'index_error':self.error}
+ def _edit_clips(self,path,v):
+  with self.store() as s:
+   def apply():
+    if path=='/api/metadata/undo-copy':
+     return s.undo_metadata_copy(v['event_id'])
+    if path=='/api/metadata/copy':
+     targets=v.get('targets')
+     if not isinstance(targets,list) or len(targets)>500:raise ValueError('Choose up to 500 clips')
+     known=self._checked_clips([v['source'],*targets],s)
+     return s.copy_metadata(v['source'],targets,include_timed=v.get('include_timed') is True,
+                            durations={key:known[key].get('duration') for key in targets})
+    if path=='/api/annotation/update':
+     row=s.db.execute('SELECT * FROM annotations WHERE id=?',(v['annotation_id'],)).fetchone()
+     if not row:raise ValueError('This note no longer exists.')
+     expected={'text':row['text'],'metadata':json.loads(row['metadata'])}
+     bounds=None
+     if 'start' in v or 'end' in v:
+      expected.update(start=row['start'],end=row['end'])
+      bounds=(v['start'],v['end'])
+      if 'baseline' not in v:raise ValueError('Reload the note before changing its time range.')
+      if bounds!=(row['start'],row['end']) and v['end'] is not None:
+       duration=self._checked_clips([row['content_id']],s)[row['content_id']].get('duration')
+       if not duration:raise ValueError('Duration is still loading. Retry when it appears.')
+       if float(v['end'])>duration:raise ValueError('End time must be inside the clip.')
+     if 'baseline' in v and v['baseline']!=expected:
+      raise ValueError('This note changed elsewhere. Your draft is kept. Review the saved note before retrying.')
+     s.update_annotation(v['annotation_id'],v['text'],metadata=v.get('metadata'),bounds=bounds)
+     return {'saved':True}
+    key=v['content_id']
+    duration=self._checked_clips([key],s)[key].get('duration')
+    if v.get('end') is not None and not duration:
+     raise ValueError('Duration is still loading. Save a whole-clip note now or retry this range when the duration appears.')
+    if duration and v.get('end') is not None and float(v['end'])>duration:
+     raise ValueError('End time must be inside the clip.')
+    return {'annotation_id':s.add_annotation(key,v['text'],start=v.get('start'),end=v.get('end'),metadata=v.get('metadata'))}
+   if 'request_id' in v:
+    result=s.apply_once(path,v,apply)
+   else:
+    with s._transaction():result=apply()
+  self.changed.set()
+  return result
  def asset_tags(self,content_id):
   self._known_asset(content_id)
   with self.store() as store:return store.asset_tags(content_id)
  def browse(self):
   self.ensure_people_ready()
   """Cached navigation projection, with no embeddings or voice windows."""
-  catalog=self.server.catalog.read();assets=catalog.get('assets',[])
+  catalog=self._inventory();assets=catalog.get('assets',[])
   known={a.get('content_id') or a['id'] for a in assets}
   signature=tuple((a['id'],a.get('content_id'),a.get('relative_path')) for a in assets)
   if not (self.server.project/'_DIT_NOTES/project.sqlite3').is_file():return {'tags':[],'faces':[],'asset_times':{}}
@@ -102,7 +174,7 @@ class MetadataAPI:
  def people_review(self):
   self.ensure_people_ready()
   from .people_api import review_people
-  catalog=self.server.catalog.read()
+  catalog=self._inventory()
   with self.store(catalog) as store:
    store.ensure_unified_people()
    revision=store.edit_revision;signature=(revision,tuple((a['id'],a.get('content_id')) for a in catalog.get('assets',[])))
@@ -113,7 +185,7 @@ class MetadataAPI:
    self.changed.set()
    return result
  def state(self):
-  if not (self.server.project/'_DIT_NOTES/project.sqlite3').is_file() and not self.server.catalog.read().get('assets'):
+  if not (self.server.project/'_DIT_NOTES/project.sqlite3').is_file() and not self._inventory().get('assets'):
    return {'people':[],'observations':[],'faces':[],'face_observations':[],'annotations':[],'links':[],'asset_tags':[],'tag_vocabulary':[],'edit_revision':0,'indexed_edit_revision':0,'index_error':None}
   with self.store() as store:
    # A controller publication may resolve our revision gap after a retry failed.
@@ -139,7 +211,9 @@ class MetadataAPI:
   av=[r for r in proposals(state) if (r['face_id'],r['person_id']) not in rejected]
   return {**state,'similar_faces':suggestions,'matching_feedback':feedback,'voice_candidates':av,'features':features()}
  def mutate(self,path,v):
-  if path in ('/api/people/name','/api/people/note','/api/people/combine','/api/people/detach','/api/people/undo','/api/people/reject'):
+  if path in ('/api/annotation','/api/annotation/update','/api/metadata/copy','/api/metadata/undo-copy'):
+   return self._edit_clips(path,v)
+  if path in ('/api/people/combine-many','/api/people/name','/api/people/note','/api/people/combine','/api/people/detach','/api/people/undo','/api/people/reject'):
    self.ensure_people_ready()
    with self.store() as s:
     s.ensure_unified_people()
@@ -147,6 +221,7 @@ class MetadataAPI:
      if type(v.get('base_revision')) is not int or v['base_revision']!=s.edit_revision:raise TagConflict({'revision':s.edit_revision,'entity':'people'})
      if path=='/api/people/name':result=s.rename_unified_person(v['person_id'],v.get('name') or None)
      elif path=='/api/people/note':result=s.note_unified_person(v['person_id'],v.get('text',''))
+     elif path=='/api/people/combine-many':result=s.combine_people(v['person_ids'],v['name'])
      elif path=='/api/people/combine':result=s.merge_unified_people(v['source_id'],v['target_id'],v.get('reason') or 'Operator reviewed same person',chosen_name=v.get('chosen_name'))
      elif path=='/api/people/detach':result=s.detach_person_evidence(v['person_id'],v['modality'],v['evidence_id'],v.get('reason') or 'Operator separated incorrect match')
      elif path=='/api/people/undo':result=s.undo_person_edit(v['event_id'])
@@ -167,11 +242,6 @@ class MetadataAPI:
    elif path=='/api/face/reject-voice':s.reject_voice_candidate(v['face_id'],v['person_id']);result={'saved':True}
    elif path=='/api/people/split':result={'person_id':s.split_person(v['person_id'],v['observation_ids'],v['reason'],new_name=v.get('new_name'))}
    elif path=='/api/face/split':result={'face_id':s.split_face(v['face_id'],v['observation_ids'],v['reason'],new_name=v.get('new_name'))}
-   elif path=='/api/annotation':
-    known={a.get('content_id') or a['id'] for a in self.server.catalog.read().get('assets',[])}
-    if v['content_id'] not in known:raise ValueError('Clip is not in the project')
-    result={'annotation_id':s.add_annotation(v['content_id'],v['text'],start=v.get('start'),end=v.get('end'),metadata=v.get('metadata'))}
-   elif path=='/api/annotation/update':s.update_annotation(v['annotation_id'],v['text'],metadata=v.get('metadata'));result={'saved':True}
    elif path=='/api/annotation/remove-inherited':s.remove_inherited_annotation(v['annotation_id']);result={'saved':True}
    elif path=='/api/link/accept':result={'annotation_id':s.accept_link(v['link_id'])}
    elif path=='/api/link/reject':s.reject_link(v['link_id']);result={'saved':True}
@@ -199,7 +269,7 @@ class MetadataAPI:
     # Revision gap is durable; retry periodically without dropping edits.
     if self.stop.wait(5):break
 
-ACTIONS={'/api/people/note','/api/people/reject','/api/people/name','/api/people/combine','/api/people/detach','/api/people/undo','/api/asset-tags','/api/face/reject-voice','/api/face/review','/api/people/merge','/api/face/merge','/api/people/split','/api/face/split','/api/name','/api/face/name','/api/face/link','/api/face/unlink','/api/annotation','/api/annotation/update','/api/annotation/remove-inherited','/api/link/accept','/api/link/reject'}
+ACTIONS={'/api/people/combine-many','/api/metadata/copy','/api/metadata/undo-copy','/api/people/note','/api/people/reject','/api/people/name','/api/people/combine','/api/people/detach','/api/people/undo','/api/asset-tags','/api/face/reject-voice','/api/face/review','/api/people/merge','/api/face/merge','/api/people/split','/api/face/split','/api/name','/api/face/name','/api/face/link','/api/face/unlink','/api/annotation','/api/annotation/update','/api/annotation/remove-inherited','/api/link/accept','/api/link/reject'}
 def handle_post(handler):
  path=urlsplit(handler.path).path
  if path not in ACTIONS:return False

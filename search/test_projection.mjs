@@ -28,3 +28,18 @@ assert.equal((await searchText(orama,faceIndexes.text,'Beatrice')).hits.length,1
 assert.equal((await searchText(orama,faceIndexes.text,'',{faceId:'face-1'})).hits.length,1);
 assert.equal((await searchText(orama,faceIndexes.text,'',{speakerId:'face-1'})).hits.length,0);
 console.log(JSON.stringify({faceTests:3,passed:true,engine:'same native Orama',faceVectorsInCLIP:false}));
+
+const {batchClipCandidates}=await import('./orama_projection.mjs');
+fingerprints.close={vector:[.98,Math.sqrt(1-.98**2),...Array(510).fill(0)],model_revision:revision};
+const eligible = Object.keys(fingerprints);
+const compare=(a,b)=>b.cosine-a.cosine||a.content_id.localeCompare(b.content_id);
+const batch = await batchClipCandidates(orama,fingerprints,eligible);
+for(const id of eligible){
+ const old = await clipCandidates(orama,indexes,id,fingerprints,eligible);
+ assert.deepEqual(batch[id].sort(compare),old.map(({content_id,cosine})=>({content_id,cosine})).sort(compare));
+}
+
+const onlyPrior=await batchClipCandidates(orama,fingerprints,['prior']);
+assert.deepEqual(onlyPrior.new.map(c=>c.content_id),['prior']);
+assert.deepEqual(onlyPrior.prior,[]);
+assert.equal(onlyPrior.wrong,undefined);

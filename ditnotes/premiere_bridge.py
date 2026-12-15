@@ -89,16 +89,21 @@ def build_snapshot(project, catalog, store):
         if asset_id in seen:
             raise ValueError('Duplicate asset identity')
         seen.add(asset_id)
-        content_id = str(item.get('content_id') or asset_id)
-        duration = _seconds(item.get('duration', 0), float('inf'))
-        if duration <= 0:
-            raise ValueError('Asset duration is not ready')
+        content_id = store.resolve_content(str(item.get('content_id') or asset_id))
+        if item.get('duration') in (None, 0):
+            continue
+        duration = _seconds(item['duration'], float('inf'))
         path = _local_path(project, item['relative_path'])
         notes = []
         markers = []
         for note in store.annotations(content_id):
             notes.append({k: note[k] for k in ('id', 'text', 'start', 'end', 'source', 'metadata')})
             if note['start'] is not None:
+                if any(t is not None and t > duration + .001 for t in (note['start'], note['end'])):
+                    # A legacy time beyond the clip cannot become a Premiere
+                    # marker. Keep its note, without rewriting operator data.
+                    notes[-1].update(start=None, end=None)
+                    continue
                 start, end = _range(note['start'], note['end'], duration)
                 markers.append({'id': 'note:' + note['id'], 'name': note['text'][:100],
                                 'start': start, 'end': end, 'comments': note['text'], 'source': note['source']})
@@ -240,27 +245,49 @@ class PremiereBridge:
         """Commit desired state first. Repeat unchanged state is a no-op."""
         catalog = self.catalog()
         with self._store() as store:
-            with store._transaction():
+            # Resolve paths and project transcripts under a WAL read snapshot.
+            # Notes and tags must be writable even during a large projection.
+            store.db.execute('BEGIN')
+            try:
+                revision_before = store.edit_revision
                 config = self._config(store)
                 if not config:
                     raise ValueError('Pair a Premiere project first')
                 desired = build_snapshot(self.project, catalog, store)
+                if not desired['assets'] and catalog.get('assets'):
+                    raise ValueError('Waiting for the first clip duration. Sync will retry automatically.')
                 desired['native_project_path'] = config['native_project_path']
                 desired_hash = digest(desired)
-                previous = store.db.execute("SELECT * FROM premiere_bridge_operations WHERE operation_kind='snapshot' ORDER BY revision DESC LIMIT 1").fetchone()
-                if previous and previous['desired_hash'] == desired_hash:
-                    result = self._operation(previous)
-                else:
-                    baseline = store.db.execute("SELECT receipt FROM premiere_bridge_operations WHERE status='saved' ORDER BY revision DESC LIMIT 1").fetchone()
-                    desired['base_readback'] = json.loads(baseline['receipt']).get('readback') if baseline else None
+                baseline = store.db.execute("SELECT revision, receipt FROM premiere_bridge_operations WHERE status='saved' ORDER BY revision DESC LIMIT 1").fetchone()
+                desired['base_readback'] = json.loads(baseline['receipt']).get('readback') if baseline else None
+                encoded = canonical(desired)
+                previous_revision = store.db.execute('SELECT max(revision) FROM premiere_bridge_operations').fetchone()[0]
+            finally:
+                store.db.rollback()
+            # Probes can complete faster than a large projection. New media and
+            # newly completed AI results can follow in the next operation, but
+            # an original that has disappeared or changed path must never ship.
+            latest = self.catalog()
+            if catalog.get('inventory_revision') != latest.get('inventory_revision'):
+                known = {(a['id'], a['relative_path']) for a in latest['assets']}
+                if (latest['project']['id'] != store.project_id
+                        or any((a['asset_id'], a['relative_path']) not in known for a in desired['assets'])):
+                    raise ValueError('Clips changed during sync. Field Lab will retry automatically.')
+            with store._transaction():
+                if (revision_before != store.edit_revision or config != self._config(store)
+                        or previous_revision != store.db.execute('SELECT max(revision) FROM premiere_bridge_operations').fetchone()[0]
+                        or (baseline['revision'] if baseline else None) != store.db.execute(
+                            "SELECT max(revision) FROM premiere_bridge_operations WHERE status='saved'").fetchone()[0]):
+                    raise ValueError('Clips changed during sync. Field Lab will retry automatically.')
+                row = store.db.execute("SELECT * FROM premiere_bridge_operations WHERE operation_kind='snapshot' ORDER BY revision DESC LIMIT 1").fetchone()
+                if not row or row['desired_hash'] != desired_hash:
                     operation_id = 'op_' + uuid.uuid4().hex
                     now = time.time()
                     cursor = store.db.execute('''INSERT INTO premiere_bridge_operations
                         (operation_id,desired_hash,payload,status,created_at,updated_at) VALUES(?,?,?,'queued',?,?)''',
-                        (operation_id, desired_hash, canonical(desired), now, now))
-                    revision = cursor.lastrowid
-                    row = store.db.execute('SELECT * FROM premiere_bridge_operations WHERE revision=?', (revision,)).fetchone()
-                    result = self._operation(row)
+                        (operation_id, desired_hash, encoded, now, now))
+                    row = store.db.execute('SELECT * FROM premiere_bridge_operations WHERE revision=?', (cursor.lastrowid,)).fetchone()
+            result = self._operation(row)
         self.publish()
         return result
 
@@ -529,20 +556,32 @@ class PremiereBridge:
 
     def publish(self):
         """Reconcile replayable journal files at every startup/poll after failure."""
-        with self._store() as store:
-            with store._transaction():
-                config = self._config(store)
-                if not config:
-                    return
-                for parent in (self.notes, self.notes / 'editorial', self.exchange):
-                    if parent.is_symlink():
-                        raise ValueError('Bridge exchange directory cannot be a symlink')
-                row = store.db.execute("SELECT * FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled') ORDER BY revision LIMIT 1").fetchone()
-                payload = self._operation(row) if row and row['status'] in ('queued', 'applied') else None
-                # Serialize publishers with queue/ack writers so an old snapshot
-                # cannot replace a newer exchange projection after a fast save.
+        from .library import _lock
+        from .project_retry import retry_project
+
+        def project_exchange():
+            # Serialize publishers across processes without blocking note saves
+            # while a large Premiere request is encoded and fsynced. Every
+            # publisher reads the newest committed queue *after* taking the lock.
+            if not self.notes.is_dir() or self.notes.is_symlink() or (self.notes/'.premiere-publish.lock').is_symlink():
+                raise ValueError('Reconnect the project before syncing Premiere.')
+            with _lock(self.notes, '.premiere-publish.lock'), self._store() as store:
+                store.db.execute('BEGIN')
+                try:
+                    if not self._config(store):
+                        return
+                    for parent in (self.notes, self.notes / 'editorial', self.exchange):
+                        if parent.is_symlink():
+                            raise ValueError('Bridge exchange directory cannot be a symlink')
+                    row = store.db.execute("SELECT * FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled') ORDER BY revision LIMIT 1").fetchone()
+                    payload = self._operation(row) if row and row['status'] in ('queued', 'applied') else None
+                    status = self._status(store)
+                finally:
+                    store.db.rollback()
                 atomic_json(self.exchange / 'request.json', payload)
-                atomic_json(self.exchange / 'status.json', self._status(store))
+                atomic_json(self.exchange / 'status.json', status)
+
+        retry_project(project_exchange, timeout=5)
 
     def reconcile(self):
         """Import an atomic plugin receipt, then recreate missing exchange output."""
@@ -594,7 +633,7 @@ class PremiereJournalWorker:
             files.append(self._file_signature(self.bridge.notes / (content + '-identity-alignment.json')))
         # Published catalogs have a generation; arbitrary providers must either
         # publish it or accept hashing their much smaller sentence-only catalog.
-        provider = catalog.get('catalog_revision') if self.bridge.catalog_provider else self.bridge._catalog_signature
+        provider = (catalog.get('catalog_revision') or catalog.get('inventory_revision')) if self.bridge.catalog_provider else self.bridge._catalog_signature
         if self.bridge.catalog_provider and provider is None:
             provider = digest(catalog)
         return (PREMIERE_PROJECTION_VERSION, revision, provider, tuple(files))
@@ -613,6 +652,10 @@ class PremiereJournalWorker:
             self.bridge.reconcile()
             self._receipt_signature = receipt_signature
         if self.stop.is_set():
+            return
+        # While Premiere is closed, keep one immutable pending snapshot.
+        # The first tick after acknowledgement collects all later arrivals.
+        if self.bridge.catalog().get('inventory_revision') and self.bridge.status()['pending']:
             return
         signature = self._input_signature()
         if signature != self._source_signature:

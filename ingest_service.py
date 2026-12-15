@@ -27,13 +27,27 @@ def verify_volume(c, *, check_identity=False):
     if str(info.get('VolumeUUID','')).upper()!=c['volume_uuid'].upper() or Path(info.get('MountPoint','')).resolve()!=mount.resolve():raise RuntimeError('Configured ingest volume is not mounted')
     return info
 
+class _QueueConnection(sqlite3.Connection):
+    """Each daemon request owns its connection for exactly one transaction."""
+    def __exit__(self, *args):
+        try:
+            return super().__exit__(*args)
+        finally:
+            self.close()
+
+
 def connect(c):
     from ditnotes.sqlite_safety import require_safe_sqlite
     require_safe_sqlite()
-    db=sqlite3.connect(c['queue_db'],timeout=15);db.row_factory=sqlite3.Row
-    db.execute('PRAGMA journal_mode=WAL');db.execute('PRAGMA synchronous=FULL')
-    db.execute('CREATE TABLE IF NOT EXISTS jobs(job_id TEXT PRIMARY KEY,state TEXT NOT NULL DEFAULT \'pending\',payload TEXT NOT NULL,enqueued_at REAL NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,last_error TEXT,claimed_at REAL,finished_at REAL)')
-    return db
+    db=sqlite3.connect(c['queue_db'],timeout=15,factory=_QueueConnection)
+    try:
+        db.row_factory=sqlite3.Row
+        db.execute('PRAGMA journal_mode=WAL');db.execute('PRAGMA synchronous=FULL')
+        db.execute('CREATE TABLE IF NOT EXISTS jobs(job_id TEXT PRIMARY KEY,state TEXT NOT NULL DEFAULT \'pending\',payload TEXT NOT NULL,enqueued_at REAL NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,last_error TEXT,claimed_at REAL,finished_at REAL)')
+        return db
+    except BaseException:
+        db.close()
+        raise
 
 def ingest_event(event):
     c=config()
@@ -80,6 +94,9 @@ from ditnotes.catalog_index import Snapshots
 class Controller:
     def __init__(self,c,server,stop):
         self.c=c;self.server=server;self.stop=stop;self.project=Path(c['ingest_root']);self.lock=threading.RLock();self.phase='starting';self.active=None;self.error=None;self.unverified=[];self.engine=None;self.native_progress=ProgressState()
+        self.inventory_ready = threading.Event()
+        self.discovered_jobs = set()
+        self.next_projection = time.monotonic() + 120
     def status(self):
         with connect(self.c) as db:
             pending=db.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('pending','processing')").fetchone()[0]
@@ -96,9 +113,94 @@ class Controller:
         path=self.project/'_DIT_NOTES/catalog.json'
         if path.exists():
             result=publish_index(self.project,self.server.search_backend)
+            self.next_projection = time.monotonic() + 120
             library=getattr(self.server,'shoot_library',None)
             if library is not None:library.refresh()
             return result
+    def preview_loop(self, config):
+        """Discover arrivals during long clips, then probe durations without holding a writer lock."""
+        from ditnotes.library import reconcile, publish_durations, probe_duration, _read, _safe_source
+        from ditnotes.primary_routing import (profile_configs, available, event_for_payload, read_registry,
+                                             for_payload, OfflinePrimary, UnknownPrimary)
+        retry_probes = {}
+        cursors = {}
+        while not self.stop.is_set():
+            if not self.inventory_ready.wait(0.5):
+                continue
+            try:
+                if read_registry(ROOT, config) is None:
+                    profiles = [(None, config)]
+                else:
+                    profiles = profile_configs(ROOT, config)
+                for primary, candidate in profiles:
+                    if primary and not available(candidate):
+                        continue
+                    verify_volume(candidate)
+                    project = Path(candidate['ingest_root'])
+                    with connect(candidate) as db:
+                        # A job can fail in warmup before the next preview tick.
+                        # Its verified source still belongs in the Library.
+                        rows = db.execute("SELECT job_id, payload FROM jobs WHERE state IN ('pending','processing','error')").fetchall()
+                    arrivals = {}
+                    transfer_times = {}
+                    for row in rows:
+                        if row['job_id'] in self.discovered_jobs:
+                            continue
+                        payload = json.loads(row['payload'])
+                        if primary and payload.get('volume_uuid', '').upper() != candidate['volume_uuid'].upper():
+                            continue
+                        try:
+                            owner = for_payload(ROOT, config, payload)
+                            if Path(owner['ingest_root']) != project:
+                                continue
+                            job = validate_event(event_for_payload(payload, owner), owner)
+                        except (RejectedEvent, ValueError, OSError, OfflinePrimary, UnknownPrimary):
+                            continue
+                        arrivals[row['job_id']] = job['destination']
+                        transfer_times[job['destination']] = job.get('started_at')
+                    if arrivals:
+                        result = reconcile(project, input_paths=list(arrivals.values()),
+                                           models_root=ROOT/'models', incremental=True, transfer_times=transfer_times)
+                        if project == self.project:
+                            self.native_progress.update(library_total=result['counts']['files'],
+                                                        library_ready=result['counts']['ready'])
+                        self.discovered_jobs.update(arrivals)
+                        cursors.pop(project, None)
+                    notes = project/'_DIT_NOTES'
+                    if time.monotonic() >= retry_probes.get(project, float('inf')):
+                        cursors.pop(project, None)
+                        retry_probes.pop(project)
+                    if project not in cursors:
+                        paths = _read(notes/'state.json', {}).get('paths', {})
+                        # Some older sealed results are complete but lack a
+                        # duration. Repair those without re-probing good clips.
+                        timed = {a['id'] for a in _read(notes/'catalog.json', {}).get('assets', [])
+                                 if a.get('duration')}
+                        cursors[project] = iter([(rel, r.get('stat')) for rel, r in paths.items()
+                                                if r['asset_id'] not in timed and not r.get('duration')])
+                    measured = {}
+                    deadline = time.monotonic() + 1
+                    for relative, stat in cursors[project]:
+                        if self.stop.is_set():
+                            return
+                        path = project/relative
+                        if stat and _safe_source(path, project):
+                            duration = probe_duration(path)
+                            if duration:
+                                measured[relative] = (stat, duration)
+                            else:
+                                retry_probes.setdefault(project, time.monotonic() + 60)
+                        if time.monotonic() >= deadline or len(measured) >= 32:
+                            break
+                    if measured:
+                        publish_durations(project, measured)
+                self.stop.wait(0.5)
+            except Exception as exc:
+                cursors.clear()
+                if not is_project_busy(exc) and not isinstance(exc, IngestDriveUnavailable):
+                    print(f'Preview inventory will retry: {exc!r}', file=sys.stderr, flush=True)
+                self.stop.wait(2)
+
     def _reconcile_project(self):
         from ditnotes.library import reconcile
         verify_volume(self.c)
@@ -117,24 +219,41 @@ class Controller:
                 rows=[row for row in rows if str(json.loads(row['payload']).get('volume_uuid','')).upper()==str(self.c['volume_uuid']).upper()]
             for row in rows:
                 if row['state']=='processing':db.execute("UPDATE jobs SET state='pending',claimed_at=NULL WHERE job_id=?",(row['job_id'],))
-        scopes=[];remaining={};valid_ids=set()
+        scopes=[];remaining={};valid_ids=set();destinations={};transfer_times={}
         for row in rows:
             try:
                 from ditnotes.primary_routing import event_for_payload
                 job=validate_event(event_for_payload(json.loads(row['payload']),self.c),self.c)
-                scopes.append(Path(job['destination']));valid_ids.add(row['job_id'])
+                destination = Path(job['destination'])
+                scopes.append(destination)
+                if job.get('started_at'):
+                    transfer_times[str(destination)] = min(job['started_at'], transfer_times.get(str(destination),job['started_at']))
+                valid_ids.add(row['job_id'])
+                destinations.setdefault(destination, set()).add(row['job_id'])
             except Exception as e:
                 verify_volume(self.c)
                 with connect(self.c) as db:db.execute("UPDATE jobs SET state='error',last_error=? WHERE job_id=?",(str(e),row['job_id']))
         if scopes:
-            result=self.project_call(lambda:reconcile(self.project,input_paths=scopes,models_root=ROOT/'models'))
+            result = self.project_call(lambda: reconcile(
+                self.project, input_paths=scopes, transfer_times=transfer_times, models_root=ROOT/'models', progress_event=self.progress_event))
+            self.discovered_jobs.update(valid_ids)
+            self.inventory_ready.set()
             for relative in result['pending']:
-                for row in rows:
-                    if row['job_id'] not in valid_ids:continue
-                    from ditnotes.primary_routing import event_for_payload
-                    destination=Path(event_for_payload(json.loads(row['payload']),self.c)['FileCopyCompleted_destinationPath'])
-                    if (self.project/relative).is_relative_to(destination):remaining[row['job_id']]=True
-            self.snapshot()
+                media = self.project/relative
+                for path in (media, *media.parents):
+                    for job_id in destinations.get(path, ()):
+                        remaining[job_id] = True
+            self.progress_event({'stage':'indexing', 'current':None, 'library_total':result['counts']['files'],
+                                 'library_ready':result['counts']['ready']})
+            try:
+                self.project_call(self.snapshot)
+            except Exception as exc:
+                if is_project_busy(exc) or isinstance(exc, IngestDriveUnavailable):
+                    raise
+                # A failed vector projection must not prevent queue recovery.
+                # Retry on the next completed card or metadata publication.
+                print(f'Search refresh deferred: {exc!r}', file=sys.stderr, flush=True)
+                self.error = 'Search will catch up later. You can browse clips and save notes now.'
             with connect(self.c) as db:
                 for row in rows:
                     if row['job_id'] not in valid_ids:continue
@@ -220,7 +339,24 @@ class Controller:
     def progress_event(self,event):
         if self.stop.is_set():raise KeyboardInterrupt('Processing interrupted; resume next session')
         self.native_progress.update(**event)
-        self.publish('processing',self.native_progress.snapshot().get('current'))
+        progress = self.native_progress.snapshot()
+        self.publish('processing', progress.get('current'))
+        # Let search catch up between clips during long cards. Keep at least
+        # five intervals of useful work for every interval spent publishing.
+        if (progress['stage'] == 'file_complete' and progress['completed']
+                and progress['completed'] + progress['failed'] < (progress['total'] or 0)
+                and time.monotonic() >= self.next_projection):
+            from ditnotes.enrichment import publish_index
+            started = time.monotonic()
+            self.native_progress.update(stage='indexing')
+            try:
+                publish_index(self.project, self.server.search_backend, projection_only=True)
+            except Exception as exc:
+                # The required end-of-job snapshot still handles retries.
+                print(f'Intermediate search refresh deferred: {exc}', file=sys.stderr, flush=True)
+            finally:
+                now = time.monotonic()
+                self.next_projection = now + max(120, 5 * (now - started))
     def progress(self,path,status):
         if self.stop.is_set():raise KeyboardInterrupt('Processing interrupted; resume next session')
         self.publish('processing',path)
@@ -234,18 +370,25 @@ class Controller:
             try:recover(candidate,ROOT)
             except (OSError,RuntimeError,ValueError):
                 if available(candidate):raise
-    def loop(self):
+    def _warm_engine(self):
+        # Model imports, allocation and startup may fail independently of the
+        # durable inventory. Only this future owns an engine until it is warm.
         from ditnotes.engine import Engine
+        engine = Engine(models_root=ROOT/'models')
+        try:
+            return engine, engine.prewarm()
+        except BaseException:
+            engine.close()
+            raise
+
+    def loop(self):
         from ditnotes.library import process,_failure_text
-        self.engine=Engine(models_root=ROOT/'models')
         from concurrent.futures import ThreadPoolExecutor
         warmer=ThreadPoolExecutor(max_workers=1,thread_name_prefix='analysis-startup')
-        warming=warmer.submit(self.engine.prewarm)
+        warming = None
         try:
             self.native_progress.begin();self.native_progress.update(stage='reconciling')
-            self.reconcile_until_ready();self.native_progress.update(stage='idle',current=None);self.publish('ready',error=self.error)
-            # Spawn model loaders without waiting; preparation/copying can proceed.
-            # Representative model forwards run in background while reconciliation proceeds.
+            self.reconcile_until_ready();self.inventory_ready.set();self.native_progress.update(stage='idle',current=None);self.publish('ready',error=self.error)
             last_receipt_scan=0.0
             while not self.stop.is_set():
                 drive_error=None
@@ -283,12 +426,27 @@ class Controller:
                     job=validate_event(event_for_payload(json.loads(row['payload']),self.c),self.c)
                     self.native_progress.update(stage='warming',current=None)
                     self.publish('warming')
-                    warmup=warming.result(timeout=300)
-                    atomic_json(ROOT/'runtime/analysis-warmup.json',warmup)
+                    if self.engine is None:
+                        if warming is None:
+                            warming = warmer.submit(self._warm_engine)
+                        try:
+                            self.engine, warmup = warming.result(timeout=300)
+                        except Exception as exc:
+                            # An engine-wide fault is not a failed clip. Keep
+                            # the job pending and retry without a busy loop.
+                            if warming.done() and warming.exception() is not None:
+                                warming = None
+                            self.requeue(row['job_id'])
+                            print(f'AI startup deferred: {exc!r}', file=sys.stderr, flush=True)
+                            self.native_progress.update(stage='failed', current=None)
+                            self.publish('error', error='AI will retry shortly. You can browse clips and save notes now.')
+                            self.stop.wait(30)
+                            continue
+                        atomic_json(ROOT/'runtime/analysis-warmup.json',warmup)
                     self.native_progress.begin(str(Path(job['destination']).relative_to(self.project)))
                     self.publish('processing',str(Path(job['destination']).relative_to(self.project)))
                     awake=subprocess.Popen(['/usr/bin/caffeinate','-i','-w',str(os.getpid())],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-                    result=self.project_call(lambda:process(job['destination'],self.project,models_root=ROOT/'models',engine=self.engine,progress=self.progress,progress_event=self.progress_event))
+                    result=self.project_call(lambda:process(job['destination'],self.project,transfer_time=job.get('started_at'),models_root=ROOT/'models',engine=self.engine,progress=self.progress,progress_event=self.progress_event))
                     if result['counts']['failed']:
                         message=f'{result["counts"]["failed"]} media file(s) failed; completed files are retained'
                         scope=Path(job['destination']).relative_to(self.project).as_posix()
@@ -339,7 +497,10 @@ class Controller:
                 self.publish('error',error=str(e))
         finally:
             warmer.shutdown(wait=True,cancel_futures=True)
-            self.engine.close()
+            if self.engine is not None:
+                self.engine.close()
+            elif warming and not warming.cancelled() and not warming.exception():
+                warming.result()[0].close()
 
 def run(cutover_intent=None):
     from ditnotes.server import create_server
@@ -364,6 +525,8 @@ def run(cutover_intent=None):
     ctl=Controller(c,server,stop);server.get_status=ctl.status
     def shutdown(*_):stop.set();threading.Thread(target=server.shutdown,daemon=True).start()
     signal.signal(signal.SIGTERM,shutdown);signal.signal(signal.SIGINT,shutdown)
+    preview = threading.Thread(target=ctl.preview_loop, args=(c,), name='preview-inventory', daemon=True)
+    preview.start()
     worker=threading.Thread(target=ctl.loop,name='ingest-worker',daemon=True);worker.start()
     try:server.serve_forever(poll_interval=.25)
     finally:
@@ -371,7 +534,7 @@ def run(cutover_intent=None):
         # Keep service.lock until every AI writer and its executors have stopped.
         # The stop command bounds this wait and kills this process group if needed.
         try:
-            worker.join();server.server_close()
+            worker.join();preview.join();server.server_close()
             with connect(c) as db:db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
             atomic_json(ROOT/'runtime/stopped.json',{'stopped_at':time.time()})
         finally:lock.close()

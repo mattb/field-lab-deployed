@@ -90,20 +90,30 @@ def register_result(project,identity,content,result,profile):
 
 def _links(project,catalog,payload,store,revision):
     notes=Path(project)/'_DIT_NOTES';summaries={}
+    images = {}
+    for row in payload['vectors']:
+        if row['kind']=='image' and ':visual:' in row['document_id']:
+            images.setdefault(row['document_id'].split(':visual:',1)[0],[]).append(row['vector'])
     for asset in catalog.get('assets',[]):
-        vectors=[r['vector'] for r in payload['vectors'] if r['kind']=='image' and r['document_id'].startswith(asset['id']+':visual:')]
+        vectors = images.get(asset['id'])
         if vectors:
             mean=np.mean(np.asarray(vectors,dtype=np.float64),axis=0);norm=np.linalg.norm(mean)
             if norm>1e-10:summaries[asset['content_id']]={'vector':(mean/norm).tolist(),'model_revision':revision['clip']+':mean-sampled-l2-v1'}
     atomic_json(notes/'clip-fingerprints.json',summaries)
     annotated=sorted({a['content_id'] for a in store.annotations() if a['source']=='operator'})
-    if not annotated:return 0,0
+    if not summaries or not set(annotated).intersection(summaries):
+        return 0,0
+    result = subprocess.run(
+        [str(ROOT/'bin/node'), str(ROOT/'search/link-candidates.mjs'), '--batch'],
+        input=json.dumps({'fingerprints':summaries,'eligible':annotated}),
+        capture_output=True, text=True, timeout=120, check=True)
+    matches = json.loads(result.stdout)
     count=0;inherited=0
     for content,packet in summaries.items():
-        eligible=[x for x in annotated if x!=content]
-        if not eligible:continue
-        result=subprocess.run([str(ROOT/'bin/node'),str(ROOT/'search/link-candidates.mjs'),'--project',str(project),'--content-id',content,'--eligible',json.dumps(eligible),'--limit','3','--threshold','.9'],capture_output=True,text=True,timeout=30,check=True)
-        candidates=json.loads(result.stdout)['candidates'];bounded={r['content_id']:{'vector':r['vector'],'model_revision':r['model_revision']} for r in candidates}
+        candidates = matches.get(content, [])
+        if not candidates:
+            continue
+        bounded = {r['content_id']:summaries[r['content_id']] for r in candidates}
         count+=len(store.suggest_links(content,packet['vector'],bounded,packet['model_revision'],threshold=.9))
         if features()['automatic_note_inheritance'] and candidates:
             ranked=sorted(candidates,key=lambda r:-r['score'] if 'score' in r else -r.get('cosine',0))
@@ -120,8 +130,17 @@ def _links(project,catalog,payload,store,revision):
 def _publish(project,backend,projection_only=False):
     from .library import _lock,_read
     project=Path(project);notes=project/'_DIT_NOTES'
-    with _lock(notes):
-        catalog=_read(notes/'catalog.json',{})
+    def publish_if_current(catalog):
+        # A probe or a new transfer may have advanced the inventory during
+        # embedding. Preserve it. Snapshots overlays that delta for readers.
+        with _lock(notes):
+            live = _read(notes/'catalog.json', {})
+            if live.get('inventory_revision') == catalog.get('inventory_revision'):
+                atomic_json(notes/'catalog.json',catalog)
+
+    with _lock(notes,'.projection.lock'):
+        with _lock(notes):
+            catalog=_read(notes/'catalog.json',{})
         if not catalog:return {'ready':False,'reason':'No catalog yet'}
         with ProjectStore(migrate_store(project),project_id=catalog['project']['id']) as store:
             from .identity_grouping import regroup
@@ -135,13 +154,13 @@ def _publish(project,backend,projection_only=False):
             payload=build(project,catalog,backend._infer,ready['revision'])
             snapshot=read_snapshot(project)
             if not snapshot or snapshot['catalog'].get('search_projection',{}).get('edit_revision')!=edit_revision:raise RuntimeError('Search snapshot failed edit revision verification')
-            atomic_json(notes/'catalog.json',catalog)
+            publish_if_current(catalog)
             links,inherited=(0,0) if projection_only else _links(project,catalog,payload,store,ready['revision'])
             if inherited:
                 store.db.execute('BEGIN')
                 try:catalog['search_projection']=project_documents(catalog,store);edit_revision=store.edit_revision
                 finally:store.db.commit()
-                payload=build(project,catalog,backend._infer,ready['revision']);atomic_json(notes/'catalog.json',catalog)
+                payload=build(project,catalog,backend._infer,ready['revision']);publish_if_current(catalog)
             store.mark_indexed(edit_revision)
             return {'ready':True,'edit_revision':edit_revision,'indexed_edit_revision':store.indexed_edit_revision,'vectors':len(payload['vectors']),'suggestions':links,'grouping':grouping}
 

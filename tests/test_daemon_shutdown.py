@@ -83,6 +83,7 @@ class Shutdown(unittest.TestCase):
         class Controller:
             def __init__(self,*args):pass
             def status(self):return {}
+            def preview_loop(inner,config):release_worker.wait(10)
             def loop(inner):
                 worker_started.set()
                 if not release_worker.wait(10):raise AssertionError('test failed to release writer')

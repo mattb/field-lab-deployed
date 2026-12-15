@@ -5,7 +5,7 @@ import {apiPath} from './multivolume.js';
 
 import {ReactTags} from 'react-tag-autocomplete';
 
-export function AssetTags({contentId,projectId,onChanged,apiBase='',readOnly=false}){
+export function AssetTags({contentId,assetId,projectId,onChanged,apiBase='',readOnly=false}){
  const [text,setText]=useState(''),[saved,setSaved]=useState([]),[vocabulary,setVocabulary]=useState([]);
  const [loaded,setLoaded]=useState(false),[loading,setLoading]=useState(true),[saving,setSaving]=useState(false);
  const [error,setError]=useState(''),[conflict,setConflict]=useState(false),[status,setStatus]=useState('');
@@ -26,23 +26,35 @@ export function AssetTags({contentId,projectId,onChanged,apiBase='',readOnly=fal
   loadRequest.current?.abort();const controller=new AbortController();loadRequest.current=controller;
   if(replace){setLoading(true);setError('');}
   try{
-   const response=await fetch(apiPath(apiBase,'/api/asset-tags?content_id='+encodeURIComponent(contentId)),{cache:'no-store',signal:controller.signal});
+   const response=await fetch(apiPath(apiBase,'/api/asset-tags?content_id='+encodeURIComponent(contentId)),{cache:'no-store',signal:AbortSignal.any([controller.signal,AbortSignal.timeout(15000)])});
    const data=await response.json();if(!response.ok)throw Error(data.error||'Could not load tags');
    if(!alive.current||controller.signal.aborted)return;
    setVocabulary(data.vocabulary||[]);if(data.project_id)project.current=apiBase?projectId:data.project_id;
    if(replace){
     savedRef.current=data.tags||[];setSaved(savedRef.current);revision.current=data.revision;
-    const restored=restoreTagDraft(discardDraft?null:readTagDraft(draftKey()),savedRef.current,revision.current);
+    const earlyKey=assetId&&assetId!==contentId&&project.current?tagDraftKey(project.current,assetId):null;
+    const currentDraft=readTagDraft(draftKey());
+    const earlyDraft=readTagDraft(earlyKey);
+    const draft=discardDraft?null:currentDraft||earlyDraft;
+    const restored=restoreTagDraft(draft,savedRef.current,revision.current);
+    if(earlyDraft&&!currentDraft){
+     if(restored.keep)writeTagDraft(draftKey(),draft);
+     writeTagDraft(earlyKey,null);
+    }
     query.current='';setQueryText('');if(input.current)input.current.input.value='';
     textRef.current=restored.value;setText(restored.value);setLoaded(true);blocked.current=restored.conflict;setConflict(restored.conflict);setStatus('');
     if(!restored.keep)writeTagDraft(draftKey(),null);
     if(restored.conflict)setError('Tags changed elsewhere. Your entry is kept; load the saved tags to review them.');
    }
-  }catch(reason){if(alive.current&&!controller.signal.aborted&&replace)setError(reason.message);}
+  }catch(reason){if(alive.current&&!controller.signal.aborted&&replace)setError(reason instanceof TypeError||reason.name==='TimeoutError'?'Check Field Lab AI Progress and retry. Your draft stays in this browser.':reason.message);}
   finally{if(alive.current&&!controller.signal.aborted&&replace)setLoading(false);}
  }
  useEffect(()=>{alive.current=true;load();return()=>{alive.current=false;loadRequest.current?.abort();};},[contentId,apiBase]);
- useEffect(()=>{if(!loaded)return;const timer=setInterval(()=>void load(false),10000);return()=>clearInterval(timer);},[loaded,contentId]);
+ useEffect(()=>{
+  const refresh=()=>{if(!savingRef.current)void load();};
+  window.addEventListener('field-lab-tags-changed',refresh);
+  return()=>window.removeEventListener('field-lab-tags-changed',refresh);
+ },[contentId,apiBase]);
  async function save(){
   if(readOnly||!loaded||blocked.current)return;
   if(savingRef.current){resave.current=true;return;}
@@ -51,7 +63,7 @@ export function AssetTags({contentId,projectId,onChanged,apiBase='',readOnly=fal
   if(sameTags(tags,savedRef.current))return;
   savingRef.current=true;setSaving(true);setError('');setStatus('Saving…');
   try{
-   const response=await fetch(apiPath(apiBase,'/api/asset-tags'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({content_id:contentId,tags,base_revision:revision.current})});
+   const response=await fetch(apiPath(apiBase,'/api/asset-tags'),{method:'POST',signal:AbortSignal.timeout(45000),headers:{'Content-Type':'application/json'},body:JSON.stringify({content_id:contentId,tags,base_revision:revision.current})});
    const data=await response.json();
    if(!response.ok){
     if(response.status===409){blocked.current=true;if(alive.current)setConflict(true);}
@@ -69,7 +81,7 @@ export function AssetTags({contentId,projectId,onChanged,apiBase='',readOnly=fal
    setSaved(savedRef.current);setVocabulary(data.vocabulary||[]);
    const next=savedDraft(textRef.current,submitted,savedRef.current);textRef.current=next;setText(next);remember(next);
    setStatus(sameTags(parseTags([next,query.current].join(', ')),savedRef.current)?'Saved':'');onChanged?.();
-  }catch(reason){if(alive.current){setError(reason.message);setStatus('');}}
+  }catch(reason){if(alive.current){setError(reason instanceof TypeError||reason.name==='TimeoutError'?'Check Field Lab AI Progress and retry. Your draft stays in this browser.':reason.message);setStatus('');}}
   finally{
    savingRef.current=false;if(alive.current){setSaving(false);if(resave.current&&!blocked.current){resave.current=false;void save();}}
   }

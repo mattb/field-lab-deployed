@@ -2,13 +2,18 @@ import React,{useMemo,useState} from 'react';
 import {compareEntries,folderTree} from './browse.js';
 import {safeLocalUrl} from './data.js';
 import {personLabel} from './PeopleReview.jsx';
-export function GlobalNav({assets,data,selection,onSelect,onFaces,onChat,sort,setSort,collapsed,setCollapsed,profiles=[]}){
+export function GlobalNav({assets,data,selection,onSelect,onFaces,onDuplicates,onChat,sort,setSort,collapsed,setCollapsed,profiles=[]}){
  const [width,setWidth]=useState(()=>{try{return Math.max(160,Math.min(480,Number(localStorage.getItem('fieldlab-nav-width'))||230));}catch{return 230;}});
  const resize=value=>{value=Math.max(160,Math.min(480,value));setWidth(value);try{localStorage.setItem('fieldlab-nav-width',String(value));}catch{}};
  const [expanded,setExpanded]=useState(new Set(['Files','Tags','People']));
  const tree=useMemo(()=>folderTree(assets,data.asset_times),[assets,data.asset_times]);
  const compare=compareEntries(sort),toggle=id=>setExpanded(old=>{const next=new Set(old);next.has(id)?next.delete(id):next.add(id);return next;});
- const fileCount=entry=>assets.filter(a=>entry.contents.includes(a.content_id||a.id)).length;
+ const counts=useMemo(()=>{
+  const totals=new Map();
+  for(const a of assets){const id=a.content_id||a.id;totals.set(id,(totals.get(id)||0)+1);}
+  return totals;
+ },[assets]);
+ const fileCount=entry=>Array.from(new Set(entry.contents)).reduce((n,id)=>n+(counts.get(id)||0),0);
  const faces=(data.people||[]).map(f=>({...f,name:personLabel(f)+(profiles.length&&f.primary_label?' · '+f.primary_label:''),count:fileCount(f)})).sort(compare),tags=(data.tags||[]).map(t=>({...t,count:fileCount(t)})).sort(compare);
  const active=(type,id)=>selection?.type===type&&selection.id===id;
  function row(type,id,name,count,depth=0,image=null){return <button className={'nav-entry '+(active(type,id)?'active':'')} style={{paddingLeft:12+depth*14}} onClick={()=>onSelect({type,id,name})} title={name} key={type+id}>{image&&<img src={safeLocalUrl(image)} alt=""/>}<span>{name}</span><small>({count})</small></button>;}
@@ -18,6 +23,7 @@ export function GlobalNav({assets,data,selection,onSelect,onFaces,onChat,sort,se
  {section('Files',assets.length,()=>onSelect({type:'files',id:'',name:'Files'}),<>{tree.children.sort(compare).map(node=>directory(node))}{assets.filter(a=>!a.relative_path.includes('/')).sort((a,b)=>compare({id:a.id,name:a.name,created_at:data.asset_times?.[a.id]},{id:b.id,name:b.name,created_at:data.asset_times?.[b.id]})).map(a=><button className="nav-entry" key={a.id} onClick={()=>onSelect({type:'asset',id:a.id,name:a.name})}>{a.name}</button>)}</>)}
  {section('Tags',tags.length,()=>onSelect({type:'tags',id:'',name:'Tags'}),tags.map(t=>row('tags',t.id,t.name,t.count)))}
  {section('People',faces.length,onFaces,faces.map(f=>row('people',f.id,f.name,f.count,0,f.sample?.crop_ref||f.sample?.frame_ref)))}
+ {onDuplicates&&<button className="nav-root nav-chat" onClick={onDuplicates}>Duplicates</button>}
  <button className="nav-root nav-chat" onClick={onChat}>Chat</button>
  </>}</nav>{!collapsed&&<div className="nav-resizer" role="separator" tabIndex={0} aria-label="Resize navigation" aria-orientation="vertical" aria-valuenow={width} aria-valuemin={160} aria-valuemax={480} onKeyDown={e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();resize(e.key==='Home'?160:e.key==='End'?480:width+(e.key==='ArrowRight'?16:-16));}}} onPointerDown={e=>{e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);e.currentTarget.dataset.start=String(e.clientX);e.currentTarget.dataset.width=String(width);}} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))resize(Number(e.currentTarget.dataset.width)+e.clientX-Number(e.currentTarget.dataset.start));}} onPointerUp={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))e.currentTarget.releasePointerCapture(e.pointerId);}}/>}</>;
 }

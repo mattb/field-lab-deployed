@@ -2,6 +2,9 @@ import React, {useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {normalizeCatalog,buildDocuments,stamp,folderOf,safeLocalUrl} from './data.js';
 import './style.css';
+import {clipLocations,clipMatches} from './clip-locations.js';
+import {DuplicateReview} from './DuplicateReview.jsx';
+import {IngestProgress,fetchRevision,fetchLocalCatalog} from './LibraryProgress.jsx';
 import {ChatPanel} from './ChatPanel.jsx';
 import {PeopleReview} from './PeopleReview.jsx';
 import {MetadataPanel} from './MetadataPanel.jsx';
@@ -18,6 +21,7 @@ import {watchWorker,workerErrorMessage} from './worker-lifecycle.js';
 function Icon({name,size=18,...props}){const paths={search:<><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></>,play:<path d="m9 5 10 7-10 7Z"/>,folder:<path d="M3 7V5h6l2 2h10v13H3Z"/>,film:<><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 3v18M17 3v18M3 8h4M3 16h4M17 8h4M17 16h4"/></>,sound:<><path d="M4 9v6h4l5 4V5L8 9Z"/><path d="M17 8a6 6 0 0 1 0 8M20 5a10 10 0 0 1 0 14"/></>,close:<path d="m6 6 12 12M6 18 18 6"/>,arrow:<path d="M5 12h14m-6-6 6 6-6 6"/>,refresh:<><path d="M20 7a9 9 0 1 0 1 8M20 3v5h-5"/></>,spark:<path d="m12 3 2.6 6.4L21 12l-6.4 2.6L12 21l-2.6-6.4L3 12l6.4-2.6Z"/>,check:<path d="m5 12 4 4L19 6"/>,chevron:<path d="m9 6 6 6-6 6"/>};return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" {...props}>{paths[name]||paths.film}</svg>;}
 function HighlightText({text,query}){const terms=(query||'').trim().split(/\s+/).filter(x=>x.length>1).map(x=>x.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'));if(!terms.length)return text;const re=new RegExp(`(${terms.join('|')})`,'ig');return String(text).split(re).map((p,i)=>i%2?<mark key={i}>{p}</mark>:p);}
 function Placeholder({audio=false}){return <div className={`placeholder ${audio?'audio-placeholder':''}`}><Icon name={audio?'sound':'film'} size={32}/>{audio&&<div className="waveform">{[14,28,40,22,50,34,20,44,56,24,38,18,48,30,16,40,28,54,24,42,18,32].map((h,i)=><i key={i} style={{height:h}}/>)}</div>}</div>;}
+const emptyProfiles=[];
 function Thumbnail({url,audio=false,alt='',className=''}){const [failed,setFailed]=useState(false);useEffect(()=>setFailed(false),[url]);const src=safeLocalUrl(url);return <div className={`thumbnail ${className}`}>{src&&!failed?<img src={src} alt={alt} loading="lazy" onError={()=>setFailed(true)}/>:<Placeholder audio={audio}/>}</div>;}
 function App(){
  const [catalog,setCatalog]=useState(null),[readiness,setReadiness]=useState({}),[loadError,setLoadError]=useState(''),[loading,setLoading]=useState(true),[revision,setRevision]=useState(0),[workerRevision,setWorkerRevision]=useState(0);
@@ -25,88 +29,157 @@ function App(){
  const [ingestStatus,setIngestStatus]=useState(null),[shoot,setShoot]=useState(null),[volumeId,setVolumeId]=useState('');
  const [searchMode,setSearchMode]=useState('all'),[capabilities,setCapabilities]=useState({});
  const [query,setQuery]=useState(''),[kind,setKind]=useState('all'),[folder,setFolder]=useState(''),[selectedId,setSelectedId]=useState(''),[tab,setTab]=useState('transcript');
- const [results,setResults]=useState([]),[searchState,setSearchState]=useState({stage:'text',busy:false}),[indexState,setIndexState]=useState({phase:'starting',label:'Loading…'}),[warning,setWarning]=useState('');
+ const [rawResults,setResults]=useState([]),[searchState,setSearchState]=useState({stage:'text',busy:false}),[indexState,setIndexState]=useState({phase:'starting',label:'Loading…'}),[warning,setWarning]=useState('');
  const [playhead,setPlayhead]=useState(0),[jump,setJump]=useState(null),[mediaError,setMediaError]=useState(''),[readyRevision,setReadyRevision]=useState(0);
+ const revisions=useRef(new Map());
+ const [visibleCount,setVisibleCount]=useState(100);
+ useEffect(()=>setVisibleCount(100),[selection,kind,volumeId,sort]);
  const workerRef=useRef(null),queryId=useRef(0),searchRef=useRef(null),mediaRef=useRef(null),activeTranscriptRef=useRef(null);
  useEffect(()=>{
-  const abort=new AbortController();let timer,first=true;
+  const abort=new AbortController();let timer;
   async function poll(){
    try{
-    const shootResponse=await fetch('/api/shoot',{signal:abort.signal,cache:'no-store'});
+    const signal=AbortSignal.any([abort.signal,AbortSignal.timeout(30000)]);
+    const shootResponse=await fetch('/api/shoot',{signal,cache:'no-store'});
     if(!shootResponse.ok&&shootResponse.status!==404)throw Error('Shoot library unavailable');
     const shootInfo=shootResponse.ok?await shootResponse.json():null;
-    const [raw,ready,status]=await Promise.all([
-     fetch(shootInfo?'/api/shoot/catalog':'/api/catalog',{signal:abort.signal,cache:'no-store'}).then(r=>{if(!r.ok)throw new Error(`Library returned ${r.status}`);return r.json();}),
-     fetch('/api/readiness',{signal:abort.signal,cache:'no-store'}).then(r=>r.ok?r.json():{}),
-     fetch('/api/status',{signal:abort.signal,cache:'no-store'}).then(r=>r.ok?r.json():null).catch(()=>null)
-    ]);
+    const raw=shootInfo ? await fetchRevision('/api/shoot/catalog',revisions.current,abort.signal)
+      : await fetchLocalCatalog(revisions.current,abort.signal,live=>{
+        setCatalog(normalizeCatalog(live));setLoadError('');setLoading(false);
+      });
     if(abort.signal.aborted)return;
-    const normalized=normalizeCatalog(raw);
-    setCatalog(old=>old&&(shootInfo?JSON.stringify(old)===JSON.stringify(normalized):raw.updated_at!=null?old.updated_at===raw.updated_at:JSON.stringify(old)===JSON.stringify(normalized))?old:normalized);
-    setReadiness(old=>JSON.stringify(old)===JSON.stringify(ready)?old:ready);
-    setShoot(old=>JSON.stringify(old)===JSON.stringify(shootInfo)?old:shootInfo);setIngestStatus(status);setLoadError('');setLoading(false);first=false;
-   }catch(error){if(!abort.signal.aborted){if(first){setLoadError(error.message);setLoading(false);}else setIngestStatus({phase:'error',last_error:error.message});}}
+    if(raw)setCatalog(normalizeCatalog(raw));
+    setShoot(old=>JSON.stringify(old)===JSON.stringify(shootInfo)?old:shootInfo);
+    setLoadError('');setLoading(false);
+   }catch(error){if(!abort.signal.aborted){if(!revisions.current.get('/api/catalog')&&!revisions.current.get('/api/shoot/catalog')){setLoadError('Connection delayed. Retrying automatically.');setLoading(false);}else setIngestStatus({phase:'error',last_error:error.message});}}
    finally{if(!abort.signal.aborted)timer=setTimeout(poll,3000);}
   }
   poll();return()=>{abort.abort();clearTimeout(timer);};
  },[revision]);
- useEffect(()=>{const abort=new AbortController();let timer;async function poll(){try{const r=await fetch(shoot?'/api/shoot/browse':'/api/browse',{signal:abort.signal,cache:'no-store'});if(!r.ok)throw Error('Navigation unavailable');const data=await r.json();if(!abort.signal.aborted)setBrowse(old=>JSON.stringify(old)===JSON.stringify(data)?old:data);}catch(e){if(!abort.signal.aborted)setWarning(e.message);}finally{if(!abort.signal.aborted)timer=setTimeout(poll,3000);}}poll();return()=>{abort.abort();clearTimeout(timer);};},[revision,!!shoot]);
- useEffect(()=>{if(!catalog)return;setSelectedId(old=>old==='none'?'none':catalog.assets.some(a=>a.id===old)?old:catalog.assets[0]?.id||'');const worker=new Worker(new URL('./search.worker.js',import.meta.url),{type:'module'});workerRef.current=worker;setWarning('');setIndexState({phase:'starting',label:'Preparing search…'});const dispose=watchWorker(worker,workerRef,{message:({data:m})=>{if(m.type==='status'){setIndexState(m);if(m.phase==='ready')setReadyRevision(x=>x+1);}if(m.type==='warning')setWarning(m.message);if(m.type==='capabilities')setCapabilities(m);if(m.type==='lexical-ready'){setIndexState(s=>({...s,lexicalReady:true}));setReadyRevision(x=>x+1);}if(m.type==='results'&&m.id===queryId.current){setResults(m.results);setSearchState({stage:m.stage,busy:false,elapsed:m.elapsed,partial:m.partial});}},error:e=>{setWarning(workerErrorMessage(e));setIndexState({phase:'error',label:'Search unavailable · browsing is ready'});}});worker.postMessage({type:'init',documents:buildDocuments(catalog),projectId:catalog.project.id||catalog.project.uuid||catalog.project.name,readiness,catalogRevision:catalog.catalog_revision,vectorsUrl:shoot?'/api/shoot/vectors':undefined});return dispose;},[catalog,readiness,workerRevision,!!shoot]);
+ // Slow model readiness or a stalled progress endpoint must never delay a
+ // catalog publication, navigation or edits. Poll each independently.
+ useEffect(()=>{
+  const abort=new AbortController();
+  const timers=new Map();
+  async function poll(url,apply,interval){
+   try{
+    const signal=AbortSignal.any([abort.signal,AbortSignal.timeout(8000)]);
+    const response=await fetch(url,{signal,cache:'no-store'});
+    const value=response.ok?await response.json():null;
+    if(!abort.signal.aborted)apply(value);
+   }catch{if(!abort.signal.aborted)apply(null);}
+   finally{if(!abort.signal.aborted)timers.set(url,setTimeout(()=>poll(url,apply,interval),interval));}
+  }
+  poll('/api/status',setIngestStatus,3000);
+  poll('/api/readiness',value=>setReadiness(old=>JSON.stringify(old)===JSON.stringify(value||{})?old:value||{}),15000);
+  return()=>{abort.abort();timers.forEach(id=>clearTimeout(id));};
+ },[]);
+ useEffect(()=>{
+  const abort=new AbortController();
+  let timer;
+  async function poll(){
+   try{
+    const data=await fetchRevision(shoot?'/api/shoot/browse':'/api/browse',revisions.current,abort.signal);
+    if(data&&!abort.signal.aborted)setBrowse(data);
+   }catch(error){if(!abort.signal.aborted)setWarning(error.message);}
+   finally{if(!abort.signal.aborted)timer=setTimeout(poll,3000);}
+  }
+  if(catalog)poll();
+  return()=>{abort.abort();clearTimeout(timer);};
+ },[!!catalog,!!shoot,revision]);
+ useLayoutEffect(()=>{
+  const media=mediaRef.current;
+  return ()=>{if(media){media.pause();media.removeAttribute('src');media.load();}};
+ },[selectedId,searchMode==='people',searchMode==='duplicates',catalog?.assets.find(a=>a.id===selectedId)?.available]);
+ useEffect(()=>{if(!catalog)return;setSelectedId(old=>old==='none'?'none':catalog.assets.some(a=>a.id===old)?old:catalog.assets[0]?.id||'');},[catalog]);
+ // Keep search running through bursts of new clip publications. The latest
+ // catalog is applied at the trailing edge even if arrivals never stop.
+ const [searchCatalog,setSearchCatalog]=useState(null), lastSearchBuild=useRef(0);
+ useEffect(()=>{
+  if(!catalog)return;
+  const refresh=()=>{lastSearchBuild.current=Date.now();setSearchCatalog(catalog);};
+  const wait=lastSearchBuild.current+15000-Date.now();
+  if(wait<=0||!searchCatalog||catalog.project.id!==searchCatalog.project.id){refresh();return;}
+  const timer=setTimeout(refresh,wait);
+  return()=>clearTimeout(timer);
+ },[catalog]);
+ useEffect(()=>{const catalog=searchCatalog;if(!catalog)return;const worker=new Worker(new URL('./search.worker.js',import.meta.url),{type:'module'});workerRef.current=worker;setWarning('');setIndexState({phase:'starting',label:'Preparing search…'});const dispose=watchWorker(worker,workerRef,{message:({data:m})=>{if(m.type==='status'){setIndexState(m);if(m.phase==='ready')setReadyRevision(x=>x+1);}if(m.type==='warning')setWarning(m.message);if(m.type==='capabilities')setCapabilities(m);if(m.type==='lexical-ready'){setIndexState(s=>({...s,lexicalReady:true}));setReadyRevision(x=>x+1);}if(m.type==='results'&&m.id===queryId.current){setResults(m.results);setSearchState({stage:m.stage,busy:false,elapsed:m.elapsed,partial:m.partial});}},error:e=>{setWarning(workerErrorMessage(e));setIndexState({phase:'error',label:'Search unavailable · browsing is ready'});}});worker.postMessage({type:'init',documents:buildDocuments(catalog),projectId:catalog.project.id||catalog.project.uuid||catalog.project.name,readiness,catalogRevision:catalog.catalog_revision,vectorsUrl:shoot?'/api/shoot/vectors':undefined});return dispose;},[searchCatalog,readiness,workerRevision,!!shoot]);
  useLayoutEffect(()=>{const id=++queryId.current;setResults([]);if(['chat','people'].includes(searchMode)||!query.trim()){setResults([]);setSearchState({stage:'text',busy:false});workerRef.current?.postMessage({type:'cancel',id});return;}setSearchState(s=>({...s,busy:true}));const t=setTimeout(()=>workerRef.current?.postMessage({type:'query',id,query:query.trim(),mode:searchMode,filters:{kind,folder:searchMode==='all'?'':folder}}),170);return()=>clearTimeout(t);},[query,kind,folder,searchMode,readyRevision]);
  useEffect(()=>{const fn=e=>{if((e.metaKey||e.ctrlKey)&&e.key==='k'){e.preventDefault();searchRef.current?.focus();}if(e.key==='Escape'&&document.activeElement===searchRef.current)setQuery('');};window.addEventListener('keydown',fn);return()=>window.removeEventListener('keydown',fn);},[]);
- const assets=catalog?.assets||[],selected=assets.find(a=>a.id===selectedId),folders=useMemo(()=>[...new Set(assets.map(a=>folderOf(a.relative_path)).filter(Boolean))].sort(),[catalog]);
- const profiles=shoot?.profiles||[],volume=profiles.find(p=>p.id===volumeId),selectedScope=selected?assetScope(selected):null;
- const navAssets=assets.filter(a=>assetOnVolume(a,volumeId)).map(navAsset);
+ const locations=useMemo(()=>clipLocations(catalog?.assets||[]),[catalog]);
+ const assets=locations.clips;
+ const results=useMemo(()=>clipMatches(rawResults,locations),[rawResults,locations]);
+ const selected=catalog?.assets.find(a=>a.id===selectedId);
+ const copies=locations.locations.get(selectedId);
+ const folders=useMemo(()=>[...new Set(assets.map(a=>folderOf(a.relative_path)).filter(Boolean))].sort(),[catalog]);
+ const profiles=shoot?.profiles||emptyProfiles,volume=profiles.find(p=>p.id===volumeId),selectedScope=selected?assetScope(selected):null;
+ const navAssets=useMemo(()=>assets.filter(a=>assetOnVolume(a,volumeId)).map(navAsset),[catalog,volumeId]);
  const selectedApi=selected?assetForApi(selected):null;
- const matchSelects=scopedSelects(timedSelects(results,assets),assets);
- const profileCatalog=volumeId?scopedCatalog(catalog||{assets:[]},volumeId):catalog;
+ const matchSelects=useMemo(()=>scopedSelects(timedSelects(results,assets),assets),[results,catalog]);
+ const browseCatalog=useMemo(()=>({...catalog,assets}),[catalog,assets]);
+ const profileCatalog=useMemo(()=>volumeId?scopedCatalog(browseCatalog,volumeId):browseCatalog,[browseCatalog,volumeId]);
  const bridgeScope=selectedScope?.apiBase||(volumeId?'/primaries/'+volumeId:'');
- const filtered=assets.filter(a=>assetOnVolume(a,volumeId)&&(kind==='all'||a.kind===kind)&&(selection.type==='asset'?a.id===selection.id:selection.type==='tags'&&!selection.id?browse.tags.some(t=>t.contents.includes(a.content_id||a.id)):matchesBrowse(selection.type==='files'?navAsset(a):a,selection,browse))).sort((a,b)=>compareEntries(sort)({id:a.id,name:a.name,created_at:browse.asset_times?.[a.id],count:0},{id:b.id,name:b.name,created_at:browse.asset_times?.[b.id],count:0}));
- useEffect(()=>{if(query.trim()||searchMode!=='all')return;if(!filtered.some(a=>a.id===selectedId)){setSelectedId(filtered[0]?.id||'none');setJump(null);}},[selection,browse,kind,catalog,selectedId,query,searchMode,volumeId]);
+ const filtered=useMemo(()=>assets.filter(a=>assetOnVolume(a,volumeId)&&(kind==='all'||a.kind===kind)&&(selection.type==='asset'?a.id===locations.resolve(selection.id):selection.type==='tags'&&!selection.id?browse.tags.some(t=>t.contents.includes(a.content_id||a.id)):matchesBrowse(selection.type==='files'?navAsset(a):a,selection,browse))).sort((a,b)=>compareEntries(sort)({id:a.id,name:a.name,created_at:browse.asset_times?.[a.id],count:0},{id:b.id,name:b.name,created_at:browse.asset_times?.[b.id],count:0})),[catalog,volumeId,selection,browse,kind,sort]);
+ useEffect(()=>{if(query.trim()||searchMode!=='all')return;if(!filtered.some(a=>a.id===locations.resolve(selectedId))){setSelectedId(filtered[0]?.id||'none');setJump(null);}},[selection,browse,kind,catalog,selectedId,query,searchMode,volumeId]);
  const byId=useMemo(()=>new Map(assets.map(a=>[a.id,a])),[catalog]);
  const totalDuration=assets.reduce((n,a)=>n+a.duration,0),totalHighlights=assets.reduce((n,a)=>n+a.highlights.length,0);
  const searching=!['chat','people'].includes(searchMode)&&!!query.trim();
  function navigate(value){setQuery('');setSearchMode('all');setSelection(value);setFolder(value.type==='files'?value.id:'');if(value.type==='asset')selectAsset(value.id);}
- function selectAsset(id,time=0){setSelectedId(id);setJump({time,nonce:Date.now()});setPlayhead(time);setMediaError('');}
+ function selectAsset(id,time=0){setSelectedId(locations.resolve(id));setJump({time,nonce:Date.now()});setPlayhead(time);setMediaError('');}
  useEffect(()=>{setMediaError('');setPlayhead(jump?.time||0);},[selectedId]);
  useEffect(()=>{if(jump&&mediaRef.current?.readyState>=1)mediaRef.current.currentTime=jump.time;},[jump,selectedId]);
  function mediaReady(){if(jump&&mediaRef.current)mediaRef.current.currentTime=jump.time;}
  function seek(time){selectAsset(selectedId,time);}
+ const multiStream=useMemo(()=>selected&&new Set(selected.transcript.map(s=>s.stream).filter(s=>s!=null)).size>1,[selected]);
  const activeSentence=selected?.transcript.findIndex((s,i)=>playhead>=s.start&&playhead<(s.end>s.start?s.end:(selected.transcript[i+1]?.start||s.start+5)));
+ function openReview(mode){
+  const connected=profiles.filter(p=>p.available===true);
+  if(!volumeId&&connected.length===1)setVolumeId(connected[0].id);
+  setQuery('');setSearchMode(mode);
+  if(mode==='people')setSelection({type:'people',id:'',name:'People'});
+ }
+ const navigation=useMemo(()=><GlobalNav assets={navAssets} profiles={profiles} data={browse} selection={selection} onSelect={navigate} onFaces={()=>openReview('people')} onDuplicates={()=>openReview('duplicates')} onChat={()=>{setQuery('');setSearchMode('chat');}} sort={sort} setSort={setSort} collapsed={navCollapsed} setCollapsed={setNavCollapsed}/>,[navAssets,profiles,browse,selection,sort,navCollapsed,volumeId]);
  const statusReady=indexState.phase==='ready',statusLoading=['loading','indexing','starting'].includes(indexState.phase);
  const resultLabel={all:'Matches',text:'Text',hybrid:'Text',reranked:'Text',images:'Images', 'images-pending':'Loading images', 'images-unavailable':'Image search unavailable'}[searchState.stage]||'Text matches';
  return <div className="app-shell">
-  <header className="topbar"><h1>{catalog?.project.name||'Media library'}</h1><div className="topbar-actions">{catalog?.assets?.length>0&&(!shoot||(selected?selected.available!==false:volume?.available!==false)&&(selectedScope||volumeId))&&<PremiereBridge key={catalog.project.id+bridgeScope} apiBase={bridgeScope}/>}<button className="icon-button refresh" onClick={()=>setRevision(x=>x+1)} title="Refresh" aria-label="Refresh library"><Icon name="refresh"/></button></div></header>
-  <div className="global-layout"><GlobalNav assets={navAssets} profiles={profiles} data={browse} selection={selection} onSelect={navigate} onFaces={()=>{setQuery('');setSearchMode('people');setSelection({type:'people',id:'',name:'People'});}} onChat={()=>{setQuery('');setSearchMode('chat');}} sort={sort} setSort={setSort} collapsed={navCollapsed} setCollapsed={setNavCollapsed}/><main>
-   {(ingestStatus?.active||ingestStatus?.pending>0||['error','waiting_for_drive'].includes(ingestStatus?.phase))&&<div className="ingest-status" role="status">{ingestStatus.phase==='waiting_for_drive'?ingestStatus.last_error:ingestStatus.phase==='error'?'Check AI Indexer for the next step.':ingestStatus.active?`Processing ${ingestStatus.active}${ingestStatus.pending>0?` · ${ingestStatus.pending} queued`:''}`:`${ingestStatus.pending} queued`}</div>}
-   {shoot&&<div className="volume-bar"><label>Browse volume<select aria-label="Browse volume" value={volumeId} onChange={e=>{setVolumeId(e.target.value);setSelection({type:'files',id:'',name:'Files'});setQuery('');setSearchMode('all');}}><option value="">All volumes</option>{profiles.map(profile=><option key={profile.id} value={profile.id}>{volumeLabel(profile)}</option>)}</select></label><span>Ingest: {profiles.find(p=>p.id===shoot.active_primary)?.label||'Not selected'}</span>{shoot.pending_cutover&&<span role="status">Primary cutover pending</span>}{volume&&<BackupSets key={volume.id} shoot={shoot} primary={volume}/>}{profiles.filter(p=>p.metadata_error&&(!volumeId||p.id===volumeId)).map(p=><span role="alert" key={p.id}>{p.label}: showing saved metadata; refresh failed. {p.metadata_error}</span>)}</div>}
+  <header className="topbar"><h1>{catalog?.project.name||'Media library'}</h1><div className="topbar-actions">{catalog?.assets?.length>0&&(!shoot||(selected?selected.available!==false:volume?.available!==false)&&(selectedScope||volumeId))&&<PremiereBridge key={catalog.project.id+bridgeScope} apiBase={bridgeScope}/>}<a className="diagnostics-link" href="/api/diagnostics" download>Export diagnostics</a><button className="icon-button refresh" onClick={()=>setRevision(x=>x+1)} title="Refresh" aria-label="Refresh library"><Icon name="refresh"/></button></div></header>
+  <div className="global-layout">{navigation}<main>
+   <IngestProgress status={ingestStatus} assets={catalog?.assets||[]}/>
+   {shoot&&<div className="volume-bar"><label>Browse volume<select aria-label="Browse volume" value={volumeId} onChange={e=>{setVolumeId(e.target.value);setSelection({type:'files',id:'',name:'Files'});setQuery('');setSearchMode('all');}}><option value="">All volumes</option>{profiles.map(profile=><option key={profile.id} value={profile.id}>{volumeLabel(profile)}</option>)}</select></label><span>Ingest: {profiles.find(p=>p.id===shoot.active_primary)?.label||'Not selected'}</span>{shoot.pending_cutover&&<span role="status">Primary cutover pending</span>}{volume&&<BackupSets key={volume.id} shoot={shoot} primary={volume}/>}{profiles.filter(p=>p.metadata_error&&(!volumeId||p.id===volumeId)).map(p=><span role="alert" key={p.id}>{p.label}: showing the last saved Library. Check the drive connection and export diagnostics if this continues.</span>)}</div>}
    <section className="search-section">
     <div className="search-box"><Icon name="search" size={23}/><input ref={searchRef} value={query} onChange={e=>{setQuery(e.target.value);setSearchMode('all');setFolder('');setSelection({type:'files',id:'',name:'Files'});}} placeholder="Search all files, transcripts, notes, images and people" aria-label="Search project" autoComplete="off" spellCheck="false"/>{query?<button className="icon-button" onClick={()=>setQuery('')} aria-label="Clear search"><Icon name="close" size={14}/></button>:<kbd>⌘ K</kbd>}</div>
-    {!statusReady&&<div className="search-foot"><div className="search-status" role="status"><span className={`status-dot ${statusReady?'ready':statusLoading?'loading':''}`}/><span>{indexState.phase==='ready'?'Search ready':indexState.label}{indexState.phase==='indexing'&&` ${indexState.done}/${indexState.total}`}</span></div></div>}
+    {!statusReady&&query.trim()&&<div className="search-foot"><div className="search-status" role="status"><span className={`status-dot ${statusReady?'ready':statusLoading?'loading':''}`}/><span>{indexState.phase==='ready'?'Search ready':indexState.label}{indexState.phase==='indexing'&&` ${indexState.done}/${indexState.total}`}</span></div></div>}
     {warning&&<div className="notice"><span>{warning}</span>{indexState.phase==='error'&&<button className="text-button" onClick={()=>setWorkerRevision(x=>x+1)}>Retry search</button>}<button className="icon-button" onClick={()=>setWarning('')} aria-label="Dismiss notice"><Icon name="close" size={14}/></button></div>}
-    {indexState.reason&&<details className="technical-detail"><summary>Search setup details</summary><p>{indexState.reason==='missing-models'?'Semantic model assets are not ready. Keyword search and browsing remain available. Prepare the offline search models, then refresh the library.':indexState.reason}</p></details>}
+    {indexState.reason&&query.trim()&&<details className="technical-detail"><summary>Search setup details</summary><p>{indexState.reason==='missing-models'?'Semantic model assets are not ready. Keyword search and browsing remain available. Prepare the offline search models, then refresh the library.':indexState.reason}</p></details>}
    </section>
    {searchMode!=='people'&&<div className="collection-bar"><div className="type-tabs" role="group" aria-label="Filter media type">{[['all','All'],['video','Video'],['audio','Audio']].map(([value,label])=><button key={value} className={kind===value?'active':''} onClick={()=>setKind(value)}>{label}</button>)}</div><span className="browse-location">{searching?'All project':selection.name} ({searching?results.length:filtered.length})</span></div>}
 
-   {loadError?<div className="empty-state"><Icon name="folder" size={40}/><h2>Library unavailable</h2><p>{loadError}. Start the local project server, then try again.</p><button className="primary-button" onClick={()=>setRevision(x=>x+1)}>Try again</button></div>:loading&&!catalog?<div className="loading-state"><span className="spinner"/> Loading…</div>:!assets.length?<div className="empty-state"><Icon name="film" size={42}/><h2>Waiting for an ingest</h2><button className="primary-button" onClick={()=>setRevision(x=>x+1)}>Refresh library</button></div>:searchMode==='people'?<PeopleReview key={'people:'+volumeId} apiBase={volumeId?'/primaries/'+volumeId:''} reviewPath={shoot&&!volumeId?'/api/shoot/people':'/api/people/review'} readOnly={!!shoot&&(!volumeId||volume?.available===false)} revision={browse.revision} onChanged={()=>setRevision(x=>x+1)} sortMode={sort} catalog={profileCatalog} onOpen={(id,time)=>{selectAsset(id,time);setKind('all');setSearchMode('all');setSelection({type:'asset',id,name:assets.find(a=>a.id===id)?.name||'File'});}}/>:<div className="workspace">
+   {loadError?<div className="empty-state"><Icon name="folder" size={40}/><h2>Library unavailable</h2><p>{loadError} Open Field Lab AI Progress on the Desktop to check the connection.</p><button className="primary-button" onClick={()=>setRevision(x=>x+1)}>Try again</button></div>:loading&&!catalog?<div className="loading-state"><span className="spinner"/> Loading…</div>:searchMode==='duplicates'?<DuplicateReview key={volumeId} apiBase={volumeId?'/primaries/'+volumeId:''} catalog={profileCatalog} readOnly={!!shoot&&(!volumeId||volume?.available===false)} onChanged={()=>setRevision(x=>x+1)}/>:!assets.length?<div className="empty-state"><Icon name="film" size={42}/><h2>Waiting for an ingest</h2><button className="primary-button" onClick={()=>setRevision(x=>x+1)}>Refresh library</button></div>:searchMode==='people'?<PeopleReview key={'people:'+volumeId} apiBase={volumeId?'/primaries/'+volumeId:''} reviewPath={shoot&&!volumeId?'/api/shoot/people':'/api/people/review'} readOnly={!!shoot&&(!volumeId||volume?.available===false)} revision={browse.revision} onChanged={()=>setRevision(x=>x+1)} sortMode={sort} catalog={profileCatalog} onOpen={(id,time)=>{selectAsset(id,time);setKind('all');setSearchMode('all');setSelection({type:'asset',id,name:assets.find(a=>a.id===id)?.name||'File'});}}/>:<div className="workspace">
     <aside className="library-panel"><div className="panel-title"><h2>{searchMode==='chat'?'Chat':searching?'Results':selection.name}</h2></div>{searching&&<div className="result-status" data-search-stage={searchState.stage}>{searchState.busy?<><span className="tiny-spinner"/> Searching…</>:<>{resultLabel}</>}{searchState.partial&&<span title="The remaining documents are still being indexed">Indexing…</span>}</div>}
-     <div className="library-scroll">{searchMode==='chat'?shoot&&(!volumeId||volume?.available===false)?<p>{volumeId?'Connect '+volume?.label+' to use chat.':'Choose a volume to chat about its footage.'}</p>:<ChatPanel key={'chat:'+volumeId} projectId={catalog.project.id+volumeId} apiBase={volumeId?'/primaries/'+volumeId:''} mapResult={r=>shoot?scopedChatResult(r,catalog,volumeId):r} onSelect={r=>{const result=shoot?scopedChatResult(r,catalog,volumeId):r;if(result)selectAsset(result.assetId,result.seconds);}} onClear={()=>selectAsset('none')}/>:searching?results.length?results.slice(0,40).map(r=>{const a=byId.get(r.assetId);if(!a)return null;return <button className={`result-card ${selectedId===a.id?'selected':''}`} key={r.id} onClick={()=>selectAsset(a.id,r.seconds)}>{r.kind==='image'&&<Thumbnail url={r.image} className="result-image" alt="Matching sampled frame"/>}<div className="result-topline"><span className={`kind-badge ${r.kind}`}>{r.kind==='image'?'Image':r.kind==='visual'?'Note':r.kind==='speech'?'Transcript':r.kind==='operator'?'Operator note':r.kind==='face'?'Person':r.kind==='tag'?'Tags':'File'}</span><time>{stamp(r.seconds)}</time></div><p className="result-snippet">{r.kind==='image'?<>{r.text}</>:<HighlightText text={r.text} query={query}/>}</p><div className="result-bottom"><span><Icon name={a.kind==='audio'?'sound':'film'} size={12}/>{a.name}</span><Icon name="arrow" size={15}/></div>{a.primary_label&&<small>{a.primary_label}{a.available===false?' · Offline':''}</small>}{new Set(a.transcript.map(s=>s.stream).filter(s=>s!=null)).size>1&&r.stream!=null&&<small className="stream-label">Audio stream {r.stream}</small>}</button>}):<div className="no-results"><Icon name="search" size={30}/><h3>{searchState.busy?'Searching…':'No results'}</h3></div>:filtered.length?filtered.map((a,i)=><button className={`asset-card ${selectedId===a.id?'selected':''}`} key={a.id} onClick={()=>selectAsset(a.id)}><div className="asset-image"><Thumbnail url={a.poster_url||a.highlights[0]?.image_url} audio={a.kind==='audio'} alt=""/><span className="duration-tag">{stamp(a.duration)}</span></div><div className="asset-card-body"><h3>{a.name}</h3><p>{folderOf(a.relative_path)||'Project root'}</p>{a.primary_label&&<p>{a.primary_label}{a.available===false?' · Offline':''}</p>}{a.status==='error'&&<p className="asset-error">Notes incomplete · {a.error||'processing error'}</p>}</div></button>):<div className="no-results"><h3>No files</h3><button className="text-button" onClick={()=>{navigate({type:'files',id:'',name:'Files'});setKind('all');}}>Clear filters</button></div>}</div>
+     <div className="library-scroll">{searchMode==='chat'?shoot&&(!volumeId||volume?.available===false)?<p>{volumeId?'Connect '+volume?.label+' to use chat.':'Choose a volume to chat about its footage.'}</p>:<ChatPanel key={'chat:'+volumeId} projectId={catalog.project.id+volumeId} apiBase={volumeId?'/primaries/'+volumeId:''} mapResult={r=>shoot?scopedChatResult(r,catalog,volumeId):r} onSelect={r=>{const result=shoot?scopedChatResult(r,catalog,volumeId):r;if(result)selectAsset(result.assetId,result.seconds);}} onClear={()=>selectAsset('none')}/>:searching?results.length?results.slice(0,40).map(r=>{const a=byId.get(r.assetId);if(!a)return null;return <button className={`result-card ${locations.resolve(selectedId)===a.id?'selected':''}`} key={r.id} onClick={()=>selectAsset(a.id,r.seconds)}>{r.kind==='image'&&<Thumbnail url={r.image} className="result-image" alt="Matching sampled frame"/>}<div className="result-topline"><span className={`kind-badge ${r.kind}`}>{r.kind==='image'?'Image':r.kind==='visual'?'Note':r.kind==='speech'?'Transcript':r.kind==='operator'?'Operator note':r.kind==='face'?'Person':r.kind==='tag'?'Tags':'File'}</span><time>{stamp(r.seconds)}</time></div><p className="result-snippet">{r.kind==='image'?<>{r.text}</>:<HighlightText text={r.text} query={query}/>}</p><div className="result-bottom"><span><Icon name={a.kind==='audio'?'sound':'film'} size={12}/>{a.name}</span><Icon name="arrow" size={15}/></div>{a.primary_label&&<small>{a.primary_label}{a.available===false?' · Offline':''}</small>}{new Set(a.transcript.map(s=>s.stream).filter(s=>s!=null)).size>1&&r.stream!=null&&<small className="stream-label">Audio stream {r.stream}</small>}</button>}):<div className="no-results"><Icon name="search" size={30}/><h3>{searchState.busy?'Searching…':'No results'}</h3></div>:filtered.length?<>{filtered.slice(0,visibleCount).map((a,i)=><button className={`asset-card ${locations.resolve(selectedId)===a.id?'selected':''}`} key={a.id} onClick={()=>selectAsset(a.id)}><div className="asset-image"><Thumbnail url={a.poster_url||a.highlights[0]?.image_url} audio={a.kind==='audio'} alt=""/><span className="duration-tag">{a.duration?stamp(a.duration):'Reading duration'}</span></div><div className="asset-card-body"><h3>{a.name}</h3><p>{folderOf(a.relative_path)||'Project root'}</p>{a.primary_label&&<p>{a.primary_label}{a.available===false?' · Offline':''}</p>}{a.status==='error'&&<p className="asset-error">Notes incomplete · {a.error||'processing error'}</p>}</div></button>)}{visibleCount<filtered.length&&<button onClick={()=>setVisibleCount(n=>n+100)}>Show more files</button>}</>:<div className="no-results"><h3>No files</h3><button className="text-button" onClick={()=>{navigate({type:'files',id:'',name:'Files'});setKind('all');}}>Clear filters</button></div>}</div>
     </aside>
-    {selected&&<section className="detail-panel" aria-label="Selected footage"><div className="detail-title"><div><h2>{selected.name}</h2><p className="source-path" title={selected.relative_path}>{selected.primary_label&&selected.primary_label+' / '}{selected.original_relative_path||selected.relative_path}</p></div></div>
+    {selected&&<section className="detail-panel" aria-label="Selected footage"><div className="detail-title"><div><h2>{selected.name}</h2>{selected.status==='pending'&&<small>Available for review · AI pending</small>}<p className="source-path" title={selected.relative_path}>{selected.primary_label&&selected.primary_label+' / '}{selected.original_relative_path||selected.relative_path}</p></div></div>
+     {copies && <details className="clip-locations" key={selected.id}>
+      <summary>{copies.length} locations</summary>
+      {copies.map(copy=><div key={copy.id}>
+       {copy.primary_label && copy.primary_label+' / '}{copy.original_relative_path||copy.relative_path}
+       {copy.id===selected.id && <strong> · Viewing</strong>}
+      </div>)}
+     </details>}
      <PremiereActions key={'premiere:'+catalog.project.id+':'+selected.id} projectId={selectedScope.projectId||catalog.project.id} asset={selectedApi} apiBase={selectedScope.apiBase} readOnly={selectedScope.readOnly} seconds={playhead}/>
      {searching&&matchSelects&&<PremiereActions key={'selects:'+matchSelects.apiBase} projectId={matchSelects.projectId||catalog.project.id} apiBase={matchSelects.apiBase} ranges={matchSelects.ranges}/>}
      {searching&&shoot&&!matchSelects&&timedSelects(results,assets).length>0&&<p className="metadata-provenance">Premiere selects require timed matches from one connected volume.</p>}
-     <AssetTags key={catalog.project.id+':'+(selected.content_id||selected.id)} projectId={selectedScope.projectId||catalog.project.id} contentId={selectedScope.contentId} apiBase={selectedScope.apiBase} readOnly={selectedScope.readOnly} onChanged={()=>setRevision(x=>x+1)}/>
+     <AssetTags assetId={selectedScope.assetId} key={catalog.project.id+':'+(selected.content_id||selected.id)} projectId={selectedScope.projectId||catalog.project.id} contentId={selectedScope.contentId} apiBase={selectedScope.apiBase} readOnly={selectedScope.readOnly} onChanged={()=>setRevision(x=>x+1)}/>
      {selected.available===false?<div className="offline-volume" role="status"><p>Connect {selected.primary_label||'the original volume'} to play or edit this footage.</p><Thumbnail url={selected.poster_url||selected.highlights[0]?.image_url} alt="Cached still"/></div>:<div className={`player-wrap ${selected.kind==='audio'?'audio-player':''}`}>{selected.kind==='audio'&&<Placeholder audio/>}{selected.kind==='audio'?<audio key={selected.id} ref={mediaRef} src={safeLocalUrl(selected.preview_url||selected.media_url)} controls preload="metadata" onLoadedMetadata={mediaReady} onTimeUpdate={e=>setPlayhead(e.currentTarget.currentTime)} onError={()=>setMediaError('This recording could not be played by the browser. The original file may be unavailable or use an unsupported codec.')}/>:<video key={selected.id} ref={mediaRef} src={safeLocalUrl(selected.preview_url||selected.media_url)} poster={safeLocalUrl(selected.poster_url||selected.highlights[0]?.image_url)} controls preload="metadata" playsInline onLoadedMetadata={mediaReady} onTimeUpdate={e=>setPlayhead(e.currentTarget.currentTime)} onError={()=>setMediaError('This clip could not be played by the browser. The original file may be unavailable or use an unsupported codec.')}/>}</div>}
      {mediaError&&selected.available!==false&&<p className="media-error" role="alert">{mediaError} {safeLocalUrl(selected.media_url)&&<a href={safeLocalUrl(selected.original_url||selected.media_url)} target="_blank" rel="noreferrer">Open original</a>}</p>}
      {selected.available!==false&&<div className="player-caption"><a href={safeLocalUrl(selected.original_url||selected.media_url)} target="_blank" rel="noreferrer">Original file <Icon name="arrow" size={12}/></a></div>}
      {selected.highlights.length>0&&<div className="filmstrip" aria-label="Sampled visual highlights">{selected.highlights.map((h,i)=><button key={i} className={Math.abs(playhead-h.seconds)<1?'current':''} onClick={()=>seek(h.seconds)} title={`${stamp(h.seconds)} · ${h.note}`} aria-label={`Seek to ${stamp(h.seconds)}: ${h.note}`}><Thumbnail url={h.image_url} alt=""/><span>{stamp(h.seconds)}</span></button>)}</div>}
      <div className="detail-tabs" role="tablist" aria-label="Clip information">{[['transcript','Transcript',null],['visual','Stills',null],['people','People',null],['notes','Notes',null],['info','Details',null]].map(([id,label,count])=><button key={id} role="tab" aria-selected={tab===id} className={tab===id?'active':''} onClick={()=>setTab(id)}>{label}{count!=null&&<span>{count}</span>}</button>)}</div>
      <div className="detail-content" role="tabpanel">
-      {tab==='transcript'&&<>{selected.transcript.length?<div className="transcript-list">{selected.transcript.map((s,i)=><button key={s.id} ref={i===activeSentence?activeTranscriptRef:null} className={`transcript-line ${i===activeSentence?'is-playing':''}`} onClick={()=>seek(s.start)}><time>{stamp(s.start)}</time><span><HighlightText text={s.text.trim()} query={query}/>{new Set(selected.transcript.map(s=>s.stream).filter(s=>s!=null)).size>1&&s.stream!=null&&<small>Stream {s.stream}</small>}</span><Icon name="play" size={13}/></button>)}</div>:<div className="section-empty"><Icon name="sound" size={25}/><p>No transcript</p></div>}</>}
+      {tab==='transcript'&&<>{selected.transcript.length?<div className="transcript-list">{selected.transcript.map((s,i)=><button key={s.id} ref={i===activeSentence?activeTranscriptRef:null} className={`transcript-line ${i===activeSentence?'is-playing':''}`} onClick={()=>seek(s.start)}><time>{stamp(s.start)}</time><span><HighlightText text={s.text.trim()} query={query}/>{multiStream&&s.stream!=null&&<small>Stream {s.stream}</small>}</span><Icon name="play" size={13}/></button>)}</div>:<div className="section-empty"><Icon name="sound" size={25}/><p>No transcript</p></div>}</>}
       {tab==='visual'&&<>{selected.highlights.length?<div className="visual-grid">{selected.highlights.map((h,i)=><button className="visual-card" key={i} onClick={()=>seek(h.seconds)}><Thumbnail url={h.image_url} alt=""/><div><time>{stamp(h.seconds)}</time><p><HighlightText text={h.note} query={query}/></p></div></button>)}</div>:<div className="section-empty"><Icon name="film" size={25}/><p>{selected.kind==='audio'?'Audio only':'No stills'}</p></div>}</>}
       {tab==='people'&&<PeopleReview key={'clip-people:'+selected.id} apiBase={selectedScope.apiBase} readOnly={selectedScope.readOnly} catalog={selected.primary_id?scopedCatalog(catalog,selected.primary_id):catalog} contentId={selectedScope.contentId} revision={browse.revision} onOpen={(id,time)=>selectAsset(id,time)} onChanged={()=>setRevision(x=>x+1)}/>}
-      {tab==='notes'&&<MetadataPanel key={selected.id+tab} asset={selectedApi} apiBase={selectedScope.apiBase} readOnly={selectedScope.readOnly} mode={tab} onSeek={seek} onChanged={()=>setRevision(x=>x+1)}/>}
+      {tab==='notes'&&<MetadataPanel key={selected.id+tab} asset={selectedApi} apiBase={selectedScope.apiBase} readOnly={selectedScope.readOnly} playhead={playhead} projectId={selectedScope.projectId||catalog.project.id} catalog={selected.primary_id?scopedCatalog(browseCatalog,selected.primary_id):browseCatalog} mode={tab} onSeek={seek} onChanged={()=>setRevision(x=>x+1)}/>}
       {tab==='info'&&<><dl className="metadata-grid"><div><dt>Original path</dt><dd>{selected.relative_path}</dd></div><div><dt>Duration</dt><dd>{stamp(selected.duration)}</dd></div><div><dt>Media</dt><dd>{selected.kind}{selected.width?` · ${selected.width} × ${selected.height}`:''}</dd></div><div><dt>Processing</dt><dd>{selected.status||'ready'}</dd></div><div><dt>Content ID</dt><dd className="mono">{selected.content_id||selected.id}</dd></div></dl><details className="raw-metadata"><summary>Technical metadata</summary><pre>{JSON.stringify(selected.metadata||{},null,2)}</pre></details></>}
      </div>
     </section>}

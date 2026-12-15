@@ -2,6 +2,20 @@
 
 Read the entries after the installed version through the selected target before updating. Version boundaries below were checked against Git commits, remote tag targets and published GitHub release metadata; dates for published releases use America/Los_Angeles. A withdrawn draft is not an install target. Detailed historical documents may describe development evidence rather than recipient-machine acceptance.
 
+## v0.1.0-alpha.13 — 2026-12-14
+
+[Release notes](docs/RELEASE-v0.1.0-alpha.13.md) · [Changes since alpha.12](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.12...v0.1.0-alpha.13)
+
+- The Library shows one clip per verified content identity on each primary. Expand the locations below a title to see each path. Grouping has no effect on disk contents or existing Premiere references.
+- Notes autosave on typing and navigation with local draft recovery, automatic retries and editable time ranges. Selecting a suggested name in People combines the groups with that existing person and supports undo.
+- Browsing, editing and Premiere now read live inventory independently of AI startup. Failed model startup leaves work queued for retry. Premiere queues available clips first and follows up with AI metadata automatically. No new models, reindex or pairing steps are required.
+
+- Verified OffShoot folders appear in the Library before full media reads or model inference. Field Lab probes durations independently, reports backlog and per-file hash progress, and reuses unchanged identities. Premiere can process clips as durations arrive.
+- Playback releases previous streams. Catalog polling skips unchanged responses. Notes load per clip, and early edits follow the clip through content identification. A retried note save can recover a committed response.
+- Added People multi-select, timed note controls, batch copying of saved notes and tags with guarded undo, one-click permanent removal of verified duplicates with a fresh byte comparison against the earliest ingest, and a local diagnostic download. See [field operations](docs/OPERATIONS.md#working-while-ai-catches-up).
+- **Adoption** preserves original media, existing project and queue locations, model selection, OffShoot settings, Premiere pairing and CCC tasks. New SQLite tables track early edits, receipts and batch history. Preserve the current database, queue and cleanup journal. Older builds cannot reconcile provisional edits or interrupted moves. Finish recovery before considering rollback. Only the explicit **Delete … permanently** action removes media.
+- **Evidence** includes disposable previous-release upgrade checks, browser playback with generated short clips, interrupted database writes and rename recovery. A production laptop, its full media load and a live Premiere save still require field verification.
+
 ## v0.1.0-alpha.12 — 2026-12-03
 
 - Routine ingest and indexing use the configured mounted volume name and check that the shoot folder is on that mount. The AI Indexer gives a next step when the drive or shoot folder is unavailable and retries automatically. Existing queue IDs and explicit setup, cutover and CCC checks retain their current format and behavior.

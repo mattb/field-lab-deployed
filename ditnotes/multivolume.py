@@ -22,7 +22,7 @@ from urllib.parse import unquote, urlsplit
 import uuid
 
 from .atomic import atomic_json, fsync_dir, fsync_tree
-from .catalog_index import Snapshots
+from .catalog_index import Snapshots, _fallback_documents
 
 ID=re.compile(r'^[A-Za-z0-9_-]{1,128}$')
 RASTER={'.jpg','.jpeg','.png','.webp','.avif'}
@@ -79,30 +79,14 @@ def _image_refs(value):
         if Path(relative).suffix.lower() in RASTER:yield relative
 
 
-def _fallback_documents(catalog):
-    # Legacy raw catalogues use the same document/timestamp structure as the viewer.
-    documents=[]
-    for index,asset in enumerate(catalog.get('assets',[])):
-        aid=str(asset.get('id',asset.get('content_id',index)));content=str(asset.get('content_id',aid))
-        base={'assetId':aid,'contentId':content,'title':asset.get('name',''),'path':asset.get('relative_path',''),'assetKind':asset.get('kind','video')}
-        documents.append({**base,'id':aid+':file','kind':'file','text':asset.get('name','')+' '+asset.get('relative_path',''),'seconds':0,'embed':False})
-        for number,highlight in enumerate(sorted(asset.get('highlights',[]),key=lambda h:float(h.get('seconds',h.get('start',0)) or 0))):
-            text=highlight.get('note') or highlight.get('text') or ''
-            if text.strip():documents.append({**base,'id':aid+':visual:'+str(number),'kind':'visual','text':text,'seconds':highlight.get('seconds',highlight.get('start',0)),'image':highlight.get('image_url',highlight.get('image','')),'embed':True})
-        transcript=asset.get('transcript') or asset.get('sentences') or []
-        if isinstance(transcript,dict):transcript=transcript.get('sentences',[])
-        if not transcript:transcript=[{**sentence,'stream':track.get('stream',track.get('index'))} for track in asset.get('transcripts',[]) for sentence in track.get('sentences',track.get('segments',[]))]
-        for number,sentence in enumerate(sorted((row for row in transcript if row.get('text','').strip()),key=lambda row:float(row.get('start',row.get('seconds',0)) or 0))):
-            words=sentence['text'].split()
-            for offset in range(0,len(words),85):documents.append({**base,'id':aid+':speech:'+str(number)+':'+str(offset//85),'kind':'speech','text':' '.join(words[offset:offset+85]),'seconds':sentence.get('start',sentence.get('seconds',0)),'end':sentence.get('end'),'stream':sentence.get('stream'),'embed':True})
-    return documents
-
-
 class MultiVolumeLibrary:
     def __init__(self,shared,*,probe=None,checkpoint=None):
         self.shared=Path(shared).resolve(strict=True);self.registry_path=self.shared/'shoot.json'
         self.probe=probe;self.checkpoint=checkpoint or (lambda phase:None)
-        self.lock=threading.RLock();self.contexts={};self.signatures={};self._cached={};self.errors={};self.last_refresh={}
+        self.refresh_guard = threading.Lock()
+        self.refresh_worker = None
+        self.closing = False
+        self.capture_lock=threading.Lock();self.lock=threading.RLock();self.contexts={};self.signatures={};self._cached={};self.errors={};self.last_refresh={}
         self.registry()
 
     @classmethod
@@ -180,13 +164,21 @@ class MultiVolumeLibrary:
             except FileNotFoundError:values.append((rel,None))
         return tuple(values)
 
+    def schedule_refresh(self):
+        # Readers keep using the last sealed generation during a cache copy.
+        with self.refresh_guard:
+            if self.closing or (self.refresh_worker and self.refresh_worker.is_alive()):
+                return
+            self.refresh_worker = threading.Thread(target=self.refresh, name='library-cache', daemon=True)
+            self.refresh_worker.start()
+
     def refresh(self,primary=None):
         """Refresh connected profiles; one unreadable primary cannot hide the others."""
-        with self.lock:
+        with self.capture_lock:
             for pid in ([primary] if primary else self.registry()['profiles']):
                 if not self.available(pid):continue
                 if primary is None and time.monotonic()-self.last_refresh.get(pid,0)<2:continue
-                self.last_refresh[pid]=time.monotonic()
+                started=time.monotonic()
                 try:
                     root=self.require_profile(pid);signature=self._signature(root)
                     if self.signatures.get(pid)==signature and self._snapshot(pid) is not None:continue
@@ -194,6 +186,9 @@ class MultiVolumeLibrary:
                 except Exception as error:
                     self.errors[pid]=str(error)
                     if primary is not None:raise
+                finally:
+                    # Slow cache builds should leave disk time for playback.
+                    self.last_refresh[pid] = time.monotonic() + min(15, time.monotonic()-started)
             return self.status()
 
     def _snapshot(self,primary):
@@ -205,50 +200,76 @@ class MultiVolumeLibrary:
         cache=self._root(primary)
         with (cache/'cache.lock').open('a+') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
-            stage=cache/('.pending-'+uuid.uuid4().hex);stage.mkdir();project=stage/'project';notes=project/'_DIT_NOTES';notes.mkdir(parents=True)
-            if (root/'_DIT_NOTES').is_symlink():raise ValueError('Notes root is a symlink')
-            source=Snapshots(root);pair=source.pair()
-            if pair:
-                catalog={**copy.deepcopy(pair['catalog']),'catalog_revision':pair['vectors']['catalog_revision']};vectors=copy.deepcopy(pair['vectors'])
-            else:
-                catalog=source.read();vectors={'revision':{},'vectors':[]}
-            if not isinstance(catalog.get('search_projection',{}).get('documents'),list):catalog['search_projection']={'documents':_fallback_documents(catalog)}
-            _dump(notes/'catalog.json',catalog)
-            db=root/'_DIT_NOTES/project.sqlite3'
-            if db.exists():
-                _safe(root,'_DIT_NOTES/project.sqlite3')
-                with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True) as src,sqlite3.connect(notes/'project.sqlite3') as dst:
-                    src.backup(dst)
-                    if dst.execute('PRAGMA quick_check').fetchone()[0]!='ok':raise ValueError('Cached metadata database failed integrity check')
-            self.checkpoint('database_copied')
-            state={'people':[],'observations':[],'faces':[],'face_observations':[],'annotations':[],'links':[],'asset_tags':[],'tag_vocabulary':[],'edit_revision':0,'indexed_edit_revision':0,'index_error':None}
-            browse={'tags':[],'faces':[],'people':[],'asset_times':{}}
-            people={'people':[],'candidates':[],'history':[],'edit_revision':0}
-            if db.exists():
-                from .metadata_api import MetadataAPI
-                api=object.__new__(MetadataAPI);api.server=types.SimpleNamespace(project=project,catalog=types.SimpleNamespace(read=lambda:catalog));api.error=None
-                api.people_migration_lock=threading.Lock();api.people_migration_ready=False;api.changed=threading.Event()
-                api.ensure_people_ready();state=api.state();browse=api.browse();people=api.people_review()
-            values={'catalog':catalog,'vectors':vectors,'state':state,'browse':browse,'people':people}
-            images=sorted(set(_image_refs(values)))
-            for relative in images:
-                source_path=_safe(root/'_DIT_NOTES',relative)
-                target=stage/'images'/relative;target.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(source_path,target)
-            for name,value in values.items():_dump(stage/(name+'.json'),value)
-            # SQLite scratch is not needed in the published cache; only derived JSON and previews survive.
-            shutil.rmtree(project)
-            checksums={str(path.relative_to(stage)):_hash(path) for path in stage.rglob('*') if path.is_file()}
-            _dump(stage/'seal.json',{'schema':1,'primary_id':primary,'checksums':checksums})
-            fsync_tree(stage)
-            if self.require_profile(primary)!=root:raise ValueError('Primary path changed during cache capture')
-            self.checkpoint('before_cache_publish')
-            generation='generation-'+uuid.uuid4().hex;os.rename(stage,cache/generation);fsync_dir(cache)
-            atomic_json(cache/'current.json',{'generation':generation,'seal_sha256':_hash(cache/generation/'seal.json')})
-            self._cached.pop(primary,None);self.checkpoint('cache_published')
-            # Cache generations are derived, not operator history. Bound laptop growth.
-            completed=sorted((p for p in cache.iterdir() if re.fullmatch(r'generation-[0-9a-f]{32}',p.name) and p.is_dir() and not p.is_symlink()),key=lambda p:p.stat().st_mtime_ns,reverse=True)
-            for obsolete in completed[3:]:
-                if obsolete.name!=generation:shutil.rmtree(obsolete)
+            # Only our own unfinished scratch generations are disposable.
+            # A killed process releases cache.lock before a new writer gets here.
+            for old in cache.glob('.pending-*'):
+                if (re.fullmatch(r'\.pending-[0-9a-f]{32}', old.name) and old.is_dir()
+                        and not old.is_symlink() and (old/'.cache-work').is_file()
+                        and not (old/'.cache-work').is_symlink()
+                        and (old/'.cache-work').read_bytes() == b'field-lab-preview'):
+                    shutil.rmtree(old)
+            stage=cache/('.pending-'+uuid.uuid4().hex)
+            stage.mkdir()
+            (stage/'.cache-work').write_bytes(b'field-lab-preview')
+            try:
+                self._write_generation(primary, root, cache, stage)
+            finally:
+                if stage.exists():
+                    shutil.rmtree(stage)
+
+    def _write_generation(self, primary, root, cache, stage):
+        project=stage/'project';notes=project/'_DIT_NOTES';notes.mkdir(parents=True)
+        if (root/'_DIT_NOTES').is_symlink():raise ValueError('Notes root is a symlink')
+        source = Snapshots(root)
+        catalog, vectors = source.publication()
+        catalog = dict(catalog)
+        if not isinstance(catalog.get('search_projection',{}).get('documents'),list):catalog['search_projection']={'documents':_fallback_documents(catalog)}
+        _dump(notes/'catalog.json',catalog)
+        db=root/'_DIT_NOTES/project.sqlite3'
+        if db.exists():
+            _safe(root,'_DIT_NOTES/project.sqlite3')
+            with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True) as src,sqlite3.connect(notes/'project.sqlite3') as dst:
+                src.backup(dst)
+                if dst.execute('PRAGMA quick_check').fetchone()[0]!='ok':raise ValueError('Cached metadata database failed integrity check')
+        self.checkpoint('database_copied')
+        state={'people':[],'observations':[],'faces':[],'face_observations':[],'annotations':[],'links':[],'asset_tags':[],'tag_vocabulary':[],'edit_revision':0,'indexed_edit_revision':0,'index_error':None}
+        browse={'tags':[],'faces':[],'people':[],'asset_times':{}}
+        people={'people':[],'candidates':[],'history':[],'edit_revision':0}
+        if db.exists():
+            from .metadata_api import MetadataAPI
+            api=object.__new__(MetadataAPI);api.server=types.SimpleNamespace(project=project,catalog=types.SimpleNamespace(read=lambda:catalog));api.error=None
+            api.people_migration_lock=threading.Lock();api.people_migration_ready=False;api.changed=threading.Event()
+            api.ensure_people_ready();state=api.state();browse=api.browse();people=api.people_review()
+        values={'catalog':catalog,'vectors':vectors,'state':state,'browse':browse,'people':people}
+        images=sorted(set(_image_refs(values)))
+        for relative in images:
+            source_path=_safe(root/'_DIT_NOTES',relative)
+            target=stage/'images'/relative;target.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(source_path,target)
+        for name,value in values.items():_dump(stage/(name+'.json'),value)
+        # SQLite scratch is not needed in the published cache; only derived JSON and previews survive.
+        shutil.rmtree(project)
+        checksums={str(path.relative_to(stage)):_hash(path) for path in stage.rglob('*') if path.is_file() and path.name!='.cache-work'}
+        _dump(stage/'seal.json',{'schema':1,'primary_id':primary,'checksums':checksums})
+        fsync_tree(stage)
+        if self.require_profile(primary)!=root:raise ValueError('Primary path changed during cache capture')
+        self.checkpoint('before_cache_publish')
+        generation='generation-'+uuid.uuid4().hex
+        os.rename(stage,cache/generation)
+        (cache/generation/'.cache-work').unlink()
+        fsync_dir(cache/generation)
+        fsync_dir(cache)
+        seal_digest = _hash(cache/generation/'seal.json')
+        result = dict(values, root=cache/generation, images=set(images),
+                      image_checksums={name:checksums['images/'+name] for name in images})
+        atomic_json(cache/'current.json',{'generation':generation,'seal_sha256':seal_digest})
+        # The writer already owns these exact values. Avoid making the
+        # first HTTP reader reparse vectors and hash every still again.
+        self._cached[primary] = {'signature':(generation,seal_digest),'value':result}
+        self.checkpoint('cache_published')
+        # Cache generations are derived, not operator history. Bound laptop growth.
+        completed=sorted((p for p in cache.iterdir() if re.fullmatch(r'generation-[0-9a-f]{32}',p.name) and p.is_dir() and not p.is_symlink()),key=lambda p:p.stat().st_mtime_ns,reverse=True)
+        for obsolete in completed[3:]:
+            if obsolete.name!=generation:shutil.rmtree(obsolete)
 
     def cached(self,primary):
         cache=self._root(primary);pointer=cache/'current.json'
@@ -274,7 +295,7 @@ class MultiVolumeLibrary:
         for pid,profile in registry['profiles'].items():
             cached=self._snapshot(pid)
             if not cached:continue
-            available=self.available(pid);catalog=cached['catalog'];revisions.append((pid,available,catalog.get('catalog_revision'),cached['vectors'].get('catalog_revision')))
+            available=self.available(pid);catalog=cached['catalog'];revisions.append((pid,available,catalog.get('catalog_revision') or catalog.get('inventory_revision'),cached['vectors'].get('catalog_revision')))
             for original in catalog.get('assets',[]):
                 asset=_rewrite(original,pid);asset.update(primary_id=pid,primary_label=profile.get('label',pid),available=available,offline=not available,
                     original_asset_id=str(original.get('id',original.get('content_id',''))),original_content_id=str(original.get('content_id',original.get('id',''))),
@@ -306,12 +327,13 @@ class MultiVolumeLibrary:
         for pid,profile in self.registry()['profiles'].items():
             cached=self._snapshot(pid)
             if not cached:continue
+            available=self.available(pid)
             value=_rewrite(cached['browse'],pid)
             for row in value.get('tags',[]):
                 key=' '.join(row.get('name','').split()).casefold();entry=tags.setdefault(key,{**row,'id':'shoot-tag-'+hashlib.sha256(key.encode()).hexdigest()[:20],'contents':[]})
                 entry['contents']=sorted(set(entry['contents'])|set(row.get('contents',[])))
             for kind in ['faces','people']:
-                for row in value.get(kind,[]):row.update(primary_id=pid,primary_label=profile.get('label',pid),available=self.available(pid));combined[kind].append(row)
+                for row in value.get(kind,[]):row.update(primary_id=pid,primary_label=profile.get('label',pid),available=available);combined[kind].append(row)
             combined['asset_times'].update({_ns(pid,key):stamp for key,stamp in cached['browse'].get('asset_times',{}).items()})
         combined['tags']=list(tags.values());return combined
 
@@ -320,9 +342,10 @@ class MultiVolumeLibrary:
         for pid,profile in self.registry()['profiles'].items():
             cached=self._snapshot(pid)
             if not cached:continue
+            available=self.available(pid)
             value=_rewrite(cached['people'],pid)
             for person,original in zip(value['people'],cached['people']['people']):
-                person.update(primary_id=pid,primary_label=profile.get('label',pid),original_person_id=original['id'],available=self.available(pid))
+                person.update(primary_id=pid,primary_label=profile.get('label',pid),original_person_id=original['id'],available=available)
             for key in ['people','candidates','history']:result[key].extend(value.get(key,[]))
         return result
 
@@ -350,6 +373,10 @@ class MultiVolumeLibrary:
         return path
 
     def close(self):
+        with self.refresh_guard:
+            self.closing = True
+        if self.refresh_worker:
+            self.refresh_worker.join()
         for context in self.contexts.values():
             if hasattr(context,'chat'):context.chat.close()
             context.metadata.close()
@@ -357,6 +384,12 @@ class MultiVolumeLibrary:
 
 
 class _PrimaryContext:
+    @property
+    def premiere_worker(self):
+        if self.primary == getattr(self.parent, 'primary_id', None):
+            return getattr(self.parent, 'premiere_worker', None)
+        return None
+
     def __init__(self,library,primary,parent):
         self.library,self.primary,self.parent=library,primary,parent
         self.project=library.require_profile(primary);self.tool_root=parent.tool_root

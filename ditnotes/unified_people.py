@@ -141,6 +141,21 @@ class UnifiedPeopleMixin:
    before=self._unified_snapshot();a,b=sorted((a,b))
    self.db.execute('INSERT OR REPLACE INTO unified_person_rejections VALUES(?,?,?)',(a,b,time.time()))
    return self._person_event('unified_people_kept_separate','Operator reviewed different people',before)
+ def combine_people(self,ids,name):
+  from .project_store import _text
+  if not isinstance(ids,list) or not 2<=len(ids)<=200 or len(set(ids))!=len(ids):
+   raise ValueError('Select 2 to 200 distinct people')
+  name=_text(name,200)
+  self.ensure_unified_people()
+  with self._transaction():
+   for pid in ids:
+    self._check_unified_person(pid)
+    if not self.db.execute('SELECT 1 FROM unified_evidence WHERE person_id=?',(pid,)).fetchone():
+     raise ValueError('A selected person changed. Refresh the selection.')
+   before=self._unified_snapshot()
+   for source in ids[1:]:
+    self._combine_pair(source,ids[0],name)
+   return {'person_id':ids[0],**self._person_event('unified_people_combined','Operator combined selected people',before)}
  def merge_unified_people(self,source_id,target_id,reason,chosen_name=None):
   from .project_store import _text
   reason=_text(reason,1000);self.ensure_unified_people()
@@ -148,6 +163,10 @@ class UnifiedPeopleMixin:
    self._check_unified_person(source_id);self._check_unified_person(target_id)
    if source_id==target_id:raise ValueError('Choose two different people')
    before=self._unified_snapshot()
+   self._combine_pair(source_id,target_id,chosen_name)
+   return {'person_id':target_id,**self._person_event('unified_people_combined',reason,before)}
+ def _combine_pair(self,source_id,target_id,chosen_name):
+   from .project_store import _text
    names={r[0] for r in self.db.execute('SELECT name FROM unified_people WHERE id IN (?,?)',(source_id,target_id)) if r[0]}
    for row in self.db.execute('SELECT id,name FROM unified_people WHERE id IN (?,?)',(source_id,target_id)).fetchall():self._remember_unified_name(row['id'],row['name'])
    conflict=len(names)>1
@@ -165,7 +184,6 @@ class UnifiedPeopleMixin:
    self.db.execute('UPDATE unified_evidence SET person_id=?,provenance=?,assigned_at=? WHERE person_id=?',(target_id,'operator_reviewed',time.time(),source_id))
    self._remember_unified_name(target_id,chosen_name)
    self.db.execute('UPDATE unified_people SET name=?,name_conflict=? WHERE id=?',(chosen_name,int(conflict),target_id))
-   return {'person_id':target_id,**self._person_event('unified_people_combined',reason,before)}
  def detach_person_evidence(self,person_id,modality,evidence_id,reason):
   from .project_store import _id,_text
   reason=_text(reason,1000);self.ensure_unified_people()

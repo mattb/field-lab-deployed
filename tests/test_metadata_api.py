@@ -12,7 +12,7 @@ class Backend:
 class API(unittest.TestCase):
  def setUp(self):
   self.temp=tempfile.TemporaryDirectory();self.project=Path(self.temp.name);notes=self.project/'_DIT_NOTES';notes.mkdir()
-  cat={'project':{'id':'fixture','name':'Fixture'},'assets':[{'id':'clip','content_id':'sha','name':'clip.mp4','relative_path':'clip.mp4','highlights':[{'seconds':1,'note':'Forest portrait','image_url':'/notes/f.jpg'}],'transcript':[{'start':0,'end':3,'text':'Hello'}]}]};(notes/'catalog.json').write_text(json.dumps(cat))
+  cat={'project':{'id':'fixture','name':'Fixture'},'assets':[{'id':'clip','content_id':'sha','name':'clip.mp4','duration':10,'relative_path':'clip.mp4','highlights':[{'seconds':1,'note':'Forest portrait','image_url':'/notes/f.jpg'}],'transcript':[{'start':0,'end':3,'text':'Hello'}]}]};(notes/'catalog.json').write_text(json.dumps(cat))
   with ProjectStore(notes/'project.sqlite3',project_id='fixture') as s:
    self.person=s.provisional_speaker('sha','speaker0',0,3)['person_id'];self.face=s.assign_face('sha',1,None,'testface',.5,bbox=[.1,.1,.5,.5],frame_ref='/notes/f.jpg')['face_id']
   with patch('ditnotes.server.SearchBackend',Backend),patch('ditnotes.metadata_api.MetadataAPI._loop',return_value=None):self.server=create_server(self.project,0,ROOT)
@@ -45,6 +45,30 @@ class API(unittest.TestCase):
    link=links[0]['id']
   before=json.loads(self.request('/api/annotations-state')[1]);self.assertFalse(any(a['content_id']=='sha' for a in before['annotations']));self.assertEqual(self.request('/api/link/accept',{'link_id':link})[0],200)
   after=json.loads(self.request('/api/annotations-state')[1]);self.assertTrue(any(a['id']==source and a['source']=='operator' for a in after['annotations']));accepted=next(a for a in after['annotations'] if a['content_id']=='sha');self.assertNotEqual(accepted['source'],'operator');self.assertTrue(accepted['source_id'])
+ def test_clip_scoped_read_copy_undo_and_retry(self):
+  catalog=self.project/'_DIT_NOTES/catalog.json'
+  data=json.loads(catalog.read_text())
+  data['assets'].append({'id':'second','content_id':'pending','name':'2.mp4','relative_path':'2.mp4'})
+  catalog.write_text(json.dumps(data))
+  for key,end in [('sha',12),('pending',1)]:
+   status,body=self.request('/api/annotation',{'content_id':key,'text':'Invalid','start':0,'end':end})
+   self.assertEqual(status,400,body)
+  post={'request_id':'field-test','content_id':'sha','text':'Observed fish'}
+  status,body=self.request('/api/annotation',post)
+  self.assertEqual(status,200,body)
+  self.assertEqual(self.request('/api/annotation',post)[1],body)
+  self.assertEqual(self.request('/api/annotation',dict(post,text='Different'))[0],400)
+  status,body=self.request('/api/metadata/copy',{'request_id':'copy','source':'sha','targets':['pending']})
+  self.assertEqual(status,200,body)
+  event=json.loads(body)['event_id']
+  status,body=self.request('/api/annotations-state?content_id=pending')
+  self.assertEqual(status,200,body)
+  result=json.loads(body)
+  self.assertNotIn('observations',result)
+  self.assertEqual([n['text'] for n in result['annotations']],['Observed fish'])
+  self.assertEqual(self.request('/api/metadata/undo-copy',{'event_id':event})[0],200)
+  self.assertFalse(json.loads(self.request('/api/annotations-state?content_id=pending')[1])['annotations'])
+  self.assertEqual(len(json.loads(self.request('/api/annotations-state?content_id=sha')[1])['annotations']),1)
  def test_same_origin_and_unknown_clip(self):
   self.assertEqual(self.request('/api/name',{'person_id':self.person,'name':'Other'},origin='https://example.com')[0],403);self.assertEqual(self.request('/api/annotation',{'content_id':'other','text':'No'})[0],400)
 if __name__=='__main__':unittest.main()

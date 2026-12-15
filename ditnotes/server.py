@@ -13,9 +13,10 @@ import os
 from pathlib import Path
 import re
 import secrets
+import hashlib
+from .diagnostics import Diagnostics
 import hmac
 import stat
-import threading
 from urllib.parse import unquote, urlsplit
 
 from .search_backend import SearchBackend, serve_model_request
@@ -174,11 +175,14 @@ def _backup_attempt_summaries(library):
 
 
 class _ProjectServer(ThreadingHTTPServer):
+    request_queue_size = 128
     daemon_threads = False
     allow_reuse_address = True
 
     def __init__(self, project: Path, port: int, tool_root: Path, shoot_library=None, check_project=None):
         from .multivolume import MultiVolumeLibrary
+        self.diagnostics = Diagnostics()
+        self.media_routes = {}
         self.shoot_library=shoot_library or MultiVolumeLibrary.discover(tool_root)
         offline_bootstrap=False
         self.primary_id=None
@@ -212,7 +216,7 @@ class _ProjectServer(ThreadingHTTPServer):
                 def tick(worker):
                     library.require_profile(primary)
                     return super().tick()
-            self.premiere_worker=VerifiedPremiereWorker(self.project,self.catalog.read).start()
+            self.premiere_worker=VerifiedPremiereWorker(self.project,self.catalog.inventory).start()
         else:
             self.metadata=MetadataAPI(self)
             if self.check_project:
@@ -222,8 +226,8 @@ class _ProjectServer(ThreadingHTTPServer):
                         try:check()
                         except RuntimeError:return
                         return super().tick()
-                self.premiere_worker=MountedPremiereWorker(self.project,self.catalog.read,allow_unmounted=True).start()
-            elif not offline_bootstrap:self.premiere_worker=PremiereJournalWorker(self.project,self.catalog.read).start()
+                self.premiere_worker=MountedPremiereWorker(self.project,self.catalog.inventory,allow_unmounted=True).start()
+            elif not offline_bootstrap:self.premiere_worker=PremiereJournalWorker(self.project,self.catalog.inventory).start()
         if self.shoot_library:self.shoot_library.refresh()
         self.chat_init_lock=threading.Lock()
         self.backup_action_lock=threading.Lock();self.backup_status_lock=threading.Lock()
@@ -267,26 +271,107 @@ class _Handler(BaseHTTPRequestHandler):
                 return False
         return True
 
+    def send_response(self, code, message=None):
+        self.response_code = code
+        super().send_response(code, message)
+
+    def _measure(self, operation):
+        metrics = self.server.diagnostics
+        metrics.begin(self)
+        try:
+            operation()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
+        finally:
+            metrics.end(self)
+
     def do_POST(self):
+        self._measure(self._post)
+
+    def _duplicate_post(self):
+        if urlsplit(self.path).path != '/api/duplicates':
+            return False
+        from .duplicates import handle
+        return handle(self, False, post=True)
+
+    def _chat_post(self):
+        if urlsplit(self.path).path != '/api/chat':
+            return False
+        from .chat import handle_chat_post
+        return handle_chat_post(self)
+
+    def _post(self):
         if not self._check_project():return
         if getattr(self.server,'shoot_library',None) and urlsplit(self.path).path=='/api/shoot/backup':
             self._backup_request();return
         if self._primary_request(False,post=True):return
         if getattr(self.server,'shoot_library',None) and urlsplit(self.path).path!='/api/search-models':
             self._json({'error':'Choose a primary volume before changing project metadata'},False,409);return
-        from .chat import handle_chat_post
         from .premiere_http import handle as handle_premiere
-        if not handle_premiere(self) and not handle_chat_post(self) and not handle_post(self):serve_model_request(self,self.server.search_backend)
+        if self._duplicate_post():return
+        if not handle_premiere(self) and not self._chat_post() and not handle_post(self):serve_model_request(self,self.server.search_backend)
 
     def do_GET(self):
-        if self._check_project():self._serve(False)
+        self._measure(self._get)
+
+    def _get(self):
+        if urlsplit(self.path).path == '/api/diagnostics':
+            self._serve(False)
+        elif self._check_project():
+            self._serve(False)
 
     def do_HEAD(self):
         if self._check_project(True):self._serve(True)
 
+    def _media_relative(self, catalog, path, primary=None):
+        # Range requests for a single video can arrive dozens of times a
+        # second. Build the allowlist once per immutable publication.
+        revision = (catalog.get('catalog_revision'), catalog.get('inventory_revision'))
+        if not any(revision):
+            return _media_map(catalog).get(path)
+        previous, routes = self.server.media_routes.get(primary, (None, None))
+        if previous != revision:
+            routes = _media_map(catalog)
+            self.server.media_routes[primary] = (revision, routes)
+        return routes.get(path)
+
+    def _unchanged(self, path):
+        library = getattr(self.server, 'shoot_library', None)
+        if library and path.startswith('/api/shoot/'):
+            library.schedule_refresh()
+            registry = library.registry()
+            signature = [registry.get('revision')]
+            for pid in registry['profiles']:
+                pointer = library._root(pid) / 'current.json'
+                signature.append((pid, library.available(pid), pointer.stat().st_mtime_ns if pointer.exists() else None))
+        elif library:
+            return False  # the compatibility route may switch to an offline cache
+        else:
+            signature = []
+            files = ['catalog.json'] if path == '/api/inventory' else ['current.json','catalog.json']
+            if path.endswith('/browse'):
+                files.extend(['project.sqlite3', 'project.sqlite3-wal'])
+            for name in files:
+                try:
+                    stat = (self.server.project / '_DIT_NOTES' / name).stat()
+                    signature.append((stat.st_ino, stat.st_mtime_ns, stat.st_size))
+                except FileNotFoundError:
+                    signature.append(None)
+        self.api_etag = '"' + hashlib.sha256(repr((path, signature)).encode()).hexdigest() + '"'
+        if self.headers.get('If-None-Match') != self.api_etag:
+            return False
+        self.send_response(304)
+        self.send_header('ETag', self.api_etag)
+        self.end_headers()
+        return True
+
     def _json(self, value, head, code=200):
         body = json.dumps(value, ensure_ascii=False).encode('utf-8')
         self.send_response(code)
+        if getattr(self,'download_report',False):
+            self.send_header('Content-Disposition','attachment; filename="Field-Lab-diagnostics.json"')
+        if code == 200 and getattr(self,'api_etag',None):
+            self.send_header('ETag', self.api_etag)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
@@ -302,6 +387,15 @@ class _Handler(BaseHTTPRequestHandler):
                 self.send_error(403, 'Loopback host required')
                 return
             path = _decode_path(self.path)
+            if path == '/api/diagnostics' and hasattr(self.server, 'diagnostics'):
+                self.download_report = True
+                self._json(self.server.diagnostics.export(self.server), head)
+                return
+            if any(part.casefold() == '.quarantine' for part in path.split('/')):
+                raise PermissionError('Private storage')
+            if path in ('/api/inventory','/api/catalog','/api/browse','/api/shoot/catalog','/api/shoot/browse'):
+                if self._unchanged(path):
+                    return
             if getattr(self.server,'shoot_library',None):
                 if path.startswith('/api/shoot'):
                     self._shoot_request(path,head);return
@@ -314,6 +408,9 @@ class _Handler(BaseHTTPRequestHandler):
                         from urllib.parse import parse_qs
                         self._json(self.server.shoot_library.cached_api(primary,path,parse_qs(urlsplit(self.path).query)),head);return
                     self.server.shoot_library.require_profile(primary)
+            if path.startswith('/api/duplicates'):
+                from .duplicates import handle as handle_duplicates
+                if handle_duplicates(self,head):return
             if path.startswith('/api/premiere/'):
                 from .premiere_http import handle as handle_premiere
                 handle_premiere(self, head)
@@ -322,6 +419,9 @@ class _Handler(BaseHTTPRequestHandler):
                 from .chat import get_chat
                 from urllib.parse import parse_qs
                 self._json(get_chat(self.server).state(parse_qs(urlsplit(self.path).query).get('session_id',[None])[0]),head);return
+            if path == '/api/inventory' and not getattr(self.server, 'shoot_library', None):
+                self._json(self.server.catalog.inventory(), head)
+                return
             if path == '/api/catalog':
                 self._json(self.server.metadata.catalog(), head)
                 return
@@ -330,7 +430,13 @@ class _Handler(BaseHTTPRequestHandler):
             if path == '/api/browse':
                 self._json(self.server.metadata.browse(),head);return
             if path in ('/api/annotations-state','/api/metadata'):
-                self._json(self.server.metadata.state(),head);return
+                from urllib.parse import parse_qs
+                query = parse_qs(urlsplit(self.path).query)
+                if path == '/api/annotations-state' and 'content_id' in query:
+                    self._json(self.server.metadata.clip_notes(query['content_id'][0]),head)
+                else:
+                    self._json(self.server.metadata.state(),head)
+                return
             if path=='/api/asset-tags':
                 from urllib.parse import parse_qs
                 query=parse_qs(urlsplit(self.path).query)
@@ -342,7 +448,11 @@ class _Handler(BaseHTTPRequestHandler):
             if path=='/api/face/review':
                 self._json(self.server.metadata.face_review(),head);return
             if path == '/api/status':
-                self._json(self.server.get_status() if hasattr(self.server,'get_status') else {'phase':'ready','pending':0,'active':None,'last_error':None},head);return
+                status = self.server.get_status() if hasattr(self.server,'get_status') else {'phase':'ready','pending':0,'active':None,'last_error':None}
+                if hasattr(self.server, 'diagnostics'):
+                    self.server.diagnostics.observe(status)
+                self._json(status, head)
+                return
             if path == '/api/search-vectors':
                 self._json(self.server.search_vectors() if hasattr(self.server,'search_vectors') else {'revision':{},'vectors':[]},head);return
             if path == '/api/readiness':
@@ -356,7 +466,7 @@ class _Handler(BaseHTTPRequestHandler):
                 if not self.server.primary_id:raise PermissionError('Choose a primary volume')
                 self.server.shoot_library.require_profile(self.server.primary_id)
             if path.startswith('/media/'):
-                relative = _media_map(self.server.catalog.read()).get(path)
+                relative = self._media_relative(self.server.catalog.inventory(), path)
                 if relative is None:
                     self.send_error(404, 'Source is not in the current catalog')
                     return
@@ -395,7 +505,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _shoot_request(self,path,head):
         library=self.server.shoot_library
-        library.refresh()
+        library.schedule_refresh()
         if path=='/api/shoot/backup':
             with self.server.backup_status_lock:status=dict(self.server.backup_status)
             status['attempts']=_backup_attempt_summaries(library)
@@ -466,7 +576,7 @@ class _Handler(BaseHTTPRequestHandler):
             if not post and path.startswith('/media/'):
                 project=library.require_profile(primary);cached=library.cached(primary)
                 if not cached:raise FileNotFoundError('No catalogue')
-                relative=_media_map(cached['catalog']).get(path)
+                relative=self._media_relative(cached['catalog'], path, primary)
                 if relative is None:raise FileNotFoundError('Source is not in the primary catalogue')
                 self._file(project,relative,head);return True
             if not library.available(primary):
@@ -479,10 +589,9 @@ class _Handler(BaseHTTPRequestHandler):
             try:
                 self.server=context;self.path=path+('?' + parsed.query if parsed.query else '')
                 if post:
-                    from .chat import handle_chat_post
                     from .premiere_http import handle as handle_premiere
-                    if not handle_premiere(self) and not handle_chat_post(self) and not handle_post(self):self._json({'error':'Unknown primary operation'},False,404)
-                    library.refresh(primary)
+                    if not self._duplicate_post() and not handle_premiere(self) and not self._chat_post() and not handle_post(self):self._json({'error':'Unknown primary operation'},False,404)
+                    library.schedule_refresh()
                 else:self._serve(head)
             finally:self.server,self.path=original_server,original_path
             return True
@@ -532,6 +641,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
             if head or length == 0:
                 return
+            self.connection.settimeout(30)
             stream.seek(start)
             try:
                 while length:

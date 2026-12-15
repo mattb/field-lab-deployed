@@ -48,6 +48,28 @@ class UnifiedPeopleSafetyReview(unittest.TestCase):
         self.store.close()
         self.store = ProjectStore(self.path, 'safety-fixture')
 
+    def test_selected_namesake_keeps_identity_samples_aliases_notes_and_undo(self):
+        face = self.face('a', 'Howard')
+        other = self.face('b', 'Howard')
+        voice = self.voice('c', 'Howie')
+        self.store.ensure_unified_people()
+        target = self.store.person_for_evidence('face', face)
+        source = self.store.person_for_evidence('voice', voice)
+        namesake = self.store.person_for_evidence('face', other)
+        self.store.note_unified_person(target, 'Visual evidence')
+        self.store.note_unified_person(source, 'Audio evidence')
+        before = self.store._unified_snapshot()
+        change = self.store.combine_people([target, source], 'Howard')
+        self.reopen()
+        people = {p['id']:p for p in self.store.unified_people()}
+        self.assertEqual(set(people), {target, namesake})
+        self.assertEqual(people[target]['name'], 'Howard')
+        self.assertEqual(people[target]['notes'], 'Visual evidence\n\nAudio evidence')
+        self.assertEqual({a['name'] for a in people[target]['aliases']}, {'Howie', 'Howard'})
+        self.assertEqual(self.store.person_for_evidence('voice', voice), target)
+        self.store.undo_person_edit(change['event_id'])
+        self.assertEqual(self.store._unified_snapshot(),before)
+
     def test_migration_preserves_legacy_evidence_and_equal_names_never_merge(self):
         face = self.face('clip-a', 'Alex')
         voice = self.voice('clip-b', 'Alex')

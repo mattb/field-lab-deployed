@@ -15,7 +15,7 @@ from .people_api import review_people
 def _local(notes,url):
  if not isinstance(url,str) or not url.startswith('/notes/') or urlsplit(url).query or urlsplit(url).fragment:raise ValueError('Only local note image URLs may be exported')
  rel=Path(unquote(url[7:]))
- if rel.is_absolute() or '..' in rel.parts:raise ValueError('Unsafe note URL')
+ if rel.is_absolute() or '..' in rel.parts or any(part.casefold()=='.quarantine' for part in rel.parts):raise ValueError('Unsafe note URL')
  current=notes
  for part in rel.parts:
   current=current/part

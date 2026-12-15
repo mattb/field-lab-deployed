@@ -1,0 +1,9 @@
+.person-name-picker { flex: 1 1 14rem; min-width: 0; max-width: 28rem; }
+.person-name-picker input { width: 100%; }
+.person-name-options { max-height: 15rem; overflow-y: auto; border: 1px solid #bbb; }
+.person-name-options .person-candidate { border: none; border-bottom: 1px solid #eee; cursor: pointer; }
+.person-name-options .person-candidate[aria-selected=true],
+.person-name-options .person-candidate:hover { background: #eef4fb; }
+.person-name-options .person-candidate img,
+.person-name-options .person-placeholder { width: 40px; height: 40px; }
+.person-name-options small { display: block; overflow-wrap: anywhere; }

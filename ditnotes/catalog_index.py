@@ -31,7 +31,7 @@ def _file_hash(path):
 
 
 def _stable(value):
-    if isinstance(value, dict):return {k:_stable(v) for k,v in value.items() if k != 'updated_at'}
+    if isinstance(value, dict):return {k:_stable(v) for k,v in value.items() if k not in ('updated_at','inventory_revision')}
     if isinstance(value, list):return [_stable(v) for v in value]
     return value
 
@@ -110,6 +110,62 @@ def _cache(notes):
     finally:db.close()
 
 
+def _publish_generation(notes, revision, checksum):
+    """Under the build lock, retain the last three distinct published snapshots.
+
+    Retire only generations recorded by this publisher. The previous pointer
+    persists a short cleanup queue so a crash after the swap is retryable.
+    """
+    pointer = notes/'current.json'
+    if pointer.is_symlink():
+        raise ValueError('Snapshot pointer must not be a symlink')
+    try:
+        old = json.loads(pointer.read_text())
+        recent = old.get('generated', [])
+        if not isinstance(recent, list):
+            recent = []
+    except (OSError, ValueError, AttributeError):
+        recent = []
+    current = {'catalog_revision': revision, 'seal_sha256': checksum}
+    history = []
+    seen = set()
+    for entry in [current, *recent]:
+        if not isinstance(entry, dict):
+            continue
+        rev, digest = entry.get('catalog_revision'), entry.get('seal_sha256')
+        if not all(isinstance(s, str) and len(s) == 64 and set(s) <= set('0123456789abcdef')
+                   for s in (rev, digest)) or rev in seen:
+            continue
+        seen.add(rev)
+        history.append({'catalog_revision': rev, 'seal_sha256': digest})
+    # Keep one previously retired entry for retry after an interrupted cleanup.
+    atomic_json(pointer, dict(current, generated=history[:4]))
+    for retired in history[3:]:
+        folder = notes/'.catalogs'/retired['catalog_revision']
+        try:
+            names = {'catalog.json', 'vectors.json', 'seal.json'}
+            if folder.is_symlink() or {p.name for p in folder.iterdir()} != names:
+                continue
+            if any((folder/n).is_symlink() or not (folder/n).is_file() for n in names):
+                continue
+            if _file_hash(folder/'seal.json') != retired['seal_sha256']:
+                continue
+            seal = json.loads((folder/'seal.json').read_text())
+            if (seal.get('generated_by') != 'field-lab.catalog'
+                    or seal.get('catalog_revision') != folder.name
+                    or any(_file_hash(folder/n) != seal['checksums'][n]
+                           for n in ('catalog.json', 'vectors.json'))):
+                continue
+            # Never recursively remove a directory, even in the generated cache.
+            for name in ('vectors.json', 'catalog.json', 'seal.json'):
+                (folder/name).unlink()
+            folder.rmdir()
+            fsync_dir(folder.parent)
+        except (OSError, ValueError, AttributeError, KeyError, TypeError):
+            # Retrieval already switched to a sealed pair. Cleanup is optional.
+            continue
+
+
 def build(project,catalog,infer,revision):
     """Build/cache vectors and atomically publish one complete catalog pair.
 
@@ -163,7 +219,7 @@ def build(project,catalog,infer,revision):
         stage.mkdir()
         try:
             atomic_json(stage/'catalog.json',catalog);atomic_json(stage/'vectors.json',payload)
-            seal={'catalog_revision':snapshot_revision,'checksums':{n:_file_hash(stage/n) for n in ('catalog.json','vectors.json')}}
+            seal={'generated_by':'field-lab.catalog','catalog_revision':snapshot_revision,'checksums':{n:_file_hash(stage/n) for n in ('catalog.json','vectors.json')}}
             atomic_json(stage/'seal.json',seal);fsync_tree(stage)
             # Rebuilding a corrupt existing revision replaces it only after a full seal.
             existing_valid=False
@@ -175,7 +231,7 @@ def build(project,catalog,infer,revision):
             if not existing_valid:
                 if final.exists():os.replace(final,snapshots/('.replaced-'+uuid.uuid4().hex))
                 os.replace(stage,final);fsync_dir(snapshots)
-            atomic_json(notes/'current.json',{'catalog_revision':snapshot_revision,'seal_sha256':_file_hash(final/'seal.json')})
+            _publish_generation(notes, snapshot_revision, _file_hash(final/'seal.json'))
         finally:
             if stage.exists():shutil.rmtree(stage)
         return payload
@@ -209,9 +265,33 @@ def read_snapshot(project):
     except (OSError,ValueError,TypeError,KeyError,IndexError):return None
 
 
+def _fallback_documents(catalog):
+    # Legacy raw catalogues use the same document/timestamp structure as the viewer.
+    documents=[]
+    for index,asset in enumerate(catalog.get('assets',[])):
+        aid=str(asset.get('id',asset.get('content_id',index)));content=str(asset.get('content_id',aid))
+        base={'assetId':aid,'contentId':content,'title':asset.get('name',''),'path':asset.get('relative_path',''),'assetKind':asset.get('kind','video')}
+        documents.append({**base,'id':aid+':file','kind':'file','text':asset.get('name','')+' '+asset.get('relative_path',''),'seconds':0,'embed':False})
+        for number,highlight in enumerate(sorted(asset.get('highlights',[]),key=lambda h:float(h.get('seconds',h.get('start',0)) or 0))):
+            text=highlight.get('note') or highlight.get('text') or ''
+            if text.strip():documents.append({**base,'id':aid+':visual:'+str(number),'kind':'visual','text':text,'seconds':highlight.get('seconds',highlight.get('start',0)),'image':highlight.get('image_url',highlight.get('image','')),'embed':True})
+        transcript=asset.get('transcript') or asset.get('sentences') or []
+        if isinstance(transcript,dict):transcript=transcript.get('sentences',[])
+        if not transcript:transcript=[{**sentence,'stream':track.get('stream',track.get('index'))} for track in asset.get('transcripts',[]) for sentence in track.get('sentences',track.get('segments',[]))]
+        for number,sentence in enumerate(sorted((row for row in transcript if row.get('text','').strip()),key=lambda row:float(row.get('start',row.get('seconds',0)) or 0))):
+            words=sentence['text'].split()
+            for offset in range(0,len(words),85):documents.append({**base,'id':aid+':speech:'+str(number)+':'+str(offset//85),'kind':'speech','text':' '.join(words[offset:offset+85]),'seconds':sentence.get('start',sentence.get('seconds',0)),'end':sentence.get('end'),'stream':sentence.get('stream'),'embed':True})
+    return documents
+
+
 import threading
 class Snapshots:
-    def __init__(self,project):self.project=project;self.signature=None;self.value=None;self.lock=threading.RLock()
+    def __init__(self, project):
+        self.project = project
+        self.signature = self.value = None
+        self.lock = threading.RLock()
+        self._inventory_lock = threading.Lock()
+        self._inventory_signature = self._inventory = None
     def pair(self):
         from ditnotes.catalog_index import read_snapshot
         p=self.project/'_DIT_NOTES/current.json'
@@ -223,11 +303,76 @@ class Snapshots:
                 if value is not None:self.value=value
                 self.signature=signature
             return self.value
+    def _live_inventory(self):
+        # Never contend with reading or validating multi-GB search vectors
+        # for playback, editing or Premiere synchronization.
+        with self._inventory_lock:
+            path = self.project / '_DIT_NOTES/catalog.json'
+            try:
+                stat = path.stat()
+                signature = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+            except FileNotFoundError:
+                signature = None
+            if signature != self._inventory_signature:
+                self._inventory = json.loads(path.read_text()) if signature else None
+                self._inventory_signature = signature
+            return self._inventory, signature
+
+    def inventory(self):
+        live, _ = self._live_inventory()
+        if live and live.get('inventory_revision'):
+            return live
+        # Older projects may only have a sealed catalog.
+        return self.read()
+
+    def publication(self):
+        # Inventory is atomically published before embeddings finish. Only pair
+        # documents with their own vectors, never a different clip generation.
+        with self.lock:
+            pair = self.pair()
+            inventory, signature = self._live_inventory()
+            if pair:
+                sealed = pair['catalog']
+                if (inventory and inventory.get('inventory_revision')
+                        and inventory['project']['id'] == sealed['project']['id']
+                        and inventory['inventory_revision'] != sealed.get('inventory_revision')):
+                    key = (self.signature, signature)
+                    if key != getattr(self, '_overlay_key', None):
+                        self._overlay = _overlay_inventory(inventory, pair)
+                        self._overlay_key = key
+                    return self._overlay
+                return {**sealed, 'catalog_revision': pair['vectors']['catalog_revision']}, pair['vectors']
+            empty = {'project':{'id':'waiting-for-ingest','name':'Ingests','updated_at':'initial'},'assets':[]}
+            return inventory or empty, {'revision':{},'vectors':[]}
+
     def read(self):
-        pair=self.pair()
-        if pair:return {**pair['catalog'],'catalog_revision':pair['vectors']['catalog_revision']}
-        fallback=self.project/'_DIT_NOTES/catalog.json'
-        if fallback.is_file():return json.loads(fallback.read_text())
-        return {'project':{'id':'waiting-for-ingest','name':'Ingests','updated_at':'initial'},'assets':[]}
+        return self.publication()[0]
+
     def vectors(self):
-        pair=self.pair();return pair['vectors'] if pair else {'revision':{},'vectors':[]}
+        return self.publication()[1]
+
+
+def _overlay_inventory(inventory, pair):
+    sealed = pair['catalog']
+    old = {asset['id']:asset for asset in sealed.get('assets', [])}
+    retained = set()
+    new = []
+    for asset in inventory['assets']:
+        previous = old.get(asset['id'])
+        if previous and all(previous.get(k) == asset.get(k) for k in
+                            ('content_id', 'relative_path', 'status', 'result_url', 'duration')):
+            retained.add(asset['id'])
+        else:
+            new.append(asset)
+    projection = sealed.get('search_projection') or {}
+    documents = projection.get('documents')
+    if documents is None:
+        documents = _fallback_documents(sealed)
+    documents = [d for d in documents if d.get('assetId') in retained]
+    ids = {d['id'] for d in documents}
+    revision = _hash([pair['vectors']['catalog_revision'], inventory['inventory_revision']])
+    documents.extend(_fallback_documents({'assets':new}))
+    vectors = [row for row in pair['vectors']['vectors'] if row['document_id'] in ids]
+    return ({**inventory, 'search_projection':{**projection, 'documents':documents},
+             'catalog_revision':revision},
+            {**pair['vectors'], 'catalog_revision':revision, 'vectors':vectors})

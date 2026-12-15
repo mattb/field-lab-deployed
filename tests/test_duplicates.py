@@ -1,0 +1,303 @@
+"""Only temporary media; tests include real kernel moves and SQLite journals."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from ditnotes import duplicates as dup
+from ditnotes.atomic import atomic_json
+from ditnotes.library import _analysis_lock, _catalog, _lock, _sha, _stat, reconcile
+from ditnotes.project_store import ProjectStore
+
+
+class DuplicateSafety(unittest.TestCase):
+    def setUp(self):
+        fixture = tempfile.TemporaryDirectory()
+        self.addCleanup(fixture.cleanup)
+        self.project = Path(fixture.name).resolve()
+        self.notes = self.project / '_DIT_NOTES'
+        self.folder = self.notes / '.quarantine'
+        self.db = self.notes / 'project.sqlite3'
+        self.src = self.project / '20261213/Card 2/DCIM/å 01.MP4'
+        self.keep = self.project / '20261212/Card 1/DCIM/å 01.MP4'
+        self.paths = {}
+        for path, key in ((self.src,'copy'), (self.keep,'keeper')):
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b'original media')
+            self.digest = _sha(path)
+            self.paths[str(path.relative_to(self.project))] = dict(asset_id=key, status='pending',
+                sha256=self.digest, stat=_stat(path), profile_id='alpha', aliases=[])
+        self.identity = {'id':'project','ingest_paths':['20261212', '20261213']}
+        atomic_json(self.notes/'project.json',self.identity)
+        atomic_json(self.notes/'state.json',dict(paths=self.paths, legacy_data='preserve'))
+        _catalog(self.notes,self.identity,self.paths)
+        with ProjectStore(self.db, 'project') as store:
+            store.add_annotation(self.digest, 'Editor note')
+            store.set_asset_tags(self.digest, ['Original'], 0)
+        self.move = dict(project='project',action='quarantine',confirmed=True,asset='copy',
+                         keep='keeper',digest=self.digest)
+
+    def restore(self):
+        entry = dup.review(self.project)['history'][0]
+        dup.change(self.project,dict(project='project',action='restore',id=entry['id']))
+
+    def verify(self):
+        with ProjectStore(self.db, 'project') as store:
+            self.assertEqual(store.annotations(self.digest)[0]['text'],'Editor note')
+            self.assertEqual(store.asset_tags(self.digest)['tags'][0]['name'],'Original')
+        state = json.loads((self.notes/'state.json').read_text())
+        self.assertEqual(state['legacy_data'],'preserve')
+        for path, rec in self.paths.items():
+            self.assertEqual(state['paths'][path]['asset_id'],rec['asset_id'])
+            self.assertEqual(_sha(self.project/path),self.digest)
+        self.assertEqual(dup.review(self.project)['history'],[])
+
+    def test_quarantine_and_restore_even_if_keeper_later_goes_missing(self):
+        group = dup.review(self.project)['groups'][0]
+        self.assertEqual((group['keep'],group['notes']), ('keeper',1))
+        dup.change(self.project,self.move)
+        self.assertFalse(self.src.exists())
+        with self.assertRaises(KeyError):
+            dup.change(self.project,self.move)
+        saved = self.keep.rename(self.keep.with_suffix('.saved'))
+        reconcile(self.project)
+        self.assertEqual(json.loads((self.notes/'catalog.json').read_text())['assets'],[])
+        self.restore()
+        saved.rename(self.keep)
+        self.assertEqual(_sha(self.src),self.digest)
+        self.assertEqual(dup.review(self.project)['history'],[])
+
+    def test_recovery_both_directions_after_rename_before_catalog(self):
+        for action in (lambda:dup.change(self.project,self.move),self.restore):
+            with patch.object(dup, '_catalog', side_effect=OSError('disk full')):
+                with self.assertRaises(OSError):
+                    action()
+            with _lock(self.notes):
+                dup.recover_locked(self.project)
+                dup.recover_locked(self.project)
+        self.verify()
+
+    def test_crash_before_rename_does_not_move_on_recovery(self):
+        with patch.object(dup, '_move', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                dup.change(self.project,self.move)
+        with _lock(self.notes):
+            dup.recover_locked(self.project)
+        self.verify()
+
+    def test_existing_restore_target_never_replaced(self):
+        dup.change(self.project,self.move)
+        self.src.write_bytes(b'new media')
+        with self.assertRaises(ValueError):
+            self.restore()
+        self.assertEqual(self.src.read_bytes(), b'new media')
+        self.assertEqual(_sha(next(self.folder.glob('*.bin'))),self.digest)
+
+    def test_reference_and_unknown_backup_block_changes(self):
+        with self.assertRaises(ValueError):
+            dup.change(self.project,{**self.move,'confirmed':False})
+        with ProjectStore(self.db,'project') as store:
+            store.db.execute('CREATE TABLE premiere_bridge_operations(payload TEXT)')
+            store.db.execute('INSERT INTO premiere_bridge_operations VALUES (?)',
+                (json.dumps({'assets':[{'asset_id':'another-id','path':str(self.src)}]}),))
+            store.db.commit()
+        self.assertEqual(dup.review(self.project)['groups'][0]['keep'],'keeper')
+        self.assertEqual(dup.change(self.project,self.deletion()),0)
+        with self.assertRaisesRegex(ValueError, 'Premiere'):
+            dup.change(self.project,self.move)
+        self.verify()
+
+    def test_changed_keeper_bad_digest_and_lock(self):
+        with _analysis_lock(self.notes):
+            with self.assertRaises(RuntimeError):
+                dup.change(self.project,self.move)
+        self.keep.write_bytes(b'changed media!')
+        with self.assertRaises(ValueError):
+            dup.change(self.project,self.move)
+        self.assertEqual(_sha(self.src),self.digest)
+
+    def test_quarantine_symlink_refused(self):
+        self.folder.symlink_to(self.project, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            dup.change(self.project,self.move)
+        self.assertEqual(_sha(self.src),self.digest)
+
+    def test_source_symlink_refused(self):
+        self.src.rename(self.src.with_suffix('.saved'))
+        self.src.symlink_to(self.keep)
+        with self.assertRaises(ValueError):
+            dup.change(self.project,self.move)
+        self.assertTrue(self.src.is_symlink())
+
+    def test_browser_origin_token_quarantine_and_restore(self):
+        import http.client
+        import threading
+        from ditnotes.server import create_server
+        from tests.test_metadata_api import Backend
+
+        with patch('ditnotes.server.SearchBackend',Backend), patch('ditnotes.metadata_api.MetadataAPI._loop',return_value=None):
+            server = create_server(self.project,0,Path(__file__).resolve().parents[1])
+        worker = threading.Thread(target=server.serve_forever,daemon=True)
+        worker.start()
+        self.addCleanup(worker.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        def call(path='/api/duplicates', request=None, token=''):
+            client = http.client.HTTPConnection('127.0.0.1',server.server_port,timeout=8)
+            try:
+                headers = {'Origin':f'http://127.0.0.1:{server.server_port}',
+                           'Content-Type':'application/json','X-Field-Lab-CSRF':token}
+                client.request('POST' if request else 'GET',path,json.dumps(request) if request else None,headers)
+                response = client.getresponse()
+                return response.status,response.read()
+            finally:
+                client.close()
+        code, body = call()
+        self.assertEqual(code,200)
+        token = json.loads(body)['token']
+        self.assertEqual(call(request=self.move)[0],403)
+        code, body = call(request=self.move, token=token)
+        self.assertEqual(code,200,body)
+        key = json.loads(body)['history'][0]['id']
+        self.assertNotEqual(call('/notes/.quarantine/'+key+'.bin')[0],200)
+        code,body = call(request=dict(project='project',action='restore',id=key),token=token)
+        self.assertEqual(code,200,body)
+        self.verify()
+
+    def test_ambiguous_replay_preserves_both_and_reports_review(self):
+        with patch.object(dup, '_finish', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                dup.change(self.project,self.move)
+        self.src.write_bytes(b'new card')
+        self.assertEqual(dup.review(self.project)['unresolved'],1)
+        with self.assertRaisesRegex(ValueError,'needs review'):
+            dup.change(self.project,dict(project='project',action='recover'))
+        self.assertEqual(self.src.read_bytes(),b'new card')
+        held = next(self.folder.glob('*.bin'))
+        self.assertEqual(_sha(held),self.digest)
+        held.rename(held.with_suffix('.saved'))
+        self.src.rename(self.src.with_suffix('.saved'))
+        with self.assertRaisesRegex(ValueError,'needs review'):
+            dup.change(self.project,dict(project='project',action='recover'))
+
+    def test_legacy_nonjournal_quarantine_ignored(self):
+        self.folder.mkdir()
+        path = self.folder/'recovered-old-state.json'
+        path.write_text('unreadable')
+        with _lock(self.notes):
+            self.assertEqual(dup.recover_locked(self.project),0)
+        self.assertEqual(path.read_text(),'unreadable')
+        self.verify()
+
+    def test_premiere_queue_after_quarantine_preserves_early_annotations(self):
+        from ditnotes.premiere_bridge import PremiereBridge
+        with ProjectStore(self.db,'project') as store:
+            store.add_annotation('copy','Early note from second card')
+            store.set_asset_tags('copy',['Fish'],0)
+            store.bind_content('copy',self.digest)
+            store.bind_content('keeper',self.digest)
+        for record in self.paths.values():
+            record.update(duration=12)
+        atomic_json(self.notes/'state.json', dict(paths=self.paths))
+        _catalog(self.notes,self.identity,self.paths)
+        dup.change(self.project,self.move)
+        bridge = PremiereBridge(self.project)
+        bridge.prepare(self.project/'fixture.prproj')
+        op = bridge.queue_snapshot()
+        self.assertEqual([a['asset_id'] for a in op['assets']], ['keeper'])
+        self.assertEqual([n['text'] for n in op['assets'][0]['notes']],['Editor note','Early note from second card'])
+        self.assertEqual([t['name'] for t in op['assets'][0]['tags']],['Original','Fish'])
+        self.restore()
+        bridge.queue_snapshot()
+        group = dup.review(self.project)['groups'][0]
+        self.assertTrue(all(copy['premiere'] for copy in group['copies']))
+        with self.assertRaisesRegex(ValueError,'Premiere'):
+            dup.change(self.project,self.move)
+        self.assertEqual(_sha(self.src),self.digest)
+
+    def deletion(self):
+        return dict(action='delete', project='project', plan=dup.review(self.project)['plan'])
+
+    def test_delete_only_recopy_and_preserve_metadata(self):
+        request = self.deletion()
+        self.assertEqual(dup.change(self.project, request), 1)
+        self.assertFalse(self.src.exists())
+        self.assertFalse(list(self.folder.glob('*.bin')))
+        self.paths.pop(str(self.src.relative_to(self.project)))
+        self.verify()
+        with self.assertRaises(ValueError):
+            dup.change(self.project, request)
+
+    def test_order_by_verified_transfer(self):
+        self.identity['transfer_times'] = {'20261212':'20261213020000', '20261213':'20261213010000'}
+        atomic_json(self.notes/'project.json',self.identity)
+        self.assertEqual(dup.change(self.project,self.deletion()),1)
+        self.assertFalse(self.keep.exists())
+        self.assertEqual(_sha(self.src), self.digest)
+
+    def test_forged_digest_cannot_delete_different_content(self):
+        self.src.write_bytes(b'different data')
+        self.paths[str(self.src.relative_to(self.project))]['stat'] = _stat(self.src)
+        atomic_json(self.notes/'state.json',dict(paths=self.paths))
+        with self.assertRaisesRegex(ValueError,'no longer match'):
+            dup.change(self.project, self.deletion())
+        self.assertEqual(self.src.read_bytes(), b'different data')
+
+    def test_original_disappears_during_last_check(self):
+        def disconnect():
+            if list(self.folder.glob('*.bin')):
+                self.keep.rename(self.keep.with_suffix('.offline'))
+        with self.assertRaises(OSError):
+            dup.change(self.project,self.deletion(),disconnect)
+        self.assertEqual(_sha(self.src), self.digest)
+
+    def test_original_replaced_after_comparison(self):
+        def replace():
+            if list(self.folder.glob('*.bin')):
+                self.keep.write_bytes(b'changed media!')
+        with self.assertRaises(ValueError):
+            dup.change(self.project,self.deletion(),replace)
+        self.assertEqual(_sha(self.src),self.digest)
+
+    def test_crash_just_before_unlink_restores_duplicate(self):
+        unlink = Path.unlink
+        def interrupt(path, *args, **kwargs):
+            if path.suffix == '.bin':
+                raise KeyboardInterrupt
+            return unlink(path,*args,**kwargs)
+        with patch.object(Path,'unlink',interrupt), self.assertRaises(KeyboardInterrupt):
+            dup.change(self.project, self.deletion())
+        with _lock(self.notes):
+            dup.recover_locked(self.project)
+        self.verify()
+
+    def test_crash_after_unlink_republishes_catalog(self):
+        with patch.object(dup,'_catalog',side_effect=OSError), self.assertRaises(OSError):
+            dup.change(self.project,self.deletion())
+        with _lock(self.notes):
+            dup.recover_locked(self.project)
+            dup.recover_locked(self.project)
+        self.assertFalse(self.src.exists())
+        self.paths.pop(str(self.src.relative_to(self.project)))
+        self.verify()
+        self.assertEqual(len(json.loads((self.notes/'catalog.json').read_text())['assets']),1)
+
+    def test_multiple_recopies_and_missing_earliest(self):
+        extra = self.project/'20261214/Card 3/media.MP4'
+        extra.parent.mkdir(parents=True)
+        extra.write_bytes(self.src.read_bytes())
+        self.paths[str(extra.relative_to(self.project))] = dict(next(iter(self.paths.values())),
+                                                               asset_id='third',stat=_stat(extra))
+        atomic_json(self.notes/'state.json',dict(paths=self.paths))
+        request = self.deletion()
+        saved = self.keep.rename(self.keep.with_suffix('.offline'))
+        with self.assertRaises(ValueError):
+            dup.change(self.project,request)
+        self.assertTrue(extra.exists() and self.src.exists())
+        saved.rename(self.keep)
+        self.paths[str(self.keep.relative_to(self.project))]['stat'] = _stat(self.keep)
+        atomic_json(self.notes/'state.json',dict(paths=self.paths))
+        self.assertEqual(dup.change(self.project,self.deletion()),2)
+        self.assertFalse(extra.exists() or self.src.exists())
+        self.assertEqual(_sha(self.keep),self.digest)

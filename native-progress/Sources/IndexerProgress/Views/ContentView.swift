@@ -16,10 +16,28 @@ struct ContentView: View {
                 Text("Open the Library to check today's ingest. To retry indexing, use Field Lab Stop AI, then open Field Lab AI Progress.")
             } else {
                 Text(client.status?.label ?? "Waiting for AI Indexer").font(.headline)
+                if let status = client.status, let total = status.libraryTotal {
+                    Text("\(total) files in Library · \(status.libraryReady ?? 0) analysed")
+                    if let errors = status.libraryFailed, errors > 0 {
+                        Text("\(errors) files need attention")
+                    }
+                }
                 if let current = client.status?.current, !current.isEmpty { Text(current).lineLimit(3).textSelection(.enabled) }
-                if let total = client.status?.total, let done = client.status?.completed, let failed = client.status?.failed {
+                if let status = client.status, status.code == "hashing",
+                   let read = status.bytesRead, let total = status.bytesTotal, total > 0 {
+                    ProgressView(value: Double(min(read, total)), total: Double(total))
+                    Text("\(read.formatted(.byteCount(style: .file))) of \(total.formatted(.byteCount(style: .file)))")
+                    if let rate = status.bytesPerSecond, let seconds = status.etaSeconds, seconds > 0 {
+                        Text("\(rate.formatted(.byteCount(style: .file)))/s · about \(seconds)s left for this file")
+                    }
+                } else if let total = client.status?.total, let done = client.status?.completed, let failed = client.status?.failed {
                     ProgressView(value: Double(min(total,done+failed)), total: Double(max(1,total)))
-                    Text("\(done) completed · \(max(0,total-done-failed)) remaining · \(failed) failed").foregroundStyle(.secondary)
+                    if client.status?.code == "discovery" {
+                        Text("Checking \(total) folders · \(done) checked")
+                    } else {
+                        Text("Current ingest · \(done) complete · \(max(0,total-done-failed)) remaining · \(failed) failed")
+                            .foregroundStyle(.secondary)
+                    }
                 } else if !["idle","ready","complete","failed","error"].contains(client.status?.code ?? "") { ProgressView().controlSize(.small) }
                 TimelineView(.periodic(from: .now, by: 1)) { timeline in
                     if let start = client.status?.startedAt {

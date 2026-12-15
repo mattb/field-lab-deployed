@@ -52,7 +52,9 @@ from .face_store import FaceStoreMixin
 
 from .unified_people import UnifiedPeopleMixin
 
-class ProjectStore(UnifiedPeopleMixin,FaceStoreMixin):
+from .operator_edits import OperatorEdits
+
+class ProjectStore(OperatorEdits,UnifiedPeopleMixin,FaceStoreMixin):
     def __init__(self,db_path,project_id=None):
         from .sqlite_safety import require_safe_sqlite
         require_safe_sqlite()
@@ -86,6 +88,13 @@ class ProjectStore(UnifiedPeopleMixin,FaceStoreMixin):
         self.db.execute('PRAGMA foreign_keys=ON')
         self.db.executescript('''
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS clip_bindings(asset_id TEXT PRIMARY KEY,sha TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS clip_bindings_sha ON clip_bindings(sha);
+        CREATE TABLE IF NOT EXISTS edit_receipts(token TEXT PRIMARY KEY,digest TEXT NOT NULL,
+          result TEXT NOT NULL,created_at REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS metadata_copies(id TEXT PRIMARY KEY,source TEXT NOT NULL,
+          changes TEXT NOT NULL,created_at REAL NOT NULL,undone REAL);
+        CREATE INDEX IF NOT EXISTS metadata_copy_source ON metadata_copies(source,created_at);
         CREATE TABLE IF NOT EXISTS embedding_models(revision TEXT PRIMARY KEY,dimension INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS people(id TEXT PRIMARY KEY,name TEXT,merged_into TEXT,created_at REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS observations(
@@ -122,6 +131,16 @@ class ProjectStore(UnifiedPeopleMixin,FaceStoreMixin):
         self._init_unified_people()
         if 'annotation_snapshot' not in {r[1] for r in self.db.execute('PRAGMA table_info(links)')}:
             self.db.execute("ALTER TABLE links ADD COLUMN annotation_snapshot TEXT NOT NULL DEFAULT '{}'")
+        # Opening a clip must not queue behind a long-running writer to
+        # repeat the entire legacy voice backfill. The marker commits only
+        # after all additive schema work and project identity checks succeed.
+        if self.db.execute("SELECT 1 FROM meta WHERE key='asset_tags_schema_version'").fetchone():
+            values = dict(self.db.execute("SELECT key,value FROM meta WHERE key IN ('operator_edits_ready','project_id')"))
+            if values.get('operator_edits_ready') == 'yes' and values.get('project_id'):
+                if project_id and values['project_id'] != project_id:
+                    raise ValueError('Registry belongs to another project')
+                self.project_id = values['project_id']
+                return
         # executescript above is intentionally schema-only and may auto-commit.
         # Identity/revision initialization is a separate explicit write transaction.
         with self._transaction():
@@ -134,6 +153,7 @@ class ProjectStore(UnifiedPeopleMixin,FaceStoreMixin):
             self.db.execute("INSERT OR IGNORE INTO meta VALUES('schema_version','1')")
             self.db.execute("INSERT OR IGNORE INTO meta VALUES('indexed_edit_revision','-1')")
             self.db.execute("INSERT OR IGNORE INTO meta VALUES('asset_tags_schema_version','1')")
+            self.db.execute("INSERT OR IGNORE INTO meta VALUES('operator_edits_ready','yes')")
     def close(self):
         try:self.db.close()
         finally:
@@ -191,19 +211,20 @@ class ProjectStore(UnifiedPeopleMixin,FaceStoreMixin):
     def asset_tag_assignments(self):
         return [dict(r) for r in self.db.execute('''SELECT a.content_id,t.id,t.name FROM asset_tags a
           JOIN tag_vocabulary t ON t.id=a.tag_id ORDER BY a.content_id,a.position,t.id''')]
-    def asset_tags(self,content_id):
+    def asset_tags(self,content_id,*,vocabulary=True):
         content_id=_text(content_id,128)
         if not self.db.in_transaction:
             # A GET must return one consistent revision/assignment/vocabulary
             # snapshot even if another window commits between these queries.
             self.db.execute('BEGIN')
-            try:return self.asset_tags(content_id)
+            try:return self.asset_tags(content_id,vocabulary=vocabulary)
             finally:self.db.rollback()
+        content_id=self.resolve_content(content_id)
         row=self.db.execute('SELECT revision FROM asset_tag_state WHERE content_id=?',(content_id,)).fetchone()
         tags=[dict(r) for r in self.db.execute('''SELECT t.id,t.name FROM asset_tags a
           JOIN tag_vocabulary t ON t.id=a.tag_id WHERE a.content_id=? ORDER BY a.position,t.id''',(content_id,))]
-        return {'content_id':content_id,'tags':tags,'vocabulary':self.tag_vocabulary(),'revision':row[0] if row else 0}
-    def set_asset_tags(self,content_id,tags,base_revision):
+        return {'content_id':content_id,'tags':tags,'vocabulary':self.tag_vocabulary() if vocabulary else [],'revision':row[0] if row else 0}
+    def set_asset_tags(self,content_id,tags,base_revision,*,vocabulary=True):
         content_id=_text(content_id,128)
         if not isinstance(tags,list) or len(tags)>MAX_ASSET_TAGS:raise ValueError('Provide at most 64 tags')
         if isinstance(base_revision,bool) or not isinstance(base_revision,int) or base_revision<0:
@@ -212,7 +233,8 @@ class ProjectStore(UnifiedPeopleMixin,FaceStoreMixin):
         for value in tags:
             key,name=normalized_tag(value);requested.setdefault(key,name)
         with self._transaction():
-            current=self.asset_tags(content_id)
+            content_id=self.resolve_content(content_id)
+            current=self.asset_tags(content_id,vocabulary=vocabulary)
             if current['revision']!=base_revision:raise TagConflict(current)
             wanted_ids=[self._tag_id(key) for key in requested]
             if wanted_ids==[r['id'] for r in current['tags']]:return current
@@ -231,7 +253,7 @@ class ProjectStore(UnifiedPeopleMixin,FaceStoreMixin):
             self.db.execute('INSERT INTO asset_tag_state(content_id,revision) VALUES(?,?) ON CONFLICT(content_id) DO UPDATE SET revision=excluded.revision',(content_id,revision))
             self._audit('asset_tags_updated',{'content_id':content_id,'old_tags':current['tags'],
               'tags':[{'id':self._tag_id(key),'name':prior.get(key,name)} for key,name in requested.items()],'revision':revision})
-            return self.asset_tags(content_id)
+            return self.asset_tags(content_id,vocabulary=vocabulary)
     def canonical_person(self,person_id):
         seen=set()
         while True:
@@ -424,6 +446,7 @@ class ProjectStore(UnifiedPeopleMixin,FaceStoreMixin):
         if not isinstance(metadata,dict):raise ValueError('Metadata must be an object')
         annotation=_id('annotation')
         with self._transaction():
+            content_id=self.resolve_content(content_id)
             if source_id is not None:
                 prior=self.db.execute('SELECT * FROM annotations WHERE source=? AND source_id=?',(source,source_id)).fetchone()
                 if prior:
@@ -433,7 +456,7 @@ class ProjectStore(UnifiedPeopleMixin,FaceStoreMixin):
             self.db.execute('INSERT INTO annotations VALUES(?,?,?,?,?,?,?,?,?)',(annotation,content_id,start,end,text,_json(metadata),source,source_id,time.time()))
             self._audit('annotation_added',{'annotation_id':annotation,'content_id':content_id,'source':source,'source_id':source_id})
         return annotation
-    def update_annotation(self,annotation_id,text,*,metadata=None):
+    def update_annotation(self,annotation_id,text,*,metadata=None,bounds=None):
         text=_text(text)
         with self._transaction():
             row=self.db.execute('SELECT * FROM annotations WHERE id=?',(annotation_id,)).fetchone()
@@ -441,10 +464,18 @@ class ProjectStore(UnifiedPeopleMixin,FaceStoreMixin):
             if row['source']!='operator':raise ValueError('Inherited evidence cannot be edited as an original operator fact')
             metadata=json.loads(row['metadata']) if metadata is None else metadata
             if not isinstance(metadata,dict):raise ValueError('Metadata must be an object')
-            if text==row['text'] and _json(metadata)==row['metadata']:return
-            self.db.execute('UPDATE annotations SET text=?,metadata=? WHERE id=?',(text,_json(metadata),annotation_id))
-            self._audit('annotation_updated',{'annotation_id':annotation_id,'old_text':row['text'],'old_metadata':json.loads(row['metadata'])})
+            start,end=bounds if bounds is not None else (row['start'],row['end'])
+            if (start is None)!=(end is None):raise ValueError('Enter both From and To.')
+            if start is not None:
+                start,end=float(start),float(end)
+                if not math.isfinite(start) or not math.isfinite(end) or start<0 or end<start:
+                    raise ValueError('Check the start and end of the note.')
+            if (text,_json(metadata),start,end)==(row['text'],row['metadata'],row['start'],row['end']):return
+            self.db.execute('UPDATE annotations SET text=?,metadata=?,start=?,end=? WHERE id=?',(text,_json(metadata),start,end,annotation_id))
+            self._audit('annotation_updated',{'annotation_id':annotation_id,'old_text':row['text'],'old_metadata':json.loads(row['metadata']),
+                                              'old_start':row['start'],'old_end':row['end']})
     def annotations(self,content_id=None):
+        if content_id:content_id=self.resolve_content(content_id)
         rows=self.db.execute('SELECT * FROM annotations'+(' WHERE content_id=?' if content_id else '')+' ORDER BY created_at,id',((content_id,) if content_id else ()))
         result=[]
         for row in rows:

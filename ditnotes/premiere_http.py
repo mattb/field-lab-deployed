@@ -5,7 +5,7 @@ from .premiere_bridge import PremiereBridge
 
 
 def bridge(server):
-    return PremiereBridge(server.project, catalog_provider=server.catalog.read)
+    return PremiereBridge(server.project, catalog_provider=server.catalog.inventory)
 
 
 def handle(handler, head=False):
@@ -48,10 +48,12 @@ def handle(handler, head=False):
                 config = api.authorize(token)
                 if native_path != config['native_project_path']:
                     raise ValueError('Open the paired Premiere project before syncing')
-                # Reconcile desired state from durable metadata on every paired
-                # poll. This catches offline edits, catalog updates and restarts;
-                # an unchanged snapshot does not create another revision.
-                api.queue_snapshot()
+                # An active journal worker reconciles inventory continuously.
+                # Also support standalone adapters and legacy catalog providers.
+                worker = getattr(handler.server, 'premiere_worker', None)
+                if not (api.catalog().get('inventory_revision') and worker
+                        and worker.thread and worker.thread.is_alive()):
+                    api.queue_snapshot()
                 result = api.next_operation(token, native_path)
             else:
                 handler._json({'error': 'Unknown Premiere operation'}, head, 404)
