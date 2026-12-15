@@ -1,4 +1,4 @@
-# Field Lab v0.1.0-alpha.13 — review clips while AI catches up
+# v0.1.0-alpha.13 — review clips while AI catches up
 
 On the field laptop, wait for a break between transfers and backups. Paste this into Codex while online.
 
