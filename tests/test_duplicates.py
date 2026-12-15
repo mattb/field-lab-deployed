@@ -211,7 +211,7 @@ class DuplicateSafety(unittest.TestCase):
         self.restore()
         bridge.queue_snapshot()
         group = dup.review(self.project)['groups'][0]
-        self.assertTrue(all(copy['premiere'] for copy in group['copies']))
+        self.assertEqual([copy['premiere'] for copy in group['copies']], [True, False])
         with self.assertRaisesRegex(ValueError,'Premiere'):
             dup.change(self.project,self.move)
         self.assertEqual(_sha(self.src),self.digest)

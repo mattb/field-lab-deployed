@@ -31,7 +31,7 @@ export function NoteForm({draftKey, contentId, note, current=note, duration, pla
     }
   },[duration,draft.waitingForDuration,editor]);
   useEffect(()=>{
-    if (current) editor.refresh(current);
+    if (current) editor.refresh(current,true);
   },[editor,current]);
   return <form className="metadata-note" onSubmit={e=>{e.preventDefault();editor.flush();}}
     onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))editor.flush();}}>

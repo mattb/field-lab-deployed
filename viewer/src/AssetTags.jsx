@@ -1,11 +1,11 @@
 import React,{useEffect,useId,useMemo,useRef,useState} from 'react';
-import {formatTags,parseTags,sameTags,savedDraft,tagKey,readTagDraft,writeTagDraft,restoreTagDraft,tagDraftKey} from './asset-tags.js';
+import {registerTags,formatTags,parseTags,sameTags,savedDraft,tagKey,readTagDraft,writeTagDraft,restoreTagDraft,tagDraftKey} from './asset-tags.js';
 
 import {apiPath} from './multivolume.js';
 
 import {ReactTags} from 'react-tag-autocomplete';
 
-export function AssetTags({contentId,assetId,projectId,onChanged,apiBase='',readOnly=false}){
+export function AssetTags({contentId,assetId,aliases=[],projectId,onChanged,apiBase='',readOnly=false}){
  const [text,setText]=useState(''),[saved,setSaved]=useState([]),[vocabulary,setVocabulary]=useState([]);
  const [loaded,setLoaded]=useState(false),[loading,setLoading]=useState(true),[saving,setSaving]=useState(false);
  const [error,setError]=useState(''),[conflict,setConflict]=useState(false),[status,setStatus]=useState('');
@@ -32,15 +32,19 @@ export function AssetTags({contentId,assetId,projectId,onChanged,apiBase='',read
    setVocabulary(data.vocabulary||[]);if(data.project_id)project.current=apiBase?projectId:data.project_id;
    if(replace){
     savedRef.current=data.tags||[];setSaved(savedRef.current);revision.current=data.revision;
-    const earlyKey=assetId&&assetId!==contentId&&project.current?tagDraftKey(project.current,assetId):null;
+    const earlyKeys=[...new Set([assetId,...aliases])].filter(id=>id&&id!==contentId)
+      .map(id=>tagDraftKey(project.current,id)).filter(k=>readTagDraft(k));
     const currentDraft=readTagDraft(draftKey());
-    const earlyDraft=readTagDraft(earlyKey);
-    const draft=discardDraft?null:currentDraft||earlyDraft;
-    const restored=restoreTagDraft(draft,savedRef.current,revision.current);
-    if(earlyDraft&&!currentDraft){
-     if(restored.keep)writeTagDraft(draftKey(),draft);
-     writeTagDraft(earlyKey,null);
+    const drafts=earlyKeys.map(k=>readTagDraft(k));
+    let draft=discardDraft?null:currentDraft;
+    if(!discardDraft&&drafts.length){
+     // Multiple edits may predate the content hash. Never drop saved tags on a merge.
+     const values=[...savedRef.current.map(t=>t.name||t),draft?.value,...drafts.map(d=>d.value)];
+     draft={value:formatTags(parseTags(values.filter(Boolean).join(', '))),revision:revision.current};
+     writeTagDraft(draftKey(),draft);
     }
+    const restored=restoreTagDraft(draft,savedRef.current,revision.current);
+    if(discardDraft||!restored.keep)for(const k of earlyKeys)writeTagDraft(k,null);
     query.current='';setQueryText('');if(input.current)input.current.input.value='';
     textRef.current=restored.value;setText(restored.value);setLoaded(true);blocked.current=restored.conflict;setConflict(restored.conflict);setStatus('');
     if(!restored.keep)writeTagDraft(draftKey(),null);
@@ -55,7 +59,17 @@ export function AssetTags({contentId,assetId,projectId,onChanged,apiBase='',read
   window.addEventListener('field-lab-tags-changed',refresh);
   return()=>window.removeEventListener('field-lab-tags-changed',refresh);
  },[contentId,apiBase]);
- async function save(){
+ const flight=useRef(null);
+ useEffect(()=>registerTags(tagDraftKey(projectId,contentId),save));
+ function save(){
+  if(flight.current){resave.current=true;return flight.current;}
+  flight.current=commit().finally(()=>{
+   flight.current=null;
+   if(resave.current&&!blocked.current&&alive.current){resave.current=false;return save();}
+  });
+  return flight.current;
+ }
+ async function commit(){
   if(readOnly||!loaded||blocked.current)return;
   if(savingRef.current){resave.current=true;return;}
   if(query.current.trim()){const next=formatTags(parseTags([textRef.current,query.current].join(', ')));query.current='';setQueryText('');if(input.current)input.current.input.value='';update(next);}
@@ -70,6 +84,11 @@ export function AssetTags({contentId,assetId,projectId,onChanged,apiBase='',read
     throw Error(response.status===409?'Tags changed elsewhere. Your entry is kept; load the saved tags to review them.':data.error||'Could not save tags');
    }
    savedRef.current=data.tags||[];revision.current=data.revision;
+   for(const other of [assetId,...aliases]){
+    if(!other||other===contentId)continue;
+    const key=tagDraftKey(project.current,other),old=readTagDraft(key);
+    if(old&&parseTags(old.value).every(name=>tags.some(t=>tagKey(t)===tagKey(name))))writeTagDraft(key,null);
+   }
    if(!alive.current){
     const pending=readTagDraft(draftKey());
     if(pending){
@@ -83,7 +102,7 @@ export function AssetTags({contentId,assetId,projectId,onChanged,apiBase='',read
    setStatus(sameTags(parseTags([next,query.current].join(', ')),savedRef.current)?'Saved':'');onChanged?.();
   }catch(reason){if(alive.current){setError(reason instanceof TypeError||reason.name==='TimeoutError'?'Check Field Lab AI Progress and retry. Your draft stays in this browser.':reason.message);setStatus('');}}
   finally{
-   savingRef.current=false;if(alive.current){setSaving(false);if(resave.current&&!blocked.current){resave.current=false;void save();}}
+   savingRef.current=false;if(alive.current)setSaving(false);
   }
  }
  function changeTags(names,clearQuery=true){if(!clearQuery&&query.current.trim())names=[...names,...parseTags(query.current)];query.current='';setQueryText('');if(input.current)input.current.input.value='';update(formatTags(parseTags(names.join(', '))));void save();}

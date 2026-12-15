@@ -16,6 +16,7 @@ import uuid
 
 from .atomic import atomic_json, fsync_dir
 from .library import MEDIA_EXTENSIONS, NOTES, _analysis_lock, _catalog, _lock, _sha, _stat
+from .premiere_bridge import RELINK_TIMEOUT
 
 DIGEST = re.compile('[0-9a-f]{64}')
 OPERATION = re.compile('[0-9a-f]{32}')
@@ -75,6 +76,8 @@ def _database(notes, identity, *, writing=False):
 
 def _references(db):
     """Protect queued, attempted and saved clips, even if a receipt was lost."""
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='premiere_sources'").fetchone():
+        return {v for pair in db.execute('SELECT asset,path FROM premiere_sources') for v in pair}
     references = set()
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='premiere_bridge_operations'").fetchone():
         for payload, in db.execute('SELECT payload FROM premiere_bridge_operations'):
@@ -98,12 +101,16 @@ def rank_copies(assets, times):
     groups = defaultdict(list)
     for asset in assets:
         asset.pop('copy_rank', None)
+        asset.pop('recording_ids', None)
         if not asset.get('provisional') and DIGEST.fullmatch(asset.get('content_id') or ''):
             groups[asset['content_id']].append(asset)
     for copies in groups.values():
         if len(copies) > 1:
             for rank, asset in enumerate(sorted(copies, key=lambda a: _order(a['relative_path'], times))):
                 asset['copy_rank'] = rank
+                if rank == 0:
+                    asset['recording_ids'] = sorted({key for a in copies for key in
+                                                     (a['id'],*a.get('retired_ids', []))})
 
 
 def review(project):
@@ -122,7 +129,9 @@ def review(project):
             checking += 1
     groups = []
     with closing(_database(notes, identity)) as db:
-        references = _references(db)
+        references = _references(db) if any(len(m)>1 for m in by_hash.values()) else set()
+        paired = (db.execute("SELECT 1 FROM sqlite_master WHERE name='premiere_bridge_config'").fetchone()
+                  and db.execute('SELECT 1 FROM premiere_bridge_config WHERE id=1').fetchone())
         for digest, members in by_hash.items():
             if len(members) < 2:
                 continue
@@ -142,7 +151,7 @@ def review(project):
                 continue
             keeper = copies[0]
             for copy in copies:
-                copy['delete'] = copy is not keeper and copy['available'] and not copy['premiere']
+                copy['delete'] = copy is not keeper and copy['available'] and (bool(paired) or not copy['premiere'])
             count = db.execute('SELECT count(*) FROM annotations WHERE content_id=?', (digest,)).fetchone()[0]
             groups.append(dict(digest=digest, size=members[0][1]['stat']['size'],
                                copies=copies, keep=keeper['asset'], notes=count))
@@ -152,7 +161,7 @@ def review(project):
     candidates = [(g['digest'], g['keep'], c['asset'], c['path'], g['size'])
                   for g in groups for c in g['copies'] if c['delete']]
     plan = hashlib.sha256(json.dumps(sorted(candidates)).encode()).hexdigest()
-    return dict(project=identity, plan=plan, groups=groups, checking=checking, history=history, unresolved=unresolved)
+    return dict(project=identity, paired=bool(paired), plan=plan, groups=groups, checking=checking, history=history, unresolved=unresolved)
 
 
 def _move(source, destination):
@@ -290,6 +299,9 @@ def change(project, request, check=lambda: None):
         with closing(_database(notes, identity, writing=True)) as db:
             if entry['status'] == 'moving':
                 references = _references(db)
+                if (db.execute("SELECT 1 FROM sqlite_master WHERE name='premiere_bridge_config'").fetchone()
+                        and db.execute("SELECT 1 FROM premiere_bridge_config").fetchone()):
+                    raise ValueError('Use Duplicates so Premiere can check the links first.')
                 if str(source) in references or record['asset_id'] in references:
                     raise ValueError('Premiere uses this copy. Keep it in place.')
             atomic_json(folder / (key + '.json'), entry)
@@ -387,6 +399,11 @@ def _settle_cleanup(project, db=None):
         if not os.path.lexists(source):
             changed.add(relative)
             if record and record['asset_id'] == item['asset'] and record.get('sha256') == item['digest']:
+                keeper = state['paths'].get(item['keep'])
+                if keeper and keeper.get('sha256') == item['digest']:
+                    keeper['retired_ids'] = sorted({*keeper.get('retired_ids', []), record['asset_id'],
+                                                    *record.get('retired_ids', [])})
+                    changed.add(item['keep'])
                 del state['paths'][relative]
     if changed:
         atomic_json(notes / 'state.json', state)
@@ -395,6 +412,42 @@ def _settle_cleanup(project, db=None):
     db.commit()
     journal.unlink()
     fsync_dir(journal.parent)
+
+
+def _relink(project, items, records, check):
+    from .premiere_bridge import PremiereBridge
+    bridge = PremiereBridge(project)
+    durations = {a['id']:a.get('duration') for a in bridge.catalog()['assets']}
+    assets = []
+    for item in items:
+        keeper = records[item['keep']]
+        assets.append(dict(asset_id=item['asset'], old_path=str(project / item['path']),
+                           path=str(project / item['keep']), keeper_id=keeper['asset_id'],
+                           sha256=item['digest'], duration=durations.get(keeper['asset_id'])
+                           or durations.get(item['asset'])))
+    key = bridge.queue_relink(assets)
+    deadline = time.monotonic() + RELINK_TIMEOUT
+    last_seen = None
+    try:
+        while time.monotonic() < deadline:
+            check()
+            path = bridge.exchange / 'receipt.json'
+            signature = _stat(path) if path.is_file() else None
+            if signature and signature != last_seen:
+                last_seen = signature
+                receipt = _read(path)
+                if receipt.get('operation_id') == key:
+                    bridge.acknowledge(receipt)
+            state = bridge.operation_status(key)
+            if state['status'] == 'saved':
+                return {a['asset_id'] for a in assets}
+            if state['status'] != 'queued':
+                break
+            time.sleep(.35)
+        raise ValueError('Both copies are still on disk. Open the paired Premiere project, check the Field Lab panel and retry with automatic sync on.')
+    finally:
+        if bridge.operation_status(key)['status'] in ('queued','error','conflict'):
+            bridge.cancel(key, 'Cleanup stopped. No deletion authorized.')
 
 
 def _delete(project, request, check):
@@ -429,6 +482,11 @@ def _delete(project, request, check):
                               asset=copy['asset'], stat=records[relative]['stat']))
     if not items:
         return 0
+    check()
+    if any(not _unchanged(_source(project,item[field]), records[item[field]]['stat'])
+           for item in items for field in ('path','keep')):
+        raise ValueError('A file changed before relinking. Refresh Duplicates.')
+    approved = _relink(project, items, records, check) if snapshot['paired'] else set()
     with _analysis_lock(notes), _lock(notes):
         check()
         if recover_locked(project) or review(project)['plan'] != snapshot['plan']:
@@ -439,13 +497,16 @@ def _delete(project, request, check):
         removed = 0
         with closing(_database(notes, identity, writing=True)) as db:
             references = _references(db)
+            if (db.execute("SELECT 1 FROM sqlite_master WHERE name='premiere_bridge_config'").fetchone()
+                    and db.execute("SELECT 1 FROM premiere_bridge_config").fetchone() and not approved):
+                raise ValueError('The project was paired during cleanup. Refresh Duplicates.')
             atomic_json(folder / 'cleanup.json', dict(project=identity, items=items))
             for item in items:
                 source = _source(project, item['path'])
                 original = _source(project, item['keep'])
                 expected = records[item['keep']]['stat']
                 held = folder / (item['id'] + '.bin')
-                if (item['asset'] in references or str(source) in references
+                if (((item['asset'] in references or str(source) in references) and item['asset'] not in approved)
                         or not _unchanged(source, item['stat']) or not _unchanged(original, expected)):
                     continue
                 # Isolate the exact inode before unlinking. A path replacement

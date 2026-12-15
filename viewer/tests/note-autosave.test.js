@@ -133,3 +133,12 @@ test('a timed draft waits for the probe and then saves the original range',async
   assert.equal(editor.snapshot().waitingForDuration,false);
   assert.equal(editor.snapshot().id,'birds');
 });
+
+test('a fresh reload can include a newer edit even if the original echo never arrived',async()=>{
+ const editor=create('external');
+ editor.send=async()=>({annotation_id:'id'});
+ editor.edit({text:'My edit'});
+ await editor.flush();
+ editor.refresh({id:'id',text:'Later edit',metadata:{tags:[]}},true);
+ assert.equal(editor.snapshot().text,'Later edit');
+});

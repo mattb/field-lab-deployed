@@ -39,6 +39,19 @@ class BridgeTests(unittest.TestCase):
     def receipt(self, op, status='saved', **kwargs):
         return {key: op[key] for key in ('protocol', 'project_id', 'operation_id', 'desired_hash', 'native_project_path')} | {'status': status, 'readback': {'assets': [{'asset_id': 'asset-1', 'path': str(self.project.resolve() / 'clip.mp4')}]}} | kwargs
 
+    def test_large_receipt_retains_evidence_without_replaying_it_on_each_poll(self):
+        op = self.bridge.queue_snapshot()
+        receipt = self.receipt(op)
+        receipt['readback']['assets'][0]['fields'] = {'notes':'x' * 4200000}
+        self.bridge.acknowledge(receipt)
+        status = self.bridge.status()
+        self.assertEqual(status['snapshot_summary']['clips'],1)
+        self.assertLess(len(json.dumps(status)),8192)
+        self.cat['assets'][0]['duration']=11
+        self.write_catalog()
+        self.assertNotIn('fields',self.bridge.queue_snapshot()['base_readback']['assets'][0])
+        self.assertEqual(self.bridge.receipt_history(op['operation_id'])[0]['receipt'],receipt)
+
     def test_progressive_import_and_backpressure_while_premiere_closed(self):
         from ditnotes.premiere_bridge import PremiereJournalWorker
         self.cat['inventory_revision'] = 'first'

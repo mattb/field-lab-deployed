@@ -2,6 +2,14 @@
 
 Read the entries after the installed version through the selected target before updating. Version boundaries below were checked against Git commits, remote tag targets and published GitHub release metadata; dates for published releases use America/Los_Angeles. A withdrawn draft is not an install target. Detailed historical documents may describe development evidence rather than recipient-machine acceptance.
 
+## Unreleased
+
+- Corrects the cleanup restriction in alpha.13. A paired project now requires an open, updated Field Lab panel with automatic sync on for permanent cleanup. Premiere checks every affected path, saves new links and verifies the surviving media. Manually imported references and proxies block removal. Other projects cannot be checked. [Field instructions](docs/OPERATIONS.md#free-space-on-the-ingest-drive).
+- Notes and tags follow verified content across locations on the same primary. The Library can recover browser drafts from retired paths. Copy waits for the current tag save. Undo in People tolerates unrelated changes during indexing.
+- The bridge repairs missed exchange writes, indexes prior sources and retains native clip identities for later metadata sync. Both ends accept up to 10,000 assets and the service accepts receipts up to 128 MiB. These are input limits, not a performance guarantee.
+- From alpha.13 or earlier, deploy the matching Premiere panel and service together. Preserve pairings, databases, media and queues. Older installations should also follow the intervening update notes. No model downloads or AI reindex are needed. New SQLite tables and indexes use local space and backfill source paths on first access. Software rollback cannot reverse saved Premiere links or permanent removals. Older panels cannot maintain redirected clips.
+- Local validation includes a synthetic two-file Premiere 26.2.2 edit using the native adapter through a developer panel, a save and reopen check, browser stress and simulated interruption tests. Packaged installation and the recipient's hardware and project still need acceptance.
+
 ## v0.1.0-alpha.13 — 2026-12-14
 
 [Release notes](docs/RELEASE-v0.1.0-alpha.13.md) · [Changes since alpha.12](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.12...v0.1.0-alpha.13)

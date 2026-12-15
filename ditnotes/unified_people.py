@@ -199,6 +199,11 @@ class UnifiedPeopleMixin:
    for kind,key in roots:
     if kind==modality and roots[kind,key]==root:self.db.execute('UPDATE unified_evidence SET person_id=?,provenance=?,assigned_at=? WHERE modality=? AND evidence_id=?',(new,'operator_detached',time.time(),kind,key))
    return {'person_id':new,**self._person_event('unified_evidence_detached',reason,before)}
+ @staticmethod
+ def _affected_people(table,row):
+  if table=='unified_people':return (row['id'],)
+  if table=='unified_person_rejections':return (row['person_a'],row['person_b'])
+  return (row['person_id'],)
  def undo_person_edit(self,event_id):
   from .project_store import _json
   self.ensure_unified_people()
@@ -207,16 +212,45 @@ class UnifiedPeopleMixin:
    if not event:raise ValueError('Unknown person edit')
    if event['undone_by']:raise ValueError('This edit was already undone')
    current=self._unified_snapshot()
-   if _json(current)!=event['after_state']:raise ValueError('People changed after this edit. Review before undoing.')
    before=json.loads(event['before_state'])
-   self.db.execute('DELETE FROM unified_evidence')
-   # Retain newly created people as empty historical rows, never delete evidence.
-   for row in before['unified_people']:self.db.execute('UPDATE unified_people SET name=?,created_at=?,name_conflict=? WHERE id=?',(row['name'],row['created_at'],row['name_conflict'],row['id']))
-   for row in before['unified_evidence']:self.db.execute('INSERT INTO unified_evidence VALUES(?,?,?,?,?)',tuple(row[k] for k in ('modality','evidence_id','person_id','provenance','assigned_at')))
-   for table in ('unified_person_rejections','unified_person_notes'):
-    self.db.execute('DELETE FROM '+table)
-    for row in before.get(table,[]):
-     columns=list(row);self.db.execute('INSERT INTO '+table+' ('+','.join(columns)+') VALUES ('+','.join('?' for _ in columns)+')',tuple(row[k] for k in columns))
+   after=json.loads(event['after_state'])
+   # Old events also store complete snapshots. Only undo the affected people.
+   keys={'unified_people':('id',),'unified_evidence':('modality','evidence_id'),
+         'unified_person_rejections':('person_a','person_b'),'unified_person_notes':('person_id',)}
+   participants=set()
+   changes={}
+   for table,fields in keys.items():
+    def index(snapshot):
+     return {tuple(row[k] for k in fields):row for row in snapshot.get(table,[])}
+    old,new=index(before),index(after)
+    changed={key for key in old.keys()|new.keys() if old.get(key)!=new.get(key)}
+    changes[table]=(old,changed)
+    for key in changed:
+     for row in (old.get(key),new.get(key)):
+      if row:
+       participants.update(self._affected_people(table,row))
+   for table in keys:
+    def affected(snapshot):
+     return [row for row in snapshot.get(table,[]) if participants.intersection(self._affected_people(table,row))]
+    if affected(current)!=affected(after):
+     raise ValueError('People changed after this edit. Review before undoing.')
+   for table,fields in keys.items():
+    old,changed=changes[table]
+    where=' AND '.join(k+'=?' for k in fields)
+    for key in changed:
+     if table=='unified_people':
+      # Keep newly created identities as empty historical rows.
+      if key in old:
+       row=old[key]
+       self.db.execute('UPDATE unified_people SET name=?,created_at=?,name_conflict=? WHERE id=?',
+                       (row['name'],row['created_at'],row['name_conflict'],row['id']))
+     else:
+      self.db.execute('DELETE FROM '+table+' WHERE '+where,key)
+    if table!='unified_people':
+     columns=[r[1] for r in self.db.execute('PRAGMA table_info('+table+')')]
+     for key in changed & old.keys():
+      self.db.execute('INSERT INTO '+table+' VALUES ('+','.join('?' for _ in columns)+')',
+                      tuple(old[key][k] for k in columns))
    result=self._person_event('unified_person_edit_undone','Operator undid '+event_id,current)
    self.db.execute('UPDATE unified_person_events SET undone_by=? WHERE id=?',(result['event_id'],event_id))
    return result

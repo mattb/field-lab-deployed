@@ -57,3 +57,18 @@ export function restoreTagDraft(draft,serverTags,revision){
  if(!draft||sameTags(parseTags(draft.value),serverTags))return {value:formatTags(serverTags),conflict:false,keep:false};
  return {value:draft.value,conflict:draft.revision!==revision,keep:true};
 }
+
+const writers=new Map();
+export function registerTags(key,save){
+ writers.set(key,save);
+ return ()=>{if(writers.get(key)===save)writers.delete(key);};
+}
+export async function flushTags(project,source){
+ const ids=new Set([source.content_id||source.id,source.id,...(source.recording_ids||source.retired_ids||[])]);
+ for(const id of ids){
+  const key=tagDraftKey(project,id);
+  if(writers.has(key))await writers.get(key)();
+  if(readTagDraft(key))return false;
+ }
+ return true;
+}

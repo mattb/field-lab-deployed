@@ -99,6 +99,8 @@ def main():
                         "node",
                         ROOT / "development/library_stress.cjs",
                         f"http://127.0.0.1:{server.server_port}",
+                        identity["id"],
+                        next(a["id"] for a in cat["assets"] if a["name"]=="F096-019.MP4"),
                     ],
                     check=True,
                     timeout=90,

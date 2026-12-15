@@ -103,8 +103,23 @@ const assert = require("assert/strict");
       .locator(".clip-picker input")
       .nth(8)
       .click({ modifiers: ["Shift"] });
+    // The blur save may finish after Apply. The batch must include the new tag.
+    let committed=false, copiedAfterSave=false;
+    await page.route("**/api/asset-tags", async route=>{
+      if(route.request().method()!=='POST')return route.continue();
+      await new Promise(resolve=>setTimeout(resolve,350));
+      const response=await route.fetch();
+      committed=response.ok();
+      return route.fulfill({response});
+    });
+    await page.route("**/api/metadata/copy",route=>{
+      copiedAfterSave=committed;
+      return route.continue();
+    });
+    await page.getByPlaceholder('Add tags').fill("New underwater tag");
     await click("Apply to 9 selected clips");
     await txt("Updated 9 clips").waitFor();
+    assert.ok(copiedAfterSave,'Apply raced the tag commit');
     await click("Undo last copy");
     await txt("Copy undone").waitFor();
     console.log("copy undo passed");
@@ -138,9 +153,25 @@ const assert = require("assert/strict");
     assert.match(locations,/F095-019.MP4/);
     assert.match(locations,/F096-019.MP4/);
     console.log('stalled probes, single clip and both physical locations passed');
+    // Simulate browser drafts from the second path before hashing finished.
+    await page.evaluate(([project,alias])=>{
+      localStorage.setItem(JSON.stringify(['field-lab-note',project,'',alias])+':new',
+        JSON.stringify({text:'Stranded draft',tags:'',start:'1',end:'',dirty:true}));
+      localStorage.setItem('fieldlab:asset-tags-draft:v1:'+JSON.stringify([project,alias]),
+        JSON.stringify({value:'Recovered tag',revision:0}));
+    },process.argv.slice(3,5));
     await click("Duplicates");
     await page.getByRole("button", {name: /Delete 1 duplicate permanently/}).click();
     await txt("Deleted 1 duplicate.").waitFor();
+    await page.reload();
+    await page.getByRole('button',{name:'Expand 20261212'}).click();
+    await page.getByRole('button',{name:'Expand Card-095'}).click();
+    await page.getByRole('button',{name:'Expand DCIM'}).click();
+    await page.locator('.nav-file').filter({hasText:'F095-019.MP4'}).click();
+    await click("Notes");
+    await page.waitForFunction(()=>[...document.querySelectorAll('textarea')].some(t=>t.value==='Stranded draft'));
+    await page.locator('.asset-tags').getByText('Recovered tag',{exact:true}).first().waitFor();
+    console.log('recovered notes and tags from deleted location');
     assert.deepEqual(errors, []);
     console.log("permanent cleanup passed");
   } catch (e) {

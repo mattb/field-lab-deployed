@@ -59,3 +59,37 @@ test('native transcript verification checks speaker labels but permits host UUID
 test('fresh packaged plugin recovers owned media plus generated previews and selects without localStorage',async()=>{const f=fixture();await f.adapter.apply(f.e);for(const kind of ['reveal','selects']){const command={...f.e,revision:2,operation_id:kind+'-op',command:{kind,ranges:[{asset_id:'a',start:1,end:3}]}};assert.equal((await f.adapter.apply(command)).status,'saved');}const count=f.clips.length,imports=f.transcriptImports.length;const fresh=nativeAdapter(f.ppro,{XMPMeta});assert.equal((await fresh.apply(f.e)).status,'saved');assert.equal(f.clips.length,count);assert.equal(f.transcriptImports.length,imports);});
 
 test('ownership recovery refuses unowned or malformed generated sequences',async()=>{for(const failure of ['unowned','corrupt']){const f=fixture();await f.adapter.apply(f.e);const command={...f.e,revision:2,operation_id:'selects-op',command:{kind:'selects',ranges:[{asset_id:'a',start:1,end:3}]}};await f.adapter.apply(command);const sequence=f.clips.find(c=>c.sequence),meta=JSON.parse(sequence.metadata);if(failure==='unowned')delete meta.FieldLabProjectId;else meta.FieldLabManifest='{}';sequence.metadata=JSON.stringify(meta);const before=f.project.saved;await assert.rejects(nativeAdapter(f.ppro,{XMPMeta}).apply(f.e),/unclaimed/);assert.equal(f.project.saved,before);}});
+
+test('relink checks unmanaged and proxy use, survives replay, and syncs metadata to both masters',async()=>{
+ const f=fixture(), original=f.e.assets[0];
+ const copy={...original,asset_id:'b',path:'/test/other/b.mp4',name:'b.mp4'};
+ await f.adapter.apply({...f.e,assets:[original,copy]});
+ const [a,b]=f.clips;
+ for(const clip of [a,b])Object.assign(clip,{hasProxy:async()=>false,isOffline:async()=>false,
+  canChangeMediaPath:async()=>true,changeMediaFilePath:async function(path){this.path=path;return true;}});
+ const request={...f.e,projection_version:4,project_root:'/test',relink:true,
+  assets:[{asset_id:'b',old_path:copy.path,path:original.path,keeper_id:'a',sha256:'a'.repeat(64),imported:true}]};
+ a.hasProxy=async()=>true;a.getProxyPath=async()=>copy.path;
+ await assert.rejects(f.adapter.apply(request),/proxy/);
+ a.hasProxy=async()=>false;
+ const packet=b.metadata;b.metadata='';
+ await assert.rejects(f.adapter.apply(request),/Another clip/);
+ assert.equal(b.path,copy.path);
+ b.metadata=packet;
+ for(let i=0;i<2;i++){
+  const result=await f.adapter.apply(request);
+  assert.equal(result.status,'saved');
+  assert.deepEqual(result.readback.aliases,[{asset_id:'b',path:original.path}]);
+ }
+ original.native_aliases=[{asset_id:'b',relative_path:'b.mp4'}];
+ original.notes=[{id:'new',text:'Later update',source:'operator'}];
+ const next=await f.adapter.apply(f.e);
+ assert.equal(next.status,'saved');
+ assert.equal(next.readback.assets.length,1);
+ for(const clip of f.clips)assert.match(clip.metadata,/Later update/);
+});
+test('accepts a full library above the old 2000 item boundary',()=>{
+ const {e}=fixture();
+ e.assets=Array.from({length:10000},(_,i)=>({...e.assets[0],asset_id:String(i)}));
+ assert.equal(validate(e),e);
+});

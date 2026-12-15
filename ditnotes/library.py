@@ -451,7 +451,7 @@ def _hash_media(path, emit):
 def _asset(relative,record,notes):
     original='/media/'+quote(relative,safe='/')
     asset={'id':record['asset_id'],'content_id':record.get('sha256') or record['asset_id'],'provisional':not bool(record.get('sha256')),'name':Path(relative).name,'relative_path':relative,
-           'aliases':record.get('aliases',[]),'media_url':original,'original_url':original,
+           'retired_ids':record.get('retired_ids',[]),'aliases':record.get('aliases',[]),'media_url':original,'original_url':original,
            'kind':'audio' if Path(relative).suffix.lower() in {'.wav','.wave','.flac','.aif','.aiff','.mp3','.m4a','.ogg','.opus','.aac','.caf','.wma','.mka'} else 'video',
            'duration':record.get('duration',0),'highlights':[],'transcript':[],'tracks':[],'metadata':{},'status':record['status'],'error':record.get('error'),'last_failure':record.get('last_failure')}
     if record['status']!='ready':return asset

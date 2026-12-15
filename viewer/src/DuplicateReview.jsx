@@ -52,7 +52,7 @@ export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}
   return <section className="duplicate-review" aria-busy={busy}>
     <div className="duplicate-row"><h2>Duplicates</h2>
       {error && <button disabled={busy} onClick={() => load()}>Refresh</button>}</div>
-    {busy && <p role="status">{deleting ? 'Checking copies byte for byte before removal…' : 'Checking files…'}</p>}
+    {busy && <p role="status">{deleting ? 'Checking files and Premiere links before removal…' : 'Checking files…'}</p>}
     {error && <p role="alert">{error}</p>}
     {data && <>
       {data.removed != null && <p role="status">Deleted {data.removed} {data.removed === 1 ? 'duplicate' : 'duplicates'}.</p>}
@@ -63,8 +63,8 @@ export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}
         </button>
       </>}
       {data.checking > 0 && <p>{data.checking} files awaiting checks. This list updates automatically.</p>}
-      {data.groups.some(group => group.copies.some(c => c.premiere)) &&
-        <p>Copies sent to Premiere stay in place so existing projects and queued imports can find them.</p>}
+      {data.paired && count > 0 &&
+        <p>Keep the paired Premiere project open with Field Lab sync on. Field Lab relinks clips to the earliest ingest and saves the project before deleting copies.</p>}
       {data.unresolved > 0 && <p role="alert">{data.unresolved} interrupted moves. Check each move below.
         If both paths exist or both are missing, preserve all files and review the paths in Finder.</p>}
       {data.history.length > 0 && <details open><summary>Quarantine ({data.history.length})</summary>

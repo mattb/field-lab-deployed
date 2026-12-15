@@ -3,6 +3,14 @@ import {parseTime, playheadTime} from './note-times.js';
 // An editor may remount while a request is still in flight. Reuse its writer
 // so there is exactly one order for create, acknowledgement and subsequent edits.
 const pending = new Map();
+export function hasDraft(key) {
+  if (pending.has(key)) return true;
+  try { return !!localStorage.getItem(key); } catch { return false; }
+}
+export function recordingKeys(project,api,asset) {
+  const ids=new Set([asset.content_id||asset.id,asset.id,...(asset.recording_ids||asset.retired_ids||[])]);
+  return [...ids].map(id=>JSON.stringify(['field-lab-note',project,api,id]));
+}
 export async function flushClipNotes(draftKey) {
   const writers=[...pending].filter(([key])=>key.startsWith(draftKey+':'));
   return (await Promise.all(writers.map(([,editor])=>editor.flush()))).every(Boolean);
@@ -131,10 +139,10 @@ export function editorFor(key, note) {
       running=drain().finally(()=>{running=null;});
       return running;
     },
-    refresh(note) {
+    refresh(note, fresh=false) {
       if (draft.dirty || note.id!==draft.id) return;
       const unchanged=JSON.stringify(baseline(note))===JSON.stringify(draft.baseline);
-      if (!unchanged && !awaitingEcho) editor.accept(note);
+      if (!unchanged && (fresh || !awaitingEcho)) editor.accept(note);
       if (unchanged) awaitingEcho=false;
     },
     accept(note) {

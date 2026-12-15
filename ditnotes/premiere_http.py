@@ -1,7 +1,7 @@
 """Narrow local HTTP adapter for the deterministic Premiere bridge."""
 import json
 from urllib.parse import parse_qs, urlsplit
-from .premiere_bridge import PremiereBridge
+from .premiere_bridge import PremiereBridge, MAX_RECEIPT_BYTES
 
 
 def bridge(server):
@@ -67,7 +67,7 @@ def handle(handler, head=False):
             if handler.headers.get_content_type() != 'application/json':
                 raise ValueError('JSON is required')
             length = int(handler.headers.get('Content-Length', '0'))
-            if length <= 0 or length > 4 * 1024 * 1024:
+            if length <= 0 or length > (MAX_RECEIPT_BYTES if path=='receipt' else 4 * 1024 * 1024):
                 raise ValueError('Invalid request size')
             value = json.loads(handler.rfile.read(length))
             if not isinstance(value, dict):

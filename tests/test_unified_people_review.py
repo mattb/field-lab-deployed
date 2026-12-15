@@ -48,6 +48,20 @@ class UnifiedPeopleSafetyReview(unittest.TestCase):
         self.store.close()
         self.store = ProjectStore(self.path, 'safety-fixture')
 
+    def test_undo_preserves_new_people_and_other_operator_changes(self):
+        first, second = self.face('a'), self.face('b')
+        self.store.ensure_unified_people()
+        who = lambda face: self.store.person_for_evidence('face', face)
+        ids = [who(first), who(second)]
+        event = self.store.combine_people(ids, 'Editor')
+        third = self.face('c')
+        self.store.ensure_unified_people()
+        self.store.note_unified_person(who(third), 'Later interview')
+        self.store.undo_person_edit(event['event_id'])
+        self.assertEqual([who(first), who(second)], ids)
+        people = {p['id']:p for p in self.store.unified_people()}
+        self.assertEqual(people[who(third)]['notes'], 'Later interview')
+
     def test_selected_namesake_keeps_identity_samples_aliases_notes_and_undo(self):
         face = self.face('a', 'Howard')
         other = self.face('b', 'Howard')
