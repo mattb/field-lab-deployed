@@ -52,6 +52,26 @@ class MultiVolumeTests(unittest.TestCase):
         thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         def cleanup():server.shutdown();server.server_close();thread.join(3)
         self.addCleanup(cleanup);return server
+    def test_osmo_preview_stays_on_selected_primary(self):
+        for pid in ['old','annex']:
+            project=self.project(pid)
+            (project/'hut.OSV').write_bytes(b'raw')
+            (project/'hut.LRF').write_bytes(pid.encode())
+            notes=project/'_DIT_NOTES'
+            (notes/'current.json').unlink()
+            asset=dict(id='hut',name='hut.OSV',relative_path='hut.OSV',media_url='/media/hut.OSV',
+                       projection='dji-dual-fisheye',kind='video',duration=5,highlights=[],transcript=[])
+            (notes/'catalog.json').write_text(json.dumps(dict(project=dict(id=pid+'-project'),assets=[asset])))
+        self.library.refresh()
+        server=self.server()
+        assets=self.library.catalog()['assets']
+        self.assertEqual(len(assets),2)
+        for a in assets:
+            self.assertEqual(a['projection'],'dji-dual-fisheye')
+            self.assertEqual(self.request(server,'GET',a['media_url']+'?osmo=proxy'),(200,a['primary_id'].encode()))
+        self.connected['old']=False
+        self.assertNotEqual(self.request(server,'GET','/primaries/old/media/hut.OSV?osmo=proxy')[0],200)
+
     def test_metadata_snapshot_preserves_tags_people_and_original_database(self):
         from ditnotes.project_store import ProjectStore
         import sqlite3

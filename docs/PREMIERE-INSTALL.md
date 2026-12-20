@@ -14,7 +14,7 @@ Adobe recommends UDT to create CCX rather than assembling the ZIP manually. This
 Run from the reviewed checkout with a numeric version greater than the currently installed plugin. Use the same application home throughout; defaults below are portable.
 
 ```sh
-bash deploy/bootstrap.sh premiere stage --version 0.1.1
+bash deploy/bootstrap.sh premiere stage --version 0.1.5
 ```
 
 This copies only an allowlist of runtime files and licenses into `shared/premiere/candidates/CANDIDATE_ID/plugin/`, changes only the staged manifest version, checks independently stamped module hashes, and seals every file. Preparation is resumable and does not change the loaded plugin or active app. The JSON response prints the exact staged `manifest` path and recommended `package_output` folder.

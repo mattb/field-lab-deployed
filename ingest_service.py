@@ -27,6 +27,11 @@ def verify_volume(c, *, check_identity=False):
     if str(info.get('VolumeUUID','')).upper()!=c['volume_uuid'].upper() or Path(info.get('MountPoint','')).resolve()!=mount.resolve():raise RuntimeError('Configured ingest volume is not mounted')
     return info
 
+def _database_unavailable(error):
+    return isinstance(error,sqlite3.OperationalError) and (
+        (getattr(error,'sqlite_errorcode',0)&255) in (sqlite3.SQLITE_CANTOPEN,sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED)
+        or str(error) in ('unable to open database file','database is locked'))
+
 class _QueueConnection(sqlite3.Connection):
     """Each daemon request owns its connection for exactly one transaction."""
     def __exit__(self, *args):
@@ -98,6 +103,13 @@ class Controller:
         self.discovered_jobs = set()
         self.next_projection = time.monotonic() + 120
     def status(self):
+        try:
+            return self._queue_status()
+        except sqlite3.OperationalError as error:
+            with self.lock:
+                return {**self.native_progress.snapshot(),'phase':'error','pending':None,'errors':None,
+                        'active':self.active,'last_error':str(error),'queue_unavailable':True}
+    def _queue_status(self):
         with connect(self.c) as db:
             pending=db.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('pending','processing')").fetchone()[0]
             errors=db.execute("SELECT COUNT(*) FROM jobs WHERE state='error'").fetchone()[0]
@@ -107,7 +119,9 @@ class Controller:
         with self.lock:
             if phase:self.phase=phase
             self.active=active;self.error=error
-            atomic_json(ROOT/'runtime/status.json',dict(self.status(),updated_at=time.time()))
+            status=self.status()
+            if hasattr(self.server,'diagnostics'):self.server.diagnostics.observe(status)
+            atomic_json(ROOT/'runtime/status.json',dict(status,updated_at=time.time()))
     def snapshot(self):
         from ditnotes.enrichment import publish_index
         path=self.project/'_DIT_NOTES/catalog.json'
@@ -373,7 +387,7 @@ class Controller:
     def _warm_engine(self):
         # Model imports, allocation and startup may fail independently of the
         # durable inventory. Only this future owns an engine until it is warm.
-        from ditnotes.engine import Engine
+        from ditnotes.camera_engine import Engine
         engine = Engine(models_root=ROOT/'models')
         try:
             return engine, engine.prewarm()
@@ -382,6 +396,14 @@ class Controller:
             raise
 
     def loop(self):
+        delay=5
+        while not self.stop.is_set():
+            if not self._session():return
+            self.engine=None
+            if self.stop.wait(delay):return
+            with self.lock:self.error=None
+            delay=min(60,delay*2)
+    def _session(self):
         from ditnotes.library import process,_failure_text
         from concurrent.futures import ThreadPoolExecutor
         warmer=ThreadPoolExecutor(max_workers=1,thread_name_prefix='analysis-startup')
@@ -481,6 +503,7 @@ class Controller:
                             self.native_progress.update(stage='idle',current=None)
                             self.publish('ready')
                         continue
+                    if _database_unavailable(e):raise
                     if is_project_busy(e):
                         self.requeue(row['job_id']);self.waiting_for_project();self.stop.wait(1)
                         continue
@@ -493,8 +516,11 @@ class Controller:
                     if awake:awake.terminate();awake.wait(timeout=2)
         except BaseException as e:
             if not self.stop.is_set():
+                if hasattr(self.server,'diagnostics'):self.server.diagnostics.failure('indexer',e)
                 print(f'AI Indexer stopped: {e!r}',file=sys.stderr,flush=True)
-                self.publish('error',error=str(e))
+                retry=_database_unavailable(e)
+                self.publish('waiting_for_database' if retry else 'error',error=str(e))
+                return retry
         finally:
             warmer.shutdown(wait=True,cancel_futures=True)
             if self.engine is not None:
@@ -503,6 +529,7 @@ class Controller:
                 warming.result()[0].close()
 
 def run(cutover_intent=None):
+    from ditnotes.sqlite_safety import IntegrityFailure, damaged
     from ditnotes.server import create_server
     c=config()
     from ditnotes.primary_routing import ensure_not_cutting_over
@@ -512,8 +539,9 @@ def run(cutover_intent=None):
     except BlockingIOError:return
     try:
         with connect(c) as db:
-            if db.execute('PRAGMA quick_check').fetchone()[0]!='ok':raise sqlite3.DatabaseError('Queue integrity check failed')
-    except sqlite3.DatabaseError:
+            if db.execute('PRAGMA quick_check').fetchone()[0]!='ok':raise IntegrityFailure('Queue integrity check failed')
+    except sqlite3.DatabaseError as error:
+        if not damaged(error):raise
         quarantine=ROOT/'runtime/quarantine'/str(uuid.uuid4());quarantine.mkdir(parents=True)
         for suffix in ('','-wal','-shm'):
             path=Path(c['queue_db']+suffix)
@@ -528,6 +556,8 @@ def run(cutover_intent=None):
     preview = threading.Thread(target=ctl.preview_loop, args=(c,), name='preview-inventory', daemon=True)
     preview.start()
     worker=threading.Thread(target=ctl.loop,name='ingest-worker',daemon=True);worker.start()
+    server.support_threads = {'indexer':worker,'inventory':preview}
+    if hasattr(server,'premiere_worker'):server.premiere_worker.diagnostics=server.diagnostics
     try:server.serve_forever(poll_interval=.25)
     finally:
         stop.set()

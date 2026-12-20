@@ -277,11 +277,16 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _measure(self, operation):
         metrics = self.server.diagnostics
+        self.response_code = 0
+        self.support_issue = None
         metrics.begin(self)
         try:
             operation()
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
-            pass
+        except (BrokenPipeError, ConnectionResetError, TimeoutError) as error:
+            self.support_issue = 'timeout' if isinstance(error,TimeoutError) else 'connection_dropped'
+        except Exception as error:
+            metrics.failure('http', error)
+            raise
         finally:
             metrics.end(self)
 
@@ -366,6 +371,10 @@ class _Handler(BaseHTTPRequestHandler):
         return True
 
     def _json(self, value, head, code=200):
+        owner = getattr(self.server,'parent',self.server)
+        if hasattr(owner,'diagnostics') and (code >= 400 or self.server is owner or
+                                             getattr(self.server,'primary',None) == getattr(owner,'primary_id',None)):
+            owner.diagnostics.response(self, value, code)
         body = json.dumps(value, ensure_ascii=False).encode('utf-8')
         self.send_response(code)
         if getattr(self,'download_report',False):
@@ -470,7 +479,7 @@ class _Handler(BaseHTTPRequestHandler):
                 if relative is None:
                     self.send_error(404, 'Source is not in the current catalog')
                     return
-                self._file(self.server.project, relative, head)
+                self._media(self.server.project, relative, head)
                 return
             for prefix, base, folder in (
                 ('/notes/', self.server.project, '_DIT_NOTES'),
@@ -578,7 +587,7 @@ class _Handler(BaseHTTPRequestHandler):
                 if not cached:raise FileNotFoundError('No catalogue')
                 relative=self._media_relative(cached['catalog'], path, primary)
                 if relative is None:raise FileNotFoundError('Source is not in the primary catalogue')
-                self._file(project,relative,head);return True
+                self._media(project,relative,head);return True
             if not library.available(primary):
                 if post:self._json({'error':'Connect '+profile.get('label',primary)+' to save changes','available':False},head,409);return True
                 from urllib.parse import parse_qs
@@ -597,6 +606,13 @@ class _Handler(BaseHTTPRequestHandler):
             return True
         except (OSError,ValueError,PermissionError,KeyError) as error:
             self._json({'error':str(error),'available':False},head,409 if post else 404);return True
+
+    def _media(self, root, relative, head):
+        query = urlsplit(self.path).query
+        if Path(relative).suffix.lower() == '.osv' and query.startswith('osmo='):
+            from .osmo import serve_preview
+            return serve_preview(self, root, relative, query, head)
+        return self._file(root, relative, head)
 
     def _file(self, root: Path, relative: str, head: bool):
         with _open_file(root, relative) as stream:
@@ -625,7 +641,7 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             start, end = requested if requested else (0, size - 1)
             length = max(0, end - start + 1)
-            media_type = {'.wasm': 'application/wasm', '.mjs': 'application/javascript',
+            media_type = {'.lrf': 'video/mp4', '.wasm': 'application/wasm', '.mjs': 'application/javascript',
                           '.wav': 'audio/wav', '.vtt': 'text/vtt', '.srt': 'text/plain'}.get(Path(relative).suffix.lower())
             media_type = media_type or mimetypes.guess_type(relative)[0] or 'application/octet-stream'
             self.send_response(206 if requested else 200)

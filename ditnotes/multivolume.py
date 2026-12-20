@@ -228,7 +228,8 @@ class MultiVolumeLibrary:
         db=root/'_DIT_NOTES/project.sqlite3'
         if db.exists():
             _safe(root,'_DIT_NOTES/project.sqlite3')
-            with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True) as src,sqlite3.connect(notes/'project.sqlite3') as dst:
+            from contextlib import closing
+            with closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as src,closing(sqlite3.connect(notes/'project.sqlite3')) as dst:
                 src.backup(dst)
                 if dst.execute('PRAGMA quick_check').fetchone()[0]!='ok':raise ValueError('Cached metadata database failed integrity check')
         self.checkpoint('database_copied')

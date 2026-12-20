@@ -2,7 +2,16 @@
 
 Read the entries after the installed version through the selected target before updating. Version boundaries below were checked against Git commits, remote tag targets and published GitHub release metadata; dates for published releases use America/Los_Angeles. A withdrawn draft is not an install target. Detailed historical documents may describe development evidence rather than recipient-machine acceptance.
 
-## Unreleased
+## v0.1.0-alpha.14 — 2026-12-19
+
+[Release notes](docs/RELEASE-v0.1.0-alpha.14.md) · [Changes since alpha.13](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.13...v0.1.0-alpha.14)
+
+- Export diagnostics records recent edit results, background work, duplicate counts, database failures and Premiere sync progress without collecting names, paths or raw error text. People shows save progress and distinguishes a delayed refresh from an unconfirmed save.
+- Indexing retries temporary database access failures. A temporary SQLite error preserves the queue and search cache. The Premiere panel creates bins and move actions while holding the project lock. Install the updated panel before retrying a blocked first sync. The [panel update procedure](docs/PREMIERE-UPDATE.md) covers the attached 0.1.5 CCX and runtime verification.
+
+- Duplicates lists every file covered by the delete button alongside its original. The count and size apply to the visible rows.
+
+- The local Library discovers DJI Osmo 360 .OSV recordings in existing verified transfers on startup. Keep companion .LRF files alongside originals for faster interactive viewing. The bundled viewer includes hls.js for playback from the original when needed. AI samples both lenses. Ordinary analysis results remain reusable. No new models, full-size proxy exports or Premiere panel changes are required for this feature. Raw OSVs stay out of automatic Premiere imports. [Viewing instructions](docs/OPERATIONS.md#dji-osmo-360)
 
 - Corrects the cleanup restriction in alpha.13. A paired project now requires an open, updated Field Lab panel with automatic sync on for permanent cleanup. Premiere checks every affected path, saves new links and verifies the surviving media. Manually imported references and proxies block removal. Other projects cannot be checked. [Field instructions](docs/OPERATIONS.md#free-space-on-the-ingest-drive).
 - Notes and tags follow verified content across locations on the same primary. The Library can recover browser drafts from retired paths. Copy waits for the current tag save. Undo in People tolerates unrelated changes during indexing.

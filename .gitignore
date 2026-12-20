@@ -23,6 +23,8 @@ config.json
 *.pt
 *.pth
 *.mp4
+*.[Oo][Ss][Vv]
+*.[Ll][Rr][Ff]
 *.mov
 *.m4v
 *.wav

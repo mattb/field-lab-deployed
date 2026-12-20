@@ -144,6 +144,39 @@ const assert = require("assert/strict");
       report,
       /Fish under ice|Fish test caption|Card-000|DCIM|\.MP4/
     );
+    const person={id:'human_demo',name:'',notes:'',aliases:[],members:[],face_samples:[],voice_samples:[],appearances:[]};
+    let acknowledge, dropped=false, readsFail=false;
+    const gate=new Promise(resolve=>{acknowledge=resolve;});
+    await page.route('**/api/people/review',r=>readsFail?r.abort():r.fulfill({json:{people:[person],candidates:[],history:[],edit_revision:1}}));
+    await page.route('**/api/people/name',async r=>{
+      await gate;
+      person.name=r.request().postDataJSON().name;
+      if(dropped)return r.abort();
+      await r.fulfill({json:{person_id:person.id}});
+    });
+    await page.locator('.nav-root').filter({hasText:'People'}).click();
+    await page.locator('.people-review .face-card').first().click();
+    const input=page.getByRole('combobox',{name:'Person name'});
+    await input.fill('Example');
+    await click('Save name');
+    await txt('Saving…').waitFor();
+    await txt('Still saving… Keep this page open.').waitFor({timeout:6500});
+    readsFail=true;
+    acknowledge();
+    await txt('Name saved.').waitFor();
+    readsFail=false;
+    await click('Reload People');
+    await input.fill('Updated');
+    assert.equal(await txt('Name saved.').count(),0);
+    dropped=true;
+    await click('Save name');
+    await txt('Save unconfirmed. Reload People to check before trying again.').waitFor();
+    await click('Reload People');
+    await page.locator('.face-card').filter({hasText:'Updated'}).waitFor();
+    await page.unroute('**/api/people/name');
+    await page.unroute('**/api/people/review');
+    await page.locator('.nav-root').filter({hasText:'Files'}).click();
+    console.log('slow name save, failed list refresh and lost acknowledgement passed');
     await page.getByRole('button',{name:'Expand 20261212'}).click();
     await page.getByRole('button',{name:'Expand Card-095'}).click();
     await page.getByRole('button',{name:'Expand DCIM'}).click();
@@ -160,6 +193,23 @@ const assert = require("assert/strict");
       localStorage.setItem('fieldlab:asset-tags-draft:v1:'+JSON.stringify([project,alias]),
         JSON.stringify({value:'Recovered tag',revision:0}));
     },process.argv.slice(3,5));
+    // Seven eligible copies spread across what previously took three pages.
+    const groups = Array.from({length:67}, (_,i) => ({
+      digest:String(i), keep:'a'+i, size:7173000000,
+      copies:[{asset:'a'+i,path:'first/'+i,available:true,delete:false},
+              {asset:'b'+i,path:'repeat/'+i,delete:i%10===0,premiere:true,available:i%10===0}]
+    }));
+    const fixture = r=>r.fulfill({json:{groups,paired:true,checking:56,history:[],unresolved:0}});
+    await page.route('**/api/duplicates',fixture);
+    await click("Duplicates");
+    await txt("Delete 7 duplicates permanently · 50.21 GB").waitFor();
+    assert.deepEqual(await page.locator('.duplicate-plan tbody td:first-child').allTextContents(),
+      [0,10,20,30,40,50,60].map(i=>'repeat/'+i));
+    assert.deepEqual(await page.locator('.duplicate-plan tbody td:nth-child(2)').allTextContents(),
+      [0,10,20,30,40,50,60].map(i=>'first/'+i));
+    assert.doesNotMatch(await page.locator('.duplicate-review').innerText(), /Premiere|repeat\/11\b/);
+    await page.unroute('**/api/duplicates',fixture);
+    await page.reload();
     await click("Duplicates");
     await page.getByRole("button", {name: /Delete 1 duplicate permanently/}).click();
     await txt("Deleted 1 duplicate.").waitFor();

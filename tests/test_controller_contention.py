@@ -39,10 +39,40 @@ class ControllerContention(unittest.TestCase):
         original=self.ctl.waiting_for_project
         def waiting():original();self.waiting.set()
         self.ctl.waiting_for_project=waiting
-        self.patches=[patch.object(service,'verify_volume'),patch.object(service,'ROOT',self.root),patch('ditnotes.engine.Engine',return_value=self.engine),patch.object(service,'validate_event',return_value={'destination':str(self.scope)}),patch('ditnotes.offshoot_receipts.recover'),patch.object(service.subprocess,'Popen',return_value=Mock()),patch.object(self.ctl,'reconcile',return_value=None)]
+        self.patches=[patch.object(service,'verify_volume'),patch.object(service,'ROOT',self.root),patch('ditnotes.camera_engine.Engine',return_value=self.engine),patch.object(service,'validate_event',return_value={'destination':str(self.scope)}),patch('ditnotes.offshoot_receipts.recover'),patch.object(service.subprocess,'Popen',return_value=Mock()),patch.object(self.ctl,'reconcile',return_value=None)]
         for p in self.patches:p.start();self.addCleanup(p.stop)
         # Exercise timeout/requeue transitions quickly, without changing defaults.
         self.ctl.project_call=lambda call:retry_project(call,timeout=.05,stop_event=self.stop,on_wait=self.ctl.waiting_for_project)
+    def test_transient_open_failure_preserves_queue_and_retries(self):
+        import sqlite3
+        from ditnotes.sqlite_safety import damaged
+        from ditnotes.catalog_index import _cache
+        error=sqlite3.OperationalError('unable to open database file')
+        self.assertFalse(damaged(error))
+        cache=self.root/'.search-cache.sqlite'
+        cache.write_bytes(b'original bytes')
+        with patch('sqlite3.connect', side_effect=error):
+            with self.assertRaises(sqlite3.OperationalError), _cache(self.root):pass
+            self.assertTrue(self.ctl.status()['queue_unavailable'])
+        self.assertEqual(cache.read_bytes(),b'original bytes')
+        with patch.object(self.ctl,'reconcile',side_effect=[error, KeyboardInterrupt()]) as reconcile, patch.object(self.stop,'wait',return_value=False) as wait:
+            self.ctl.loop()
+            wait.assert_called_once_with(5)
+            self.assertEqual(reconcile.call_count,2)
+        self.assertEqual(self.state()['state'],'pending')
+
+    def test_completed_osmo_transfer_is_rediscovered_on_startup(self):
+        (self.scope/'clip.mp4').unlink()
+        (self.scope/'clip.OSV').write_bytes(b'camera')
+        (self.scope/'clip.LRF').write_bytes(b'proxy')
+        with service.connect(self.c) as db:
+            db.execute("UPDATE jobs SET state='done' WHERE job_id='job'")
+        with patch.object(self.ctl,'snapshot'):
+            self.ctl._reconcile_project()
+        self.assertEqual(self.state()['state'],'pending')
+        inventory=json.loads((self.project/'_DIT_NOTES/catalog.json').read_text())
+        self.assertEqual([a['name'] for a in inventory['assets']],['clip.OSV'])
+
     def state(self):
         with service.connect(self.c) as db:return dict(db.execute("SELECT * FROM jobs WHERE job_id='job'").fetchone())
     def worker(self):

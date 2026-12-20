@@ -46,6 +46,76 @@ class FieldReliability(unittest.TestCase):
             self.assertEqual(json.loads(body)['assets'][0]['name'], 'clip.mp4')
             self.assertEqual(self.get('/api/inventory', tag), (304, tag, b''))
 
+    def test_receipt_polling_closes_each_connection(self):
+        import sqlite3
+        from pathlib import Path
+        from unittest.mock import patch
+        from ditnotes.offshoot_receipts import recover
+        opened=[]
+        connect=sqlite3.connect
+        def capture(*args,**kwargs):
+            opened.append(connect(*args,**kwargs))
+            return opened[-1]
+        with patch.object(Path,'home',return_value=self.project),patch('sqlite3.connect',side_effect=capture):
+            for _ in range(5):
+                recover({'queue_db':str(self.project/'test-queue.sqlite3')},self.project)
+        self.assertEqual(len(opened),5)
+        for db in opened:
+            with self.assertRaises(sqlite3.ProgrammingError):db.execute('SELECT 1')
+
+    def test_scoped_edit_with_dropped_reply_and_duplicate_summary(self):
+        from ditnotes.server import _Handler
+        handler = object.__new__(_Handler)
+        handler.server=self.server
+        handler.path='/primaries/PRIVATE/api/people/name'
+        handler.command='POST'
+        def disconnect():
+            handler.response_code=200
+            raise BrokenPipeError()
+        handler._measure(disconnect)
+        handler.path='/api/duplicates'
+        self.server.diagnostics.response(handler, dict(groups=[dict(size=123, copies=[
+            dict(delete=False,path='PRIVATE'),dict(delete=True,path='PRIVATE')])],
+            token='PRIVATE',checking=56,unresolved=0),200)
+        raw=self.get('/api/diagnostics')[2]
+        self.assertNotIn(b'PRIVATE',raw)
+        report=json.loads(raw)
+        self.assertEqual(report['recent_edits'][-1]['issue'],'connection_dropped')
+        self.assertEqual(report['recent_edits'][-1]['category'],'people/name')
+        self.assertEqual(report['duplicates']['eligible_bytes'],123)
+
+    def test_shareable_failure_report(self):
+        from unittest.mock import patch
+        import sqlite3
+        from ditnotes.diagnostics import premiere_summary
+        private='Private /Users/secret/clip.mp4'
+        pending=dict(operation_kind='snapshot',status='error',message='Error: Requires locked access\n at ensureBin '+private)
+        status=dict(paired=True,desired_revision=1,saved_revision=0,applied_revision=0,state='error',
+                    pending=[pending],native_project_path=private,last_receipt=dict(message=pending['message'],
+                    plugin_build=dict(native='native-123456789abc',main=private,plugin_version='0.1.1')))
+        with patch('ditnotes.premiere_http.bridge') as bridge:
+            bridge.return_value.status.return_value=status
+            self.assertEqual(self.get('/api/premiere/status')[0],200)
+        pending['status']='queued'
+        self.assertIsNone(premiere_summary(status)['issue'])
+        self.server.get_status=lambda:dict(phase='error',stage='complete',pending=17,last_error='unable to open database file '+private)
+        self.get('/api/status')
+        with patch.object(self.server.metadata,'mutate',side_effect=sqlite3.OperationalError('unable to open database file '+private)):
+            self.assertEqual(fixture.API.request(self,'/api/people/name',dict(name=private))[0],400)
+        for _ in range(82): self.get('/api/unknown')
+        code,_,raw=self.get('/api/diagnostics')
+        self.assertEqual(code,200)
+        self.assertNotIn(b'Private',raw)
+        d=json.loads(raw)
+        self.assertEqual(d['premiere']['failure_step'],'create_bin')
+        self.assertEqual(d['premiere']['saved_revision'],0)
+        self.assertEqual(d['premiere']['plugin_build'],dict(native='native-123456789abc',plugin_version='0.1.1'))
+        self.assertEqual(d['recent_edits'][-1]['category'],'people/name')
+        self.assertEqual(d['recent_edits'][-1]['issue'],'database_open_failed')
+        self.assertEqual(d['progress'][-1]['issue'],'database_open_failed')
+        self.assertEqual(len(d['events']),80)
+        self.assertEqual(d['failures'][-1]['component'],'metadata')
+
     def test_diagnostic_export_while_drive_offline(self):
         self.server.get_status = lambda: dict(stage='hashing', bytes_read=312, current='Private.mp4',
                                              last_error='Private name', needs_verification=['Private'])

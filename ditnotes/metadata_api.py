@@ -18,7 +18,8 @@ class MetadataAPI:
   with self.people_migration_lock:
    if self.people_migration_ready:return
    import sqlite3
-   with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True) as conn:
+   from contextlib import closing
+   with closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as conn, conn:
     migrated=conn.execute("SELECT 1 FROM meta WHERE key='unified_people_version'").fetchone()
    if not migrated:
     from deploy.people import migrate
@@ -282,7 +283,11 @@ def handle_post(handler):
   if not 0<length<=1024*1024:raise ValueError('Invalid request size')
   values=json.loads(handler.rfile.read(length))
   if not isinstance(values,dict):raise ValueError('Expected a JSON object')
-  handler._json(handler.server.metadata.mutate(path,values),False)
+  result=handler.server.metadata.mutate(path,values)
  except TagConflict as e:handler._json({'error':'People changed in another session. Your entry is kept; refresh and review before saving.' if e.current.get('entity')=='people' else str(e),'current':e.current},False,409)
- except Exception as e:handler._json({'error':str(e)},False,400)
+ except Exception as e:
+  owner=getattr(handler.server,'parent',handler.server)
+  if hasattr(owner,'diagnostics'):owner.diagnostics.failure('metadata',e)
+  handler._json({'error':str(e)},False,400)
+ else:handler._json(result,False)
  return True

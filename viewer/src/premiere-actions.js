@@ -1,13 +1,13 @@
 export function revealRange(asset,seconds=0){
  const duration=Number(asset?.duration);
- if(!asset?.id||!Number.isFinite(duration)||duration<=0)return null;
+ if(!asset?.id||asset.projection==='dji-dual-fisheye'||!Number.isFinite(duration)||duration<=0)return null;
  const start=Math.max(0,Math.min(Number.isFinite(seconds)?seconds:0,duration-Math.min(duration,1/24)));
  return {asset_id:asset.id,start,end:duration};
 }
 export function timedSelects(results,assets){
  const byId=new Map(assets.map(a=>[a.id,a])),seen=new Set(),ranges=[];
  for(const r of results){const asset=byId.get(r.assetId),start=Number(r.seconds),end=Number(r.end);
-  if(!asset||r.end==null||!Number.isFinite(start)||!Number.isFinite(end)||start<0||end<=start||end>asset.duration)continue;
+  if(!asset||asset.projection==='dji-dual-fisheye'||r.end==null||!Number.isFinite(start)||!Number.isFinite(end)||start<0||end<=start||end>asset.duration)continue;
   const key=JSON.stringify([asset.id,start,end]);if(seen.has(key))continue;seen.add(key);ranges.push({asset_id:asset.id,start,end});
  }
  return ranges.slice(0,200);

@@ -13,3 +13,7 @@ test('connection failure never shows stale up-to-date status',()=>{
  assert.equal(premiereStatus({paired:true,state:'saved',saved_revision:8},'offline').title,'Premiere status unavailable');
  assert.equal(premiereStatus({paired:true,state:'conflict'},'').next,'Sync paused until reviewed');
 });
+test('a blocked first import takes priority over background retry',()=>{
+ const d=premiereStatus({paired:true,state:'error',pending:[{status:'error'}],journal:{error:'unable to open database file'}},'');
+ assert.equal(d.next,'Open for steps to retry');
+});

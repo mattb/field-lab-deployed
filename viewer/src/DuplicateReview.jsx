@@ -12,9 +12,16 @@ export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}
   const [deleting,setDeleting] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [page, setPage] = useState(0);
-  const candidates = data?.groups.flatMap(g => g.copies.filter(c => c.delete).map(() => g.size)) || [];
+  // Each row corresponds to one physical copy, even in groups of three or more.
+  const candidates = [];
+  for (const group of data?.groups || []) {
+    const original = group.copies.find(copy => copy.asset === group.keep);
+    for (const copy of group.copies) {
+      if (copy.delete) candidates.push({copy, original, bytes:group.size});
+    }
+  }
   const count = candidates.length;
+  const total = candidates.reduce((sum,row) => sum + row.bytes, 0);
   const endpoint = apiPath(apiBase, '/api/duplicates');
   const fetched = useRef(null);
   async function load(action, signal) {
@@ -29,7 +36,6 @@ export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}
       const result = await response.json();
       if (!response.ok) throw Error(result.error || 'Refresh Duplicates.');
       setData(result);
-      setPage(old => Math.max(0, Math.min(old, Math.ceil(result.groups.length / 30) - 1)));
       if (action) onChanged();
     } catch (e) {
       if (!signal?.aborted) setError(e.message);
@@ -52,19 +58,22 @@ export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}
   return <section className="duplicate-review" aria-busy={busy}>
     <div className="duplicate-row"><h2>Duplicates</h2>
       {error && <button disabled={busy} onClick={() => load()}>Refresh</button>}</div>
-    {busy && <p role="status">{deleting ? 'Checking files and Premiere links before removal…' : 'Checking files…'}</p>}
+    {busy && <p role="status">{deleting ? 'Checking copies before removal…' : 'Checking files…'}</p>}
     {error && <p role="alert">{error}</p>}
     {data && <>
       {data.removed != null && <p role="status">Deleted {data.removed} {data.removed === 1 ? 'duplicate' : 'duplicates'}.</p>}
       {count > 0 && <>
-        <p>Field Lab keeps the earliest ingest and checks every byte against it. Deletion cannot be undone.</p>
+        <p>Field Lab keeps the earliest copy and checks that the files are identical. There’s no Undo.</p>
         <button disabled={busy || !!error} onClick={() => load({action:'delete', plan:data.plan})}>
-          Delete {count} {count === 1 ? 'duplicate' : 'duplicates'} permanently · {size(candidates.reduce((a,b)=>a+b,0))}
+          Delete {count} {count === 1 ? 'duplicate' : 'duplicates'} permanently · {size(total)}
         </button>
+        <table className="duplicate-plan">
+          <thead><tr><th>Delete ({count})</th><th>Keep · earliest ingest</th><th>Size</th></tr></thead>
+          <tbody>{candidates.map(({copy,original,bytes}) =>
+            <tr key={copy.asset}><td>{copy.path}</td><td>{original.path}</td><td>{size(bytes)}</td></tr>)}</tbody>
+        </table>
       </>}
-      {data.checking > 0 && <p>{data.checking} files awaiting checks. This list updates automatically.</p>}
-      {data.paired && count > 0 &&
-        <p>Keep the paired Premiere project open with Field Lab sync on. Field Lab relinks clips to the earliest ingest and saves the project before deleting copies.</p>}
+      {data.checking > 0 && <p>{data.checking} {data.checking === 1 ? 'file' : 'files'} still to check.</p>}
       {data.unresolved > 0 && <p role="alert">{data.unresolved} interrupted moves. Check each move below.
         If both paths exist or both are missing, preserve all files and review the paths in Finder.</p>}
       {data.history.length > 0 && <details open><summary>Quarantine ({data.history.length})</summary>
@@ -73,16 +82,7 @@ export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}
             <button disabled={busy} onClick={() => load({action:'restore',id:entry.id})}>Restore</button> :
             <button disabled={busy} onClick={() => load({action:'recover'})}>Check interrupted move</button>}
         </div>)}</details>}
-      {data.groups.length === 0 && <p>No matching copies found so far.</p>}
-      {data.groups.length > 30 && <div className="duplicate-row">
-        <button disabled={busy || !page} onClick={() => setPage(page - 1)}>Previous</button>
-        <span>{page+1} / {Math.ceil(data.groups.length / 30)}</span>
-        <button disabled={busy || (page+1)*30 >= data.groups.length} onClick={() => setPage(page+1)}>Next</button>
-      </div>}
-      {data.groups.slice(page*30,page*30+30).map(group =>
-        <details key={group.digest}><summary>{group.copies[0].path} · {size(group.size)}</summary>
-          {group.copies.map(copy => <p key={copy.asset}>{copy.delete ? 'Delete' : 'Keep'} · {copy.path}</p>)}
-        </details>)}
+      {!count && !data.checking && <p>No extra copies ready to remove.</p>}
     </>}
   </section>;
 }

@@ -51,7 +51,7 @@ def execute(project):
     # No force/delete: the existing content/profile seals decide work remaining.
     from ditnotes.sqlite_safety import require_safe_sqlite
     require_safe_sqlite()
-    from ditnotes.engine import Engine
+    from ditnotes.camera_engine import Engine
     from ditnotes.library import process
     from ditnotes.search_backend import SearchBackend
     from ditnotes.enrichment import publish_index

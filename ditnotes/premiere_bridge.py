@@ -131,6 +131,9 @@ def build_snapshot(project, catalog, store):
         imported = {r[0] for r in store.db.execute('SELECT asset FROM premiere_sources')}
         linked = {r[0] for r in store.db.execute('SELECT asset FROM premiere_aliases')}
     for item in source_assets:
+        # Raw lens tracks require a separate stitch/import workflow.
+        if item.get('projection') == 'dji-dual-fisheye':
+            continue
         if (item.get('copy_rank', 0) and item.get('content_id') in keepers
                 and (item['id'] not in imported or item['id'] in linked)):
             continue
@@ -341,7 +344,7 @@ class PremiereBridge:
                 if store.db.execute("SELECT 1 FROM premiere_bridge_operations WHERE operation_kind='relink' AND status NOT IN ('saved','cancelled')").fetchone():
                     raise ValueError('Premiere is checking links. Try again when cleanup finishes.')
                 desired = build_snapshot(self.project, catalog, store)
-                if not desired['assets'] and catalog.get('assets'):
+                if not desired['assets'] and any(a.get('projection') != 'dji-dual-fisheye' for a in catalog.get('assets', [])):
                     raise ValueError('Waiting for the first clip duration. Sync will retry automatically.')
                 desired['native_project_path'] = config['native_project_path']
                 desired_hash = digest(desired)
@@ -711,6 +714,8 @@ class PremiereBridge:
                     store.db.rollback()
                 atomic_json(self.exchange / 'request.json', payload)
                 atomic_json(self.exchange / 'status.json', status)
+                from .diagnostics import premiere_summary
+                self.support_snapshot = premiere_summary(status)
                 with store._transaction():
                     store.db.execute("INSERT OR REPLACE INTO premiere_bridge_meta VALUES('published',?)",(generation,))
 
@@ -811,7 +816,10 @@ class PremiereJournalWorker:
         while not self.stop.is_set():
             try:
                 self.tick()
+                self.error = None
             except Exception as error:
+                if getattr(self,'diagnostics',None) and str(error) != self.error:
+                    self.diagnostics.failure('premiere',error)
                 # The durable outbox/metadata remain intact; retry next cycle.
                 # Surface diagnostics through worker.status rather than logging
                 # private metadata or marking an unsuccessful save as complete.

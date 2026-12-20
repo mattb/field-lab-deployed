@@ -1,5 +1,11 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import {revealRange,timedSelects} from '../src/premiere-actions.js';
+test('raw Osmo clips stay out of Premiere commands without hiding other selects',()=>{
+ const asset={id:'raw',projection:'dji-dual-fisheye',duration:10};
+ assert.equal(revealRange(asset,2),null);
+ const matches=['raw','mp4'].map(assetId=>({assetId,seconds:2,end:4}));
+ assert.deepEqual(timedSelects(matches,[asset,{id:'mp4',duration:10}]),[{asset_id:'mp4',start:2,end:4}]);
+});
 test('native reveal clamps a source position without fabricating an out of bounds range',()=>{
  assert.deepEqual(revealRange({id:'a',duration:8},2),{asset_id:'a',start:2,end:8});assert.ok(revealRange({id:'a',duration:8},99).start<8);assert.equal(revealRange({id:'a',duration:0}),null);
 });

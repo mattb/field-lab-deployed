@@ -1,0 +1,12 @@
+.osmo-hint{margin:6px 22px;color:#555;font-size:13px}
+.osmo{margin:0 22px;background:#131516;color:white;display:flex;flex-direction:column}
+.osmo-view{position:relative;aspect-ratio:16/9;flex:1 1 auto;min-height:0}
+.osmo-view canvas,.osmo-view video{position:absolute;width:100%;height:100%;touch-action:none;cursor:grab}
+.osmo-view canvas:active{cursor:grabbing}
+.osmo-view span{position:absolute;top:45%;width:100%;text-align:center;background:#111b;padding:10px;pointer-events:none}
+.osmo-bar{display:flex;align-items:center;gap:9px;padding:5px 10px;font-size:13px;flex-wrap:wrap;font-variant-numeric:tabular-nums}
+.osmo-bar input{flex:1;min-width:50px;accent-color:#eee}
+.osmo-bar button{border:1px solid #666;background:#242627;color:white;padding:5px 9px}
+.osmo-bar button:hover{background:#555}
+.osmo-bar:last-child{color:#ccc;justify-content:flex-end;padding-bottom:10px}
+.osmo-bar:last-child span{margin-right:auto}

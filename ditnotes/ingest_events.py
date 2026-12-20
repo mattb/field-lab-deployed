@@ -14,6 +14,7 @@ https://docs.hedge.video/offshoot/features/verification
 """
 from __future__ import annotations
 import hashlib
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -158,7 +159,7 @@ def enqueue(event, config, volume_probe=None):
     job = validate_event(event, config, volume_probe)
     db = Path(config['queue_db']).expanduser()
     db.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with sqlite3.connect(db, timeout=5) as conn:
+    with closing(sqlite3.connect(db, timeout=5)) as conn, conn:
         conn.execute('PRAGMA journal_mode=WAL')
         conn.execute('PRAGMA synchronous=FULL')
         conn.execute('''CREATE TABLE IF NOT EXISTS jobs (

@@ -23,3 +23,11 @@ def require_safe_sqlite():
         # an old interpreter must never cause a healthy queue to be quarantined.
         raise RuntimeError('SQLite '+status['version']+' lacks the upstream WAL-reset fix; use the bundled patched Python runtime')
     return status
+
+
+class IntegrityFailure(sqlite3.DatabaseError):
+    """A completed integrity or schema check found invalid data."""
+
+def damaged(error):
+    return isinstance(error, IntegrityFailure) or (getattr(error, 'sqlite_errorcode', 0) & 255) in (
+        sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)

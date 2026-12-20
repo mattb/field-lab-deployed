@@ -66,24 +66,80 @@ function PersonForm({person,save,busy,all,assets,picture,onPick}){
 export function PeopleReview({catalog,onOpen,sortMode='alpha',contentId=null,revision=0,onChanged,apiBase='',reviewPath='/api/people/review',readOnly=false}){
  const [picks,setPicks]=useState([]),[groupName,setGroupName]=useState('');
  const [data,setData]=useState(null),[selected,setSelected]=useState(''),[compare,setCompare]=useState(''),[presence,setPresence]=useState('all'),[error,setError]=useState(''),[busy,setBusy]=useState(false),[saved,setSaved]=useState('');
- async function load(){const r=await fetch(apiPath(apiBase,reviewPath),{cache:'no-store'});const d=await r.json();if(!r.ok)throw Error(d.error||'People unavailable');setData(d);return d;}
- useEffect(()=>{const abort=new AbortController();fetch(apiPath(apiBase,reviewPath),{cache:'no-store',signal:abort.signal}).then(async r=>{const d=await r.json();if(!r.ok)throw Error(d.error||'People unavailable');if(!abort.signal.aborted)setData(d);}).catch(e=>{if(!abort.signal.aborted)setError(e.message);});return()=>abort.abort();},[catalog.project.id,revision,apiBase,reviewPath]);
- async function save(path,value){if(readOnly||busy)return false;setBusy(true);setError('');setSaved('');try{const r=await fetch(apiPath(apiBase,path),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...value,base_revision:data.edit_revision})});const d=await r.json();if(!r.ok){if(r.status===409)await load();throw Error(d.error||'Could not save person');}await load();if(d.person_id)setSelected(d.person_id);setCompare('');setSaved('Saved');onChanged?.();return true;}catch(e){setError(e.message);return false;}finally{setBusy(false);}}
- if(!data)return <p role="status">{error||'Loading people…'}</p>;
+ const generation=useRef(0),writing=useRef(false);
+ const [needsRead,setNeedsRead]=useState(false);
+ async function load(){
+  const id=++generation.current;
+  try{
+   const r=await fetch(apiPath(apiBase,reviewPath),{cache:'no-store',signal:AbortSignal.timeout(30000)});
+   if(!r.ok)throw Error();
+   const d=await r.json();
+   if(id===generation.current){setData(d);setNeedsRead(false);}
+  }catch{
+   if(id===generation.current)setNeedsRead(true);
+  }
+ }
+ useEffect(()=>{
+  if(!writing.current)load();
+  return ()=>{if(!writing.current)generation.current++;};
+ },[catalog.project.id,revision,apiBase,reviewPath]);
+ async function save(path,value){
+  if(readOnly||writing.current||needsRead)return false;
+  writing.current=true;generation.current++;setBusy(true);setError('');setSaved('Saving…');
+  const timer=setTimeout(()=>setSaved('Still saving… Keep this page open.'),4000);
+  try{
+   const r=await fetch(apiPath(apiBase,path),{method:'POST',headers:{'Content-Type':'application/json'},
+    signal:AbortSignal.timeout(45000),body:JSON.stringify({...value,base_revision:data.edit_revision})});
+   const d=await r.json();
+   clearTimeout(timer);
+   if(!r.ok){
+    setSaved('');
+    if(r.status===409&&d.available!==false){
+     setError('People changed. Check the latest details before saving again.');
+     await load();
+    }else if(d.available===false)setError('Connect the ingest drive and try saving again.');
+    else if(/database|disk i\/o|too many open files/i.test(d.error||''))
+     setError('Couldn’t save. Check the ingest drive connection and try again. If this continues, choose Export diagnostics.');
+    else if(r.status===400)setError(d.error||'Check your entry and try again.');
+    else throw Error();
+    return false;
+   }
+   const message=path.endsWith('/name')?'Name saved.':path.includes('/combine')?'People combined.':'Saved.';
+   setSaved(message+' Updating People…');
+   // A slow or unavailable review list does not undo a committed edit.
+   if(path.endsWith('/name')||path.endsWith('/note')){
+    const change=path.endsWith('/name')?{name:value.name}:{notes:value.text.trim()};
+    setData(old=>({...old,people:old.people.map(p=>p.id===value.person_id?{...p,...change}:p)}));
+   }
+   if(d.person_id)setSelected(d.person_id);
+   setCompare('');
+   await load();
+   setSaved(message);onChanged?.();return true;
+  }catch{
+   setSaved('');setError('Save unconfirmed. Reload People to check before trying again.');
+   setNeedsRead(true);return false;
+  }finally{clearTimeout(timer);writing.current=false;setBusy(false);}
+ }
+ const feedback=<div className="people-feedback">
+  {saved&&<span role="status">{saved}</span>}
+  {error&&<span role="alert">{error}</span>}
+  {needsRead&&<>{!error&&'People hasn’t refreshed. '}<button disabled={busy} onClick={()=>{setError('');load();}}>Reload People</button></>}
+ </div>;
+ if(!data)return needsRead?feedback:<p role="status">Loading people…</p>;
  const assets=new Map(catalog.assets.flatMap(a=>[[a.content_id||a.id,a],...(apiBase&&a.original_content_id?[[a.original_content_id,a]]:[])]));
  const all=data.people,people=all.filter(p=>!contentId||p.appearances.some(a=>a.content_id===contentId)).filter(p=>presence==='all'||p.appearances.some(a=>(!contentId||a.content_id===contentId)&&(presence==='visible'?a.visible:presence==='heard'?a.heard:a.visible&&a.heard))).map(p=>({...p,count:p.appearances.length})).sort((a,b)=>compareEntries(sortMode)({...a,name:personLabel(a)},{...b,name:personLabel(b)}));
  const person=all.find(p=>p.id===selected),other=all.find(p=>p.id===compare);
  const picture=p=>p.face_samples[0]?<img loading="lazy" src={safeLocalUrl(scopedNotesUrl(apiBase,p.face_samples[0].crop_ref||p.face_samples[0].frame_ref))} alt={personLabel(p)}/>:<span className="person-placeholder" aria-label="Audio-only person">♪</span>;
- function samples(p){return <div className="person-samples">{p.members.map(member=><article key={member.modality+member.evidence_id}><div className="person-sample-images">{p.face_samples.filter(f=>member.modality==='face'&&f.evidence_id===member.evidence_id).map(f=><button key={f.observation_id} onClick={()=>{const a=assets.get(f.content_id);if(a)onOpen(a.id,f.seconds);}} title={'View '+stamp(f.seconds)}><img src={safeLocalUrl(scopedNotesUrl(apiBase,f.crop_ref||f.frame_ref))} alt="Image sample"/><small>{stamp(f.seconds)}</small></button>)}</div>{p.voice_samples.filter(v=>member.modality==='voice'&&v.evidence_id===member.evidence_id).map(v=><AudioSample key={v.observation_id} sample={v} asset={assets.get(v.content_id)}/>)}{p.members.length>1&&<button disabled={busy||readOnly} onClick={()=>save('/api/people/detach',{person_id:p.id,modality:member.modality,evidence_id:member.evidence_id,reason:'Operator separated incorrect identity evidence'})}>Separate these samples</button>}</article>)}</div>;}
+ function samples(p){return <div className="person-samples">{p.members.map(member=><article key={member.modality+member.evidence_id}><div className="person-sample-images">{p.face_samples.filter(f=>member.modality==='face'&&f.evidence_id===member.evidence_id).map(f=><button key={f.observation_id} onClick={()=>{const a=assets.get(f.content_id);if(a)onOpen(a.id,f.seconds);}} title={'View '+stamp(f.seconds)}><img src={safeLocalUrl(scopedNotesUrl(apiBase,f.crop_ref||f.frame_ref))} alt="Image sample"/><small>{stamp(f.seconds)}</small></button>)}</div>{p.voice_samples.filter(v=>member.modality==='voice'&&v.evidence_id===member.evidence_id).map(v=><AudioSample key={v.observation_id} sample={v} asset={assets.get(v.content_id)}/>)}{p.members.length>1&&<button disabled={busy||needsRead||readOnly} onClick={()=>save('/api/people/detach',{person_id:p.id,modality:member.modality,evidence_id:member.evidence_id,reason:'Operator separated incorrect identity evidence'})}>Separate these samples</button>}</article>)}</div>;}
  async function combine(value){
   if(await save('/api/people/combine-many',value)){
    setPicks([]);setGroupName('');
   }
  }
- return <section className="people-review" aria-busy={busy}><div className="review-header"><h2>People ({people.length})</h2><select aria-label="Person presence" value={presence} onChange={e=>setPresence(e.target.value)}><option value="all">All appearances</option><option value="visible">Visible</option><option value="heard">Heard</option><option value="both">Visible and heard in a file</option></select></div>{error&&<p role="alert">{error}</p>}{saved&&<p role="status">{saved}</p>}{readOnly&&<p className="metadata-provenance">{apiBase?'Connect this volume to edit people.':'Choose a volume to edit its people. Identities from different volumes are kept separate.'}</p>}{!readOnly && picks.length>0&&<form className="metadata-row" onSubmit={e=>{e.preventDefault();combine({person_ids:picks,name:groupName.trim()});}}>
+ return <section className="people-review" onInput={()=>{if(!busy&&!needsRead){setSaved('');setError('');}}}>{feedback}<div className="review-header"><h2>People ({people.length})</h2><select aria-label="Person presence" value={presence} onChange={e=>setPresence(e.target.value)}><option value="all">All appearances</option><option value="visible">Visible</option><option value="heard">Heard</option><option value="both">Visible and heard in a file</option></select></div>{readOnly&&<p className="metadata-provenance">{apiBase?'Connect this volume to edit people.':'Choose a volume to edit its people. Identities from different volumes are kept separate.'}</p>}{!readOnly && picks.length>0&&<form className="metadata-row" onSubmit={e=>{e.preventDefault();combine({person_ids:picks,name:groupName.trim()});}}>
   <span>Combine as</span><PersonNamePicker label="Combine as" value={groupName} setValue={setGroupName}
    selected={picks} all={all} picture={picture} assets={assets} busy={busy} onPick={combine}/>
-  <button disabled={busy||picks.length<2||!groupName.trim()}>Combine {picks.length} selected</button>
+  <button disabled={busy||needsRead||picks.length<2||!groupName.trim()}>Combine {picks.length} selected</button>
   <button type="button" onClick={()=>{setPicks([]);setGroupName('');}}>Clear selection</button>
   <span>{picks.map(id=>all.find(p=>p.id===id)).filter(Boolean).map(p=>personLabel(p)).join(', ')}</span>
  </form>}
@@ -93,5 +149,5 @@ export function PeopleReview({catalog,onOpen,sortMode='alpha',contentId=null,rev
      if(e.target.checked&&!picks.length)setGroupName(p.name||'');
      setPicks(e.target.checked?[...picks,p.id]:picks.filter(id=>id!==p.id));
     }}/>Select</label>}
-  <button className={'face-card '+(p.id===selected?'selected':'')} onClick={()=>{setSelected(p.id);setCompare('');}}>{picture(p)}<strong>{personLabel(p)}</strong>{p.primary_label&&<small>{p.primary_label}</small>}<small>({p.count}) · {p.members.some(m=>m.modality==='face')?'Visible':''}{p.members.some(m=>m.modality==='voice')?(p.members.some(m=>m.modality==='face')?' · Heard':'Heard'):''}</small></button></div>)}</div><div className="review-detail">{person?<><h3>{personLabel(person)}</h3><fieldset disabled={readOnly}><PersonForm key={person.id} person={person} all={all} assets={assets} picture={picture} onPick={combine} save={save} busy={busy||readOnly}/></fieldset>{samples(person)}<h3>Appearances</h3>{person.appearances.map(a=><button className="person-appearance" key={a.content_id} onClick={()=>{const asset=assets.get(a.content_id);if(asset)onOpen(asset.id,a.seconds);}}>{assets.get(a.content_id)?.name||'File'} · {a.visible?'Visible':''}{a.heard?(a.visible?' + heard':'Heard'):''}</button>)}<h3>Review matches</h3><p>Audio and image matches are independent. Sharing a file or time window suggests a connection; it does not establish identity.</p>{data.candidates.filter(c=>c.subject_id===person.id||c.candidate_id===person.id).slice(0,8).map((c,i)=>{const p=all.find(p=>p.id===(c.subject_id===person.id?c.candidate_id:c.subject_id));return p&&<article key={i}><button className="person-candidate" onClick={()=>setCompare(p.id)}>{picture(p)}<span>{personLabel(p)} · {c.kind==='cooccurrence'?`${c.window_count} shared windows in ${c.clip_count} files`:`Similarity ${c.cosine.toFixed(3)}`}</span></button>{c.windows?.slice(0,3).map((w,i)=><AudioSample key={i} sample={w} asset={assets.get(w.content_id)}/>)}</article>;})}<label>Compare with<select aria-label="Compare person" value={compare} onChange={e=>setCompare(e.target.value)}><option value="">Choose person</option>{all.filter(p=>p.id!==person.id).map(p=><option key={p.id} value={p.id}>{personLabel(p)}</option>)}</select></label>{other&&<div className="face-comparison"><h3>{personLabel(other)}</h3>{samples(other)}<button disabled={busy||readOnly} onClick={()=>save('/api/people/combine',{source_id:other.id,target_id:person.id,reason:'Operator reviewed the samples and confirmed the same person'})}>Same person — combine</button><button disabled={busy||readOnly} onClick={()=>save('/api/people/reject',{person_a:person.id,person_b:other.id})}>Different people — keep separate</button></div>}</>:<p>Select a person to name them, play samples and review matches.</p>}</div></div><details><summary>Recent changes</summary>{data.history.map((h,i)=><div className="metadata-row" key={h.id}><span>{h.operation.replace(/^unified_/,'').replaceAll('_',' ')} · {new Date(h.created_at*1000).toLocaleString()}</span>{i===0&&!h.undone&&<button disabled={busy||readOnly} onClick={()=>save('/api/people/undo',{event_id:h.id})}>Undo last change</button>}</div>)}</details></section>;
+  <button disabled={busy} className={'face-card '+(p.id===selected?'selected':'')} onClick={()=>{if(!needsRead){setSaved('');setError('');}setSelected(p.id);setCompare('');}}>{picture(p)}<strong>{personLabel(p)}</strong>{p.primary_label&&<small>{p.primary_label}</small>}<small>({p.count}) · {p.members.some(m=>m.modality==='face')?'Visible':''}{p.members.some(m=>m.modality==='voice')?(p.members.some(m=>m.modality==='face')?' · Heard':'Heard'):''}</small></button></div>)}</div><div className="review-detail">{person?<><h3>{personLabel(person)}</h3><fieldset disabled={readOnly||busy||needsRead}><PersonForm key={person.id} person={person} all={all} assets={assets} picture={picture} onPick={combine} save={save} busy={busy||readOnly}/></fieldset>{samples(person)}<h3>Appearances</h3>{person.appearances.map(a=><button className="person-appearance" key={a.content_id} onClick={()=>{const asset=assets.get(a.content_id);if(asset)onOpen(asset.id,a.seconds);}}>{assets.get(a.content_id)?.name||'File'} · {a.visible?'Visible':''}{a.heard?(a.visible?' + heard':'Heard'):''}</button>)}<h3>Review matches</h3><p>Audio and image matches are independent. Sharing a file or time window suggests a connection; it does not establish identity.</p>{data.candidates.filter(c=>c.subject_id===person.id||c.candidate_id===person.id).slice(0,8).map((c,i)=>{const p=all.find(p=>p.id===(c.subject_id===person.id?c.candidate_id:c.subject_id));return p&&<article key={i}><button className="person-candidate" onClick={()=>setCompare(p.id)}>{picture(p)}<span>{personLabel(p)} · {c.kind==='cooccurrence'?`${c.window_count} shared windows in ${c.clip_count} files`:`Similarity ${c.cosine.toFixed(3)}`}</span></button>{c.windows?.slice(0,3).map((w,i)=><AudioSample key={i} sample={w} asset={assets.get(w.content_id)}/>)}</article>;})}<label>Compare with<select aria-label="Compare person" value={compare} onChange={e=>setCompare(e.target.value)}><option value="">Choose person</option>{all.filter(p=>p.id!==person.id).map(p=><option key={p.id} value={p.id}>{personLabel(p)}</option>)}</select></label>{other&&<div className="face-comparison"><h3>{personLabel(other)}</h3>{samples(other)}<button disabled={busy||needsRead||readOnly} onClick={()=>save('/api/people/combine',{source_id:other.id,target_id:person.id,reason:'Operator reviewed the samples and confirmed the same person'})}>Same person — combine</button><button disabled={busy||needsRead||readOnly} onClick={()=>save('/api/people/reject',{person_a:person.id,person_b:other.id})}>Different people — keep separate</button></div>}</>:<p>Select a person to name them, play samples and review matches.</p>}</div></div><details><summary>Recent changes</summary>{data.history.map((h,i)=><div className="metadata-row" key={h.id}><span>{h.operation.replace(/^unified_/,'').replaceAll('_',' ')} · {new Date(h.created_at*1000).toLocaleString()}</span>{i===0&&!h.undone&&<button disabled={busy||needsRead||readOnly} onClick={()=>save('/api/people/undo',{event_id:h.id})}>Undo last change</button>}</div>)}</details></section>;
 }

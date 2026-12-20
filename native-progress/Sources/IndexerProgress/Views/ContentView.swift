@@ -7,6 +7,9 @@ struct ContentView: View {
             if let error = client.error {
                 Text("AI Indexer is unavailable").font(.headline)
                 Text(error)
+            } else if let status = client.status, status.code == "waiting_for_database" {
+                Text(status.label).font(.headline)
+                Text("Field Lab will retry automatically. If this continues, open the Library and choose Export diagnostics.")
             } else if let status = client.status, status.code == "waiting_for_drive" {
                 Text(status.label).font(.headline)
                 Text(status.lastError ?? "Connect the ingest drive to resume indexing.")

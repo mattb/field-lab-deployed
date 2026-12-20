@@ -31,3 +31,5 @@
 .volume-bar{display:flex;align-items:center;gap:20px;flex-wrap:wrap;margin:0 0 18px;color:#555;font-size:14px}.volume-bar label{display:flex;align-items:center;gap:10px}.volume-bar select{font:inherit;color:#222;background:white;border:1px solid #ccc;padding:8px}.offline-volume{padding:16px;background:#f5f5f5}.offline-volume .thumbnail{max-width:500px}.people-review fieldset{border:0;padding:0;margin:0;min-width:0}
 
 .backup-sets{flex-basis:100%;color:#333}.backup-sets summary{cursor:pointer}.backup-sets p{max-width:760px;font-size:13px}.backup-set{display:flex;align-items:center;gap:16px;margin:10px 0}.backup-set button{font:inherit;background:white;border:1px solid #aaa;padding:6px 10px}.backup-set button:disabled{opacity:.5;cursor:default}
+
+.people-feedback:not(:empty) {position:sticky;top:8px;z-index:5;display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 14px;background:#f1f6fa;color:#17344b;border:1px solid #c6d6e2;border-radius:6px}

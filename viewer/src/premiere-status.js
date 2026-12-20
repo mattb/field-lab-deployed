@@ -6,6 +6,6 @@ export function premiereStatus(state,error){
  const count=state.pending?.length||0;
  const attention=!!state.journal?.error||['error','conflict'].includes(state.state);
  const title=attention?'Premiere sync needs attention':state.state==='applied'?'Premiere changes not saved':count?`${count} pending for Premiere`:'Premiere';
- const next=state.journal?.error?'Sync update failed; retrying automatically':attention?'Sync paused until reviewed':count?'Waiting for Premiere panel':'';
+ const next=state.state==='error'?'Open for steps to retry':state.state==='conflict'?'Sync paused until reviewed':state.journal?.error?'Sync update failed; retrying automatically':attention?'Sync paused until reviewed':count?'Waiting for Premiere panel':'';
  return {title,next,attention,savedAt:state.last_saved_at||state.snapshot_summary?.saved_at||null};
 }

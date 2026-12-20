@@ -6,3 +6,8 @@
 .clip-locations { margin: 0 0 .75rem; font-size: .85rem; overflow-wrap: anywhere; }
 .clip-locations summary { cursor: pointer; width: fit-content; }
 .clip-locations div { padding: .4rem 0 0 1rem; }
+.duplicate-plan { width:100%; table-layout:fixed; border-collapse:collapse; text-align:left; margin:1rem 0; }
+.duplicate-plan :is(th,td) { padding:.65rem; vertical-align:top; border-bottom:1px solid #ddd; }
+.duplicate-plan th { background:#f4f4f4; }
+.duplicate-plan :is(th,td):last-child { width:7rem; text-align:right; }
+.duplicate-review summary { cursor:pointer; }

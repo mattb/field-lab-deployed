@@ -88,19 +88,21 @@ def _image(notes,url):
 
 @contextmanager
 def _cache(notes):
+    from .sqlite_safety import IntegrityFailure, damaged
     path=notes/'.search-cache.sqlite'
     if any(Path(str(path)+suffix).is_symlink() for suffix in ('','-wal','-shm')):raise ValueError('Cache files must not be symlinks')
     def connect():
         db=sqlite3.connect(path)
         try:
-            if db.execute('PRAGMA quick_check').fetchone()[0] != 'ok':raise sqlite3.DatabaseError('Cache integrity failed')
+            if db.execute('PRAGMA quick_check').fetchone()[0] != 'ok':raise IntegrityFailure('Cache integrity failed')
             db.execute('PRAGMA journal_mode=WAL');db.execute('PRAGMA synchronous=FULL')
             db.execute('CREATE TABLE IF NOT EXISTS vectors (key TEXT PRIMARY KEY, kind TEXT NOT NULL, vector TEXT NOT NULL)')
-            if [row[1] for row in db.execute('PRAGMA table_info(vectors)')] != ['key','kind','vector']:raise sqlite3.DatabaseError('Invalid cache schema')
+            if [row[1] for row in db.execute('PRAGMA table_info(vectors)')] != ['key','kind','vector']:raise IntegrityFailure('Invalid cache schema')
             return db
         except BaseException:db.close();raise
     try:db=connect()
-    except sqlite3.DatabaseError:
+    except sqlite3.DatabaseError as error:
+        if not damaged(error):raise
         tag=uuid.uuid4().hex
         for suffix in ('','-wal','-shm'):
             old=Path(str(path)+suffix)

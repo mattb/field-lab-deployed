@@ -39,6 +39,12 @@ class BridgeTests(unittest.TestCase):
     def receipt(self, op, status='saved', **kwargs):
         return {key: op[key] for key in ('protocol', 'project_id', 'operation_id', 'desired_hash', 'native_project_path')} | {'status': status, 'readback': {'assets': [{'asset_id': 'asset-1', 'path': str(self.project.resolve() / 'clip.mp4')}]}} | kwargs
 
+    def test_raw_osmo_does_not_block_normal_clips(self):
+        self.cat['assets'].append(dict(self.cat['assets'][0],id='osmo',relative_path='raw.OSV',
+                                      projection='dji-dual-fisheye'))
+        self.write_catalog()
+        self.assertEqual([a['asset_id'] for a in self.bridge.queue_snapshot()['assets']],['asset-1'])
+
     def test_large_receipt_retains_evidence_without_replaying_it_on_each_poll(self):
         op = self.bridge.queue_snapshot()
         receipt = self.receipt(op)

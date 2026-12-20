@@ -114,7 +114,7 @@ class UpgradeProfiles(unittest.TestCase):
         class Backend:
             def __init__(self,*args,**kwargs):pass
             def close(self):pass
-        with patch.object(reindex,'ROOT',self.release),patch('ditnotes.engine.Engine',side_effect=AssertionError('Inference must not load')),patch('ditnotes.search_backend.SearchBackend',Backend),patch('ditnotes.enrichment.publish_index',return_value={'published':True}) as publish:
+        with patch.object(reindex,'ROOT',self.release),patch('ditnotes.camera_engine.Engine',side_effect=AssertionError('Inference must not load')),patch('ditnotes.search_backend.SearchBackend',Backend),patch('ditnotes.enrichment.publish_index',return_value={'published':True}) as publish:
             plan=reindex.plan(project);self.assertEqual(plan['analyze'],0);self.assertEqual(plan['reuse'],1)
             result=reindex.execute(project)
             self.assertEqual(result['counts'],{'processed':0,'reused':1,'failed':0,'files':1});self.assertEqual(result['remaining'],0)

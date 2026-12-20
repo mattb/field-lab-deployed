@@ -1,5 +1,6 @@
 """Strict adapter for observed OffShoot26.3 transfer-log schema1.1."""
 from datetime import datetime
+from contextlib import closing
 import hashlib,json,sqlite3
 from pathlib import Path
 from .atomic import atomic_json
@@ -23,7 +24,7 @@ def recover(config,root):
     root=Path(root);portable=root/'runtime/receipts';portable.mkdir(parents=True,exist_ok=True)
     origins=[portable,Path.home()/'Library/Application Support/OffShoot/Transfer Logs',Path.home()/'Library/Application Support/Hedge/Transfer Logs']
     queued=0;examined=0
-    with sqlite3.connect(config['queue_db'],timeout=15) as db:
+    with closing(sqlite3.connect(config['queue_db'],timeout=15)) as db, db:
         db.execute('CREATE TABLE IF NOT EXISTS receipts_seen(path TEXT PRIMARY KEY,size INTEGER,mtime INTEGER)')
         known={r[0]:(r[1],r[2]) for r in db.execute('SELECT path,size,mtime FROM receipts_seen')}
     for directory in origins:
@@ -40,6 +41,6 @@ def recover(config,root):
                 encoded=json.dumps(data,sort_keys=True).encode();digest=hashlib.sha256(encoded).hexdigest()
                 if path.parent!=portable:atomic_json(portable/(digest+'.json'),data)
                 _,inserted=enqueue(event,config);queued+=int(inserted)
-                with sqlite3.connect(config['queue_db'],timeout=15) as db:db.execute('INSERT OR REPLACE INTO receipts_seen VALUES(?,?,?)',(str(path),st.st_size,st.st_mtime_ns))
+                with closing(sqlite3.connect(config['queue_db'],timeout=15)) as db, db:db.execute('INSERT OR REPLACE INTO receipts_seen VALUES(?,?,?)',(str(path),st.st_size,st.st_mtime_ns))
             except (ValueError,KeyError,TypeError,OSError,RejectedEvent):continue
     return {'queued':queued,'examined':examined}

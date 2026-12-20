@@ -112,6 +112,14 @@ Double-click **Field Lab AI Progress** to check the current step. Folder discove
 
 Premiere can import clips once their durations are available. The first update can contain just the footage and your notes. Later updates add transcripts and AI markers as they become available. If AI pauses, you can keep watching footage and writing notes. Leave the paired Field Lab panel open with automatic sync enabled. If Premiere was closed, let it save the pending revision and catch up with subsequent changes. Check the saved revision and clip count before assuming all clips arrived.
 
+### DJI Osmo 360
+
+Open **Field Lab Library** on the Desktop, expand **Files** and choose the date and Osmo card. Each .OSV recording appears once. Keep the matching .LRF beside it for faster playback. Drag the picture or use the arrow keys to look around, use + and − to zoom and choose **Reset view** to return to the starting direction. Notes use the recording time.
+
+The local Library reads short sections from the original if the proxy is missing or unsupported. Allow a few seconds after seeking. The preview joins both lenses approximately. For final stitching and stabilization, open the original in DJI Studio and export an MP4 for Premiere. The automatic Premiere bridge skips raw OSV recordings.
+
+On startup Field Lab checks previous verified transfers again. If a card is still missing, check the transfer in OffShoot and export diagnostics from the Library before copying it again.
+
 ### Notes, tags and People
 
 - Open **Notes** and type. You can switch clips immediately. Field Lab saves as you type and retries interrupted requests. **Saved** means the project has the note. If the drive is disconnected, return to the same browser and address to recover the draft. Select **New note** to start another.
@@ -123,7 +131,7 @@ Premiere can import clips once their durations are available. The first update c
 
 The Library shows each verified clip once per drive. Expand **2 locations** under the clip title to see both paths. While the background check runs, new clips can appear separately. Grouping leaves every file on disk.
 
-After transfers, indexing and backups finish, choose the connected drive in the Library and open **Duplicates**. Click **Delete … permanently** to remove all eligible extra files on that drive. The size shown is the total file size. Shared storage blocks and snapshots can reduce the space recovered. There is no Trash or Undo.
+After transfers, indexing and backups finish, choose the connected drive in the Library and open **Duplicates**. Each row lists the extra file under **Delete** and its original under **Keep**. **Delete … permanently** covers every row in that table. The size shown is the total file size. Shared storage blocks and snapshots can reduce the space recovered. There is no Trash or Undo.
 
 Field Lab keeps the earliest OffShoot transfer, using dated folders and card order when transfer times are missing or tied. It compares each later file byte for byte with the retained original, checks the recorded SHA-256 and checks that the original is still present and unchanged immediately before deletion. Missing or changed originals block removal. If you paired a Premiere project, open it and leave the Field Lab panel on automatic sync. Wait for pending updates to save. During cleanup, leave the project open and avoid editing until the Library reports how many files it removed.
 
@@ -133,7 +141,7 @@ If interrupted, reconnect the drive and start Field Lab AI Progress. The next in
 
 ### Export diagnostics
 
-While the slowdown is happening, choose **Export diagnostics** in the Library header. Save the JSON download and record the time and action that stalled. It contains recent local request timings, status counts, progress, free space, version information and worker health. It omits footage, paths, note contents, transcripts, names and credentials. It stays on the laptop until you choose to share it. If the local server cannot respond, capture the AI Progress window and the time instead. Do not reset the project or erase a card to troubleshoot.
+While the slowdown is happening, choose **Export diagnostics** in the Library header. Save the JSON download and record the time and action that stalled. Export before restarting Field Lab. The report covers the current service session. It includes recent save outcomes and timings, work in progress, duplicate counts, Premiere revisions and the last reported import step, worker health, file limits, free space and software versions. A dropped reply means the browser may have missed the confirmation. Use **Reload People** to check the saved name. If Premiere paused while creating a bin, open the updated Field Lab panel with the paired project open, then choose **Premiere → Retry sync** in the Library. Check for a confirmed save. It omits footage, paths, note contents, transcripts, names and credentials. It stays on the laptop until you choose to share it. If the local server cannot respond, capture the AI Progress window and the time instead. Do not reset the project or erase a card to troubleshoot.
 
 ## Interrupted work and recovery
 

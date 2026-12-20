@@ -17,7 +17,7 @@ import subprocess
 from .scratch import scratch_directory
 
 NOTES='_DIT_NOTES'
-MEDIA_EXTENSIONS={'.mp4','.mov','.m4v','.mxf','.mts','.m2ts','.mkv','.avi','.webm','.3gp','.wav','.wave','.flac','.aif','.aiff','.mp3','.m4a','.ogg','.opus','.aac','.caf','.wma','.mka'}
+MEDIA_EXTENSIONS={'.osv','.mp4','.mov','.m4v','.mxf','.mts','.m2ts','.mkv','.avi','.webm','.3gp','.wav','.wave','.flac','.aif','.aiff','.mp3','.m4a','.ogg','.opus','.aac','.caf','.wma','.mka'}
 ROOT=Path(__file__).resolve().parents[1]
 
 
@@ -454,6 +454,8 @@ def _asset(relative,record,notes):
            'retired_ids':record.get('retired_ids',[]),'aliases':record.get('aliases',[]),'media_url':original,'original_url':original,
            'kind':'audio' if Path(relative).suffix.lower() in {'.wav','.wave','.flac','.aif','.aiff','.mp3','.m4a','.ogg','.opus','.aac','.caf','.wma','.mka'} else 'video',
            'duration':record.get('duration',0),'highlights':[],'transcript':[],'tracks':[],'metadata':{},'status':record['status'],'error':record.get('error'),'last_failure':record.get('last_failure')}
+    if Path(relative).suffix.lower() == '.osv':
+        asset['projection'] = 'dji-dual-fisheye'
     if record['status']!='ready':return asset
     folder=notes/'.objects'/record['sha256']/record['profile_id'];result=_read(folder/'result.json',{})
     prefix='/notes/'+quote(str(folder.relative_to(notes)),safe='/')+'/'
@@ -531,7 +533,7 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
 
         emit('scanning', total=len(files), completed=0, failed=0)
         if engine is None:
-            from .engine import Engine
+            from .camera_engine import Engine
             engine=Engine(models_root=models_root,**options)
         completed_files=0
         try:
