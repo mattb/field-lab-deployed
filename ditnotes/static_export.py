@@ -4,6 +4,7 @@ Generated assets are immutable snapshots. Only source media, referenced stills,
 public model assets and selected display/search metadata can enter the bundle.
 """
 from __future__ import annotations
+import math
 import argparse,copy,hashlib,json,os,shutil,sqlite3,time,uuid,subprocess,sys,re
 from pathlib import Path
 from urllib.parse import unquote,urlsplit
@@ -30,6 +31,38 @@ def _copy(source,target):
   result=subprocess.run(['/bin/cp','-c',str(source),str(target)],capture_output=True)
   if result.returncode==0:return
  shutil.copyfile(source,target)
+
+def _listening_copy(tool_root,source,target,info,duration):
+ """Render the staged media once. Static sites have no local streaming server."""
+ from .clean_playback import _audio
+ audio=_audio(info)
+ bundled=tool_root/'tools/ffmpeg/bin/ffmpeg'
+ ffmpeg=str(bundled) if bundled.is_file() else shutil.which('ffmpeg')
+ if not ffmpeg:raise ValueError('Open the Field Lab installation with FFmpeg to export timecoded video.')
+ codec=['-c:v','h264_videotoolbox','-allow_sw','1'] if sys.platform=='darwin' else ['-c:v','libx264','-preset','veryfast']
+ target.parent.mkdir(parents=True,exist_ok=True)
+ subprocess.run([ffmpeg,'-nostdin','-n','-v','error','-xerror','-threads','3','-f','mov','-i',str(source),
+    '-map','0:v:0',*audio,'-map_metadata','-1','-map_chapters','-1','-write_tmcd','0',
+    '-vf',"scale=w='min(1280,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+    *codec,'-pix_fmt','yuv420p','-b:v','3M','-c:a','aac','-b:a','128k','-movflags','+faststart',str(target)],
+    check=True,timeout=max(120,8*float(duration or 0)))
+ if not target.stat().st_size:raise ValueError('Timecode preview was empty. Check the video and try again.')
+
+
+def _sync_links(asset,waves):
+ links=[]
+ for row in asset.get('synced_audio',[]):
+  target=waves.get(row.get('asset_id'))
+  if not target:continue
+  values=[row.get(k) for k in ('start','end','offset_seconds')]
+  if any(type(n) not in (float,int) or not math.isfinite(n) for n in values):continue
+  start,end,offset=values
+  if not 0<=start<end<=asset['duration'] or start<offset or end-offset>target['duration']+1e-6:continue
+  match=re.match(r'TX[0-9]+',target['name'],re.I)
+  links.append(dict(asset_id=target['id'],start=start,end=end,offset_seconds=offset,
+                    channel_label=match[0] if match else target['name']))
+ return links
+
 
 def export(project,output,*,tool_root,ui_dist):
  project=Path(project).resolve(strict=True);output=Path(output).absolute();tool_root=Path(tool_root).resolve(strict=True);ui_dist=Path(ui_dist).resolve(strict=True);notes=project/'_DIT_NOTES'
@@ -66,6 +99,7 @@ def export(project,output,*,tool_root,ui_dist):
    if d.get('image'):d['image']=note(d['image'])
    docs.append(d)
   assets=[];contents={}
+  waves={a['id']:a for a in catalog['assets'] if a['kind']=='audio' and Path(a['relative_path']).suffix.lower() in ('.wav','.wave')}
   for a in catalog['assets']:
    if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',str(a['id'])):raise ValueError('Unsafe asset ID')
    cid=a.get('content_id') or a['id'];contents.setdefault(cid,[]).append(a['id']);rel=Path(a['relative_path']);source=project/rel
@@ -80,7 +114,17 @@ def export(project,output,*,tool_root,ui_dist):
     transcript=[{k:s[k] for k in ('start','end','text','stream') if k in s} for s in a.get('transcript',[])],
     highlights=[{'seconds':h['seconds'],'note':h['note'],'image_url':note(h['image_url'])} for h in a.get('highlights',[])])
    keep['tags']=[{'id':t['id'],'name':t['name']} for t in assignments if t['content_id']==cid];assets.append(keep)
-   manifest.append({'path':dest.as_posix(),'bytes':source.stat().st_size,'content_id':cid})
+   entry={'path':dest.as_posix(),'bytes':source.stat().st_size,'content_id':cid}
+   if a['kind']=='video':
+    links=_sync_links(a,waves)
+    if links:keep['synced_audio']=links
+    info=a.get('timecode_audio') or {}
+    if info.get('ltc_channels'):
+     preview=Path('media/previews')/(a['id']+'.mp4')
+     _listening_copy(tool_root,stage/dest,stage/preview,info,a.get('duration'))
+     keep.update(preview_url='/'+preview.as_posix(),timecode_audio={'ltc_channels':info['ltc_channels']})
+     entry.update(preview_path=preview.as_posix(),preview_bytes=(stage/preview).stat().st_size)
+   manifest.append(entry)
   people=[]
   for p in review['people']:
    faces=[{k:f[k] for k in ('content_id','seconds','crop_ref','frame_ref') if k in f} for f in p['face_samples']]

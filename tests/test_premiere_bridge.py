@@ -39,6 +39,72 @@ class BridgeTests(unittest.TestCase):
     def receipt(self, op, status='saved', **kwargs):
         return {key: op[key] for key in ('protocol', 'project_id', 'operation_id', 'desired_hash', 'native_project_path')} | {'status': status, 'readback': {'assets': [{'asset_id': 'asset-1', 'path': str(self.project.resolve() / 'clip.mp4')}]}} | kwargs
 
+    def test_synced_takes_require_per_mic_readback_and_survive_restart(self):
+        import copy
+        self.cat['assets'][0]['synced_audio'] = []
+        for i in range(1, 5):
+            filename = f'TX0{i}.WAV'
+            (self.project/filename).write_bytes(bytes([i]))
+            self.cat['assets'].append(dict(id=str(i), relative_path=filename, kind='audio', duration=30))
+            self.cat['assets'][0]['synced_audio'].append(dict(
+                asset_id=str(i), start=0, end=10, offset_seconds=-12.16))
+        self.write_catalog()
+        op = self.bridge.queue_snapshot()
+        take, = op['synced_takes']
+        self.assertEqual([m['asset_id'] for m in take['mics']], ['1','2','3','4'])
+        self.assertRegex(take['id'], '^[a-f0-9]{20}$')
+        self.assertEqual(take['camera_id'], 'asset-1')
+        receipt = self.receipt(op)
+        receipt['readback']['assets'] = [dict(asset_id=a['asset_id'],path=a['path']) for a in op['assets']]
+        with self.assertRaisesRegex(ValueError, 'synced'):
+            self.bridge.acknowledge(receipt)
+        receipt['readback']['synced_takes'] = [dict(id=take['id'], name='Synced', camera_muted=True,
+            mics=[dict(asset_id=str(i), track=i+2, start=0, end=10.004, source_start=12.15) for i in range(1,5)])]
+        for invalid in (dict(camera_muted=False),dict(mics=[]),dict(id='wrong'),dict(name='')):
+            bad = copy.deepcopy(receipt)
+            bad['readback']['synced_takes'][0].update(invalid)
+            with self.assertRaises(ValueError):
+                self.bridge.acknowledge(bad)
+        for invalid in (dict(track=4),dict(track=0),dict(source_start=0),dict(end=11),dict(start=True),
+                        dict(asset_id='2')):
+            bad = copy.deepcopy(receipt)
+            bad['readback']['synced_takes'][0]['mics'][0].update(invalid)
+            with self.assertRaises(ValueError):
+                self.bridge.acknowledge(bad)
+        restarted = PremiereBridge(self.project)
+        self.assertEqual(restarted.queue_snapshot()['operation_id'], op['operation_id'])
+        self.assertEqual(restarted.acknowledge(receipt)['saved_revision'], op['revision'])
+        preview = restarted.queue_command('reveal', [dict(asset_id='asset-1', start=1,end=2)])
+        self.assertNotIn('synced_takes', preview)
+        self.cat['assets'].reverse()
+        self.cat['assets'][-1]['synced_audio'].reverse()
+        self.write_catalog()
+        self.assertEqual(restarted.queue_snapshot()['operation_id'], op['operation_id'])
+
+        self.cat['assets'][-1]['highlights'][0]['note']='An editorial change'
+        self.write_catalog()
+        change = restarted.queue_snapshot()
+        self.assertNotEqual(change['operation_id'], op['operation_id'])
+        self.assertEqual(change['synced_takes'], [])
+
+    def test_synced_take_uses_retained_sources_and_ignores_unready_or_bad_ranges(self):
+        from ditnotes.premiere_bridge import _synced_takes
+        video = dict(id='v', content_id='c', copy_rank=0, kind='video', duration=10, name='v.MOV')
+        mic = dict(id='w', content_id='m', copy_rank=0, kind='audio', duration=6, name='TX.WAV')
+        overlap = dict(asset_id='w2',offset_seconds=4,start=4,end=10)
+        duplicate = dict(video, id='v2', copy_rank=1, synced_audio=[overlap,overlap])
+        sources = [video,mic,duplicate,dict(mic,id='w2',copy_rank=1)]
+        exported = [dict(a,asset_id=a['id'],path=a['name']) for a in (video,mic)]
+        self.assertEqual(_synced_takes(sources, exported[:1]), [])
+        take, = _synced_takes(sources, exported)
+        self.assertEqual(take['camera_id'], 'v')
+        self.assertEqual(take['mics'], [dict(overlap,asset_id='w')])
+        video['synced_audio'] = [dict(overlap,asset_id='w')]
+        self.assertEqual(_synced_takes([mic,video], exported), [take])
+        for invalid in (dict(end=12),dict(start=2),dict(start=10),dict(offset_seconds=float('nan'))):
+            video['synced_audio'] = [dict(overlap,asset_id='w',**invalid)]
+            self.assertEqual(_synced_takes([mic,video], exported), [])
+
     def test_raw_osmo_does_not_block_normal_clips(self):
         self.cat['assets'].append(dict(self.cat['assets'][0],id='osmo',relative_path='raw.OSV',
                                       projection='dji-dual-fisheye'))

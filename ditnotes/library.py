@@ -15,6 +15,7 @@ import math
 import subprocess
 
 from .scratch import scratch_directory
+from .audio_timecode import audio_profile, link_audio, probe_evidence, VERSION as AUDIO_VERSION, EXTENSIONS as CLOCK_MEDIA
 
 NOTES='_DIT_NOTES'
 MEDIA_EXTENSIONS={'.osv','.mp4','.mov','.m4v','.mxf','.mts','.m2ts','.mkv','.avi','.webm','.3gp','.wav','.wave','.flac','.aif','.aiff','.mp3','.m4a','.ogg','.opus','.aac','.caf','.wma','.mka'}
@@ -209,6 +210,7 @@ def _catalog(notes, identity, records, *, changed=None):
     catalog={'schema_version':1,'inventory_revision':uuid.uuid4().hex,'project':dict(identity,updated_at=datetime.now(timezone.utc).isoformat()),
              'assets':[asset(rel, r) for rel, r in sorted(records.items())]}
     from .duplicates import rank_copies
+    link_audio(catalog['assets'], records)
     rank_copies(catalog['assets'], identity.get('transfer_times', {}))
     _save(notes/'catalog.json',catalog)
     return catalog
@@ -237,6 +239,7 @@ def _inventory_record(path, project, history, profile, moved, project_id):
     # macOS can assign the same mounted filesystem another device number.
     if old and all((old.get('stat') or {}).get(key) == stat[key]
                    for key in ('inode', 'size', 'mtime_ns', 'ctime_ns')):
+        profile = audio_profile(profile,old.get('timecode_audio'))
         record = dict(old, stat=stat)
         if old.get('profile_id') != profile or old.get('status') != 'ready':
             record.update(profile_id=profile, status='pending', error=None)
@@ -255,7 +258,7 @@ def _inventory_record(path, project, history, profile, moved, project_id):
                     and all(previous_stat[key] == stat[key] for key in ('size', 'mtime_ns')))
         if same:
             aliases = sorted(set(candidate.get('aliases', []) + [previous]))
-            return dict(candidate, stat=stat, aliases=aliases, profile_id=profile,
+            return dict(candidate, stat=stat, aliases=aliases, profile_id=audio_profile(profile,candidate.get('timecode_audio')),
                         status='pending', error=None)
     # Before the first content hash there is no recovery manifest. Reconstruct
     # the same ID after loss of state.json, even on a different device number.
@@ -326,16 +329,18 @@ def _reconcile_locked(project, notes, identity, state, profile, scopes, *,
             sha = record.get('sha256')
             if not sha:
                 continue
-            target = notes/'.objects'/sha/profile
-            if sha not in checked:
+            recipe = audio_profile(profile,record.get('timecode_audio'))
+            key = (sha, recipe)
+            target = notes/'.objects'/sha/recipe
+            if key not in checked:
                 if progress_event and time.monotonic() >= next_report:
                     progress_event(dict(stage='reconciling', current=relative))
                     next_report = time.monotonic() + 0.5
-                checked[sha] = _valid_object(target, sha, profile)
-                if checked[sha]:
+                checked[key] = _valid_object(target, sha, recipe)
+                if checked[key]:
                     from .enrichment import register_result
-                    register_result(project, identity, sha, _read(target/'result.json', {}), profile)
-            status = 'ready' if checked[sha] else 'pending'
+                    register_result(project, identity, sha, _read(target/'result.json', {}), recipe)
+            status = 'ready' if checked[key] else 'pending'
             if status != record['status']:
                 record.update(status=status, error=None)
                 changed = True
@@ -419,15 +424,21 @@ def publish_durations(project, measured):
         if not identity or not state:
             return
         changed = False
-        for relative, (stat, duration) in measured.items():
+        repair = False
+        for relative, (stat, duration, *routing) in measured.items():
             record = state['paths'].get(relative)
-            if record and record.get('stat') == stat and math.isfinite(duration) and duration > 0:
+            if record and record.get('stat') == stat and (routing or (duration and math.isfinite(duration) and duration > 0)):
                 if _safe_source(project/relative, project) and _stat(project/relative) == stat:
-                    record['duration'] = duration
+                    if duration and math.isfinite(duration) and duration > 0:
+                        record['duration'] = duration
+                    if routing and record.get('clock_version') != AUDIO_VERSION:
+                        record.update(timecode_audio=routing[0], clock_version=AUDIO_VERSION)
+                        repair |= bool(routing[0].get('ltc_channels') and record.get('status')=='ready')
                     changed = True
         if changed:
             _save(notes/'state.json', state)
             _catalog(notes, identity, state['paths'], changed=measured)
+        return repair
 
 
 def _hash_media(path, emit):
@@ -463,6 +474,7 @@ def _asset(relative,record,notes):
                           'image_url':prefix+quote(h['frame'],safe='/'),'audio_context':h.get('audio_context',[])} for h in result.get('highlights',[])]
     asset['transcript']=[{'start':s['start'],'end':s['end'],'text':s['text'].strip(),'stream':t['stream_index']}
                           for t in result.get('tracks',[]) for s in t.get('sentences',[])]
+    asset['transcript_state']='ready' if any(s['text'] for s in asset['transcript']) else 'no_speech' if result.get('tracks') else 'no_audio'
     asset['transcript'].sort(key=lambda item:(item['start'],item['stream']))
     asset['tracks']=[{'stream':t['stream_index'],'channels':t.get('channels'),'channel_layout':t.get('channel_layout'),
                       'json_url':prefix+quote(t['json'],safe='/'),'text_url':prefix+quote(t['text_file'],safe='/'),
@@ -493,7 +505,7 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
     if NOTES in source.relative_to(project).parts:raise ValueError('Generated notes are not input footage')
     notes=project/NOTES
     if notes.is_symlink():raise ValueError('Notes directory must not be a symlink')
-    options=options or {};profile=profile_id(models_root,options)
+    options=options or {};base_profile=profile_id(models_root,options)
     counts={'processed':0,'reused':0,'failed':0,'files':0}
     owned=engine is None
     from .enrichment import migrate_store
@@ -524,6 +536,8 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
                     raise RuntimeError('Clip changed during processing. Refresh the Library.')
                 if latest.get('duration') and not record.get('duration'):
                     record['duration'] = latest['duration']
+                if latest.get('clock_version') == AUDIO_VERSION and record.get('clock_version') != AUDIO_VERSION:
+                    record.update(timecode_audio=latest.get('timecode_audio'), clock_version=AUDIO_VERSION)
                 if failure:
                     state.setdefault('failures', []).append(failure)
                 state['paths'][relative] = record
@@ -545,6 +559,12 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
                 try:
                     if not _safe_source(path, project) or _stat(path) != before:
                         raise RuntimeError('Clip changed after discovery. Recheck the transfer.')
+                    if path.suffix.lower() in CLOCK_MEDIA and record.get('clock_version') != AUDIO_VERSION:
+                        routing = probe_evidence(path)
+                        if routing is not None:
+                            record.update(timecode_audio=routing,clock_version=AUDIO_VERSION)
+                    profile = audio_profile(base_profile,record.get('timecode_audio'))
+                    record['profile_id']=profile
                     sha = record.get('sha256')
                     if not sha:
                         emit('hashing', current=relative, bytes_read=0, bytes_total=before['size'],

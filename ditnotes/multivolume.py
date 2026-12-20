@@ -53,7 +53,7 @@ def _ns(primary,value):return primary+'::'+str(value)
 
 def _rewrite(value,primary):
     """Namespace identities without merging unrelated names/evidence."""
-    ids={'id','content_id','contentId','assetId','document_id','person_id','face_id','evidence_id','observation_id','subject_id','candidate_id','source_id','target_id','person_a','person_b','face_a','face_b','event_id','annotation_id','link_id'}
+    ids={'id','asset_id','content_id','contentId','assetId','document_id','person_id','face_id','evidence_id','observation_id','subject_id','candidate_id','source_id','target_id','person_a','person_b','face_a','face_b','event_id','annotation_id','link_id'}
     lists={'contents','visible_contents','heard_contents','asset_ids','visiblePersonIds','heardPersonIds','personIds','faceIds','voiceIds','annotationIds','tagIds'}
     if isinstance(value,list):return [_rewrite(v,primary) for v in value]
     if not isinstance(value,dict):return value

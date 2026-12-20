@@ -39,7 +39,7 @@ class ControllerContention(unittest.TestCase):
         original=self.ctl.waiting_for_project
         def waiting():original();self.waiting.set()
         self.ctl.waiting_for_project=waiting
-        self.patches=[patch.object(service,'verify_volume'),patch.object(service,'ROOT',self.root),patch('ditnotes.camera_engine.Engine',return_value=self.engine),patch.object(service,'validate_event',return_value={'destination':str(self.scope)}),patch('ditnotes.offshoot_receipts.recover'),patch.object(service.subprocess,'Popen',return_value=Mock()),patch.object(self.ctl,'reconcile',return_value=None)]
+        self.patches=[patch('ditnotes.audio_timecode._run',return_value=b'{}'),patch.object(service,'verify_volume'),patch.object(service,'ROOT',self.root),patch('ditnotes.camera_engine.Engine',return_value=self.engine),patch.object(service,'validate_event',return_value={'destination':str(self.scope)}),patch('ditnotes.offshoot_receipts.recover'),patch.object(service.subprocess,'Popen',return_value=Mock()),patch.object(self.ctl,'reconcile',return_value=None)]
         for p in self.patches:p.start();self.addCleanup(p.stop)
         # Exercise timeout/requeue transitions quickly, without changing defaults.
         self.ctl.project_call=lambda call:retry_project(call,timeout=.05,stop_event=self.stop,on_wait=self.ctl.waiting_for_project)
@@ -60,6 +60,36 @@ class ControllerContention(unittest.TestCase):
             wait.assert_called_once_with(5)
             self.assertEqual(reconcile.call_count,2)
         self.assertEqual(self.state()['state'],'pending')
+
+    def test_legacy_audio_backfill_requeues_once_after_whole_scan(self):
+        from ditnotes import library
+        for i in range(33):
+            (self.scope/f'{i}.mp4').write_bytes(str(i).encode())
+        library.process(self.scope,self.project,engine=self.engine)
+        state=self.project/'_DIT_NOTES/state.json'
+        data=json.loads(state.read_text())
+        for entry in data['paths'].values():
+            entry.pop('clock_version')
+        state.write_text(json.dumps(data))
+        with service.connect(self.c) as db:
+            db.execute("UPDATE jobs SET state='done'")
+        self.ctl.inventory_ready.set()
+        code=dict(kind='ltc',clock=10,rate=25,stream=1,ltc_channels=[0],listen_channels=[1])
+        def probe(path):
+            return code if path.name in ('0.mp4','clip.mp4') else {}
+        ticks=[]
+        def tick(delay):
+            ticks.append(self.ctl.audio_recheck.is_set())
+            if len(ticks)==2:
+                self.stop.set()
+        with patch('ditnotes.audio_timecode.probe_evidence',side_effect=probe),patch.object(self.stop,'wait',side_effect=tick):
+            self.ctl.preview_loop(self.c)
+        self.assertEqual(ticks,[False,True])
+        self.stop.clear()
+        with patch.object(self.ctl,'snapshot'):
+            self.ctl._reconcile_project()
+        self.assertEqual(self.state()['state'],'pending')
+        self.assertEqual(sorted(library.reconcile(self.project)['pending']),['card/0.mp4','card/clip.mp4'])
 
     def test_completed_osmo_transfer_is_rediscovered_on_startup(self):
         (self.scope/'clip.mp4').unlink()

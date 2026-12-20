@@ -93,3 +93,106 @@ test('accepts a full library above the old 2000 item boundary',()=>{
  e.assets=Array.from({length:10000},(_,i)=>({...e.assets[0],asset_id:String(i)}));
  assert.equal(validate(e),e);
 });
+
+function syncFixture({channels=10,tracks=channels,tone=[0],listen=[1]}={}) {
+ const f=fixture();
+ const {project,ppro,e}=f;
+ const original=project.createSequenceFromMedia;
+ project.createSequenceFromMedia=async(...args)=>{
+  const sequence=await original(...args);
+  const Item=sequence.audio[0].constructor;
+  Item.prototype.createSetDisabledAction=function(value){return ()=>{this.disabled=value;};};
+  Item.prototype.isDisabled=async function(){return !!this.disabled;};
+  const track=items=>({getTrackItems:()=>items,async isMuted(){return !!this.muted;}});
+  const camera=sequence.audio[0].clip;
+  sequence.tracks=Array.from({length:tracks},()=>track([new Item(camera,0)]));
+  sequence.getAudioTrackCount=async()=>sequence.tracks.length;
+  sequence.getAudioTrack=async i=>sequence.tracks[i];
+  sequence.overwrite=(source,time,index)=>{
+   const item=new Item(source,time.seconds);
+   item.output=30;
+   item.end=item.start+item.output;
+   sequence.tracks[index]=track([item]);
+  };
+  return sequence;
+ };
+ ppro.SequenceEditor={getEditor:sequence=>({
+  createOverwriteItemAction:(source,time,videoIndex,audioIndex)=>()=>sequence.overwrite(source,time,audioIndex)
+ })};
+ e.projection_version=3;
+ e.assets[0].kind='video';
+ const mics=[];
+ for(let i=1;i<=4;i++){
+  const asset_id='TX0'+i,name=asset_id+'.wav';
+  e.assets.push({asset_id,name,path:'/test/mics/'+name,kind:'audio',duration:30,tags:[],notes:[],markers:[]});
+  // Three continuous mics, one transmitter started after the camera.
+  mics.push({asset_id,start:i===4?2.5:0,end:8,offset_seconds:i===4?2.5:-12.16});
+ }
+ e.synced_takes=[{id:'b'.repeat(20),camera_id:'a',channels,tone,listen,mics}];
+ return f;
+}
+
+test('synced take disables LTC, keeps discrete shotgun audio and lines up four independent transmitters',async()=>{
+ const {adapter,e,project,ppro}=syncFixture();
+ const result=await adapter.apply(e);
+ assert.equal(result.status,'saved');
+ const [sequence]=await project.getSequences();
+ const item=index=>sequence.tracks[index].getTrackItems()[0];
+ assert.equal(await item(0).isDisabled(),true);
+ assert.equal(await item(1).isDisabled(),false);
+ assert.equal(item(1).clip.path,e.assets[0].path);
+ const [take]=result.readback.synced_takes;
+ assert.equal(take.id,e.synced_takes[0].id);
+ assert.equal(take.camera_muted,true);
+ assert.equal(take.name,sequence.name);
+ assert.equal(take.mics.length,4);
+ assert.equal(new Set(take.mics.map(m=>m.track)).size,4);
+ for(const [index,mic] of take.mics.entries()){
+  const instance=item(mic.track-1);
+  assert.equal(instance.clip.path,e.assets[index+1].path);
+  assert.equal(await instance.isDisabled(),false);
+  assert.equal(mic.asset_id,'TX0'+(index+1));
+  assert.equal(instance.start,index===3?2.5:0);
+  assert.ok(Math.abs(instance.end-8)<1e-6);
+  assert.equal(instance.input,index===3?0:12.16);
+  assert.equal(instance.output,index===3?5.5:20.16);
+ }
+ const fresh=nativeAdapter(ppro,{XMPMeta});
+ const replay=await fresh.apply({...e,revision:2,operation_id:'metadata-update'});
+ assert.equal(replay.status,'saved');
+ assert.deepEqual(replay.readback.synced_takes,result.readback.synced_takes);
+ assert.equal((await project.getSequences()).length,1);
+});
+
+test('a combined stereo camera track is silenced even when timecode is on the right',async()=>{
+ const {adapter,e,project}=syncFixture({channels:2,tracks:1,tone:[1],listen:[0]});
+ assert.equal((await adapter.apply(e)).status,'saved');
+ const [sequence]=await project.getSequences();
+ assert.equal(await sequence.tracks[0].getTrackItems()[0].isDisabled(),true);
+});
+
+test('native host ignoring a timecode mute prevents synced-take acknowledgement',async()=>{
+ const {adapter,e,project}=syncFixture();
+ const create=project.createSequenceFromMedia;
+ project.createSequenceFromMedia=async(...args)=>{
+  const sequence=await create(...args);
+  sequence.tracks[0].getTrackItems()[0].createSetDisabledAction=()=>()=>{};
+  return sequence;
+ };
+ await assert.rejects(adapter.apply(e),/Synced Takes|timecode/i);
+ assert.equal(project.saved,0);
+});
+
+test('replay preserves a manually moved mic and refuses to confirm its old timing',async()=>{
+ const {adapter,e,project}=syncFixture();
+ const first=await adapter.apply(e);
+ const [sequence]=await project.getSequences();
+ const tx=first.readback.synced_takes[0].mics[0];
+ const item=sequence.tracks[tx.track-1].getTrackItems()[0];
+ item.start+=.5;
+ const saves=project.saved;
+ await assert.rejects(adapter.apply(e),/Synced Takes|edits/i);
+ assert.equal(item.start,.5);
+ assert.equal(project.saved,saves);
+ assert.equal((await project.getSequences()).length,1);
+});

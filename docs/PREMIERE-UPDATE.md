@@ -8,7 +8,7 @@ Set `APP_HOME` to the managed application home found during discovery. Run the f
 
 ```sh
 bash deploy/bootstrap.sh premiere --home "$APP_HOME" status
-bash deploy/bootstrap.sh premiere --home "$APP_HOME" stage --version 0.1.5
+bash deploy/bootstrap.sh premiere --home "$APP_HOME" stage --version 0.1.6
 ```
 
 Use the returned `candidate_id` as `CANDIDATE`. Inspect the Adobe registration with the returned UPIA executable and `--list all`. If an attempt is outstanding, run `bash deploy/bootstrap.sh premiere --home "$APP_HOME" reconcile` first. An unresolved attempt, unexpected registration, higher installed version, or different build at this version needs review. Leave the current installation intact. If the exact candidate is current and Adobe lists it as enabled, resume at verification.
@@ -16,10 +16,10 @@ Use the returned `candidate_id` as `CANDIDATE`. Inspect the Adobe registration w
 Download the CCX from the selected release. With a previously downloaded copy, set `CCX` to its path and skip the download. Use `gh release download` with the same repository, tag and filename if the network requires authenticated access.
 
 ```sh
-CCX="$(mktemp -d)/Field-Lab-Premiere-0.1.5.ccx"
+CCX="$(mktemp -d)/Field-Lab-Premiere-0.1.6.ccx"
 curl --fail --location --retry 3 --output "$CCX" \
-  'https://github.com/mattb/field-lab-deployed/releases/download/v0.1.0-alpha.14/Field-Lab-Premiere-0.1.5.ccx'
-printf '%s  %s\n' '3f7074113a7549cec352b232afd463e47f4fa35e4a4727c914435397af5bd34d' "$CCX" | shasum -a 256 -c - &&
+  'https://github.com/mattb/field-lab-deployed/releases/download/v0.1.0-alpha.15/Field-Lab-Premiere-0.1.6.ccx'
+printf '%s  %s\n' 'b4535d222ce3ccb322793df69402e5263808c27a20bbbda9507638e0f6c74b67' "$CCX" | shasum -a 256 -c - &&
   bash deploy/bootstrap.sh premiere --home "$APP_HOME" attach-ccx --candidate "$CANDIDATE" --ccx "$CCX"
 ```
 
@@ -48,3 +48,5 @@ bash deploy/bootstrap.sh premiere --home "$APP_HOME" verify-runtime --candidate 
 ```
 
 Report registration, project save and runtime verification separately. Only claim runtime verification when this command confirms the current build and durable save. If the project stalls, choose **Export diagnostics** in the Library before restarting. Keep private installer and project records on the laptop.
+
+For a known matching camera take, compare **Synced audio** in the refreshed Library with **Field Lab → Synced Takes** in Premiere after background checks finish. Look for one editable track per matching WAV and a disabled timecode clip. Use **Export diagnostics** if the files are present but the links are missing. Leave unmatched or unfinished footage intact.

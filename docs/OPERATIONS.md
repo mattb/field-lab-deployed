@@ -120,6 +120,22 @@ The local Library reads short sections from the original if the proxy is missing
 
 On startup Field Lab checks previous verified transfers again. If a card is still missing, check the transfer in OffShoot and export diagnostics from the Library before copying it again.
 
+### Camera timecode and separate microphones
+
+Ingest the camera card and each mic card with OffShoot in any order. Open the Library from **AI Indexer → Open Library**. Select the video and look below the player for **Synced audio**. Click a microphone to hear that recording at the corresponding moment. On the WAV, **Synced videos** takes you back to the matching takes. If the playhead is outside the overlap, the link takes you to its start.
+
+Open **Transcript** and select **All sources**, **Camera** or a mic. Click a line to jump to that point in the video. Two mics can pick up the same sentence. Each line shows its source. TX numbers identify transmitters, so check the recording before assigning a speaker name. Filtering the transcript leaves the player on the camera audio.
+
+The Library removes detected timecode from its listening preview and speech analysis. **Original file** still carries the tone. Static exports include an extra listening copy for detected timecode videos. Premiere keeps the separate source clips in **Field Lab → Media**.
+
+In Premiere, open **Field Lab → Synced Takes** and double-click the sequence named for the camera file. Each matching WAV has its own audio track, trimmed to the part that overlaps the picture. Use **S** to solo a mic or **M** to mute it. The disabled camera timecode clip stays silent when copied into an edit. When Premiere combines the tone and shotgun into one stereo clip, Field Lab disables that whole clip. If Premiere exposes separate channels, you can also hear the camera mic. Playing a master from **Media** can still play the tone.
+
+After the first confirmed save, you can change the mix and edit the sequence. Later metadata updates leave it alone. If a new mic card adds matches, look for a new sequence with the higher recording count. The earlier sequence stays available. After installing the updated panel, restart Premiere and reopen **Field Lab** with the paired project active.
+
+Field Lab checks the opening two seconds of MOV and MP4 audio for continuous LTC. It matches the clock against Broadcast WAV sample timestamps across all card folders on the same primary for the same recording day. The time ranges must overlap and stated frame rates must agree. A delayed card dump can still match when the original file date survives. A clock reset during the day can create ambiguous overlaps. Missing timestamps, a late tone start or a wrong recording date can prevent a match.
+
+After an update, leave the indexer running. It checks existing recordings in the background and queues fresh analysis for newly detected timecode videos. New links appear as the recordings and durations become available. Transcripts can arrive later. If a mic is missing, check that both files appear in the Library and use **Export diagnostics**. The report includes audio check, link and transcript counts.
+
 ### Notes, tags and People
 
 - Open **Notes** and type. You can switch clips immediately. Field Lab saves as you type and retries interrupted requests. **Saved** means the project has the note. If the drive is disconnected, return to the same browser and address to recover the draft. Select **New note** to start another.

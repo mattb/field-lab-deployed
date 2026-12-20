@@ -106,6 +106,91 @@ def _projection_indexes(db):
     db.execute("INSERT OR IGNORE INTO premiere_bridge_meta VALUES('generation','1')")
 
 
+def _synced_takes(source_assets, assets):
+    """Resolve Library overlaps to the same masters retained after duplicate cleanup."""
+    originals = {a['id']: a for a in source_assets}
+    exported = {a['asset_id']: a for a in assets}
+    keepers = {a['content_id']: a['id'] for a in source_assets
+               if a.get('copy_rank') == 0 and a['id'] in exported and not a.get('provisional')}
+    ids = {}
+    for item in source_assets:
+        key = keepers.get(item.get('content_id'), item['id']) if item.get('copy_rank') else item['id']
+        if key in exported:
+            for original in [item['id'], *item.get('retired_ids', [])]:
+                ids[original] = key
+
+    grouped = {}
+    for item in source_assets:
+        camera = exported.get(ids.get(item['id']))
+        if not camera or camera['kind'] != 'video' or Path(camera['path']).suffix.lower() not in ('.mov','.mp4'):
+            continue
+        for link in item.get('synced_audio', []):
+            mic = exported.get(ids.get(link.get('asset_id')))
+            if not mic or mic['kind'] != 'audio' or Path(mic['path']).suffix.lower() not in ('.wav','.wave'):
+                continue
+            values = [link.get(k) for k in ('start', 'end', 'offset_seconds')]
+            if not all(type(x) in (int, float) and math.isfinite(x) for x in values):
+                continue
+            start, end, offset = map(float, values)
+            if not (0 <= start < end <= camera['duration'] and start >= offset
+                    and end-offset <= mic['duration'] + .001):
+                continue
+            grouped.setdefault(camera['asset_id'], {})[mic['asset_id']] = dict(
+                asset_id=mic['asset_id'], start=start, end=end, offset_seconds=offset)
+
+    takes = []
+    for camera_id, links in sorted(grouped.items()):
+        order = sorted(links, key=lambda key: (exported[key]['name'].casefold(), key))
+        take = dict(camera_id=camera_id, mics=[links[key] for key in order])
+        # A new microphone creates a new take. Metadata-only edits reuse the existing timeline.
+        item = originals[camera_id]
+        routing = item.get('timecode_audio') or {}
+        tone = routing.get('ltc_channels', [])
+        listen = routing.get('listen_channels', [])
+        tracks = item.get('tracks') or []
+        channels = routing.get('channels', tracks[0].get('channels') if len(tracks)==1 and tone else None)
+        take.update(channels=channels, tone=tone, listen=listen)
+        takes.append(dict(take, id=digest(dict(camera_id=camera_id, mics=links, channels=channels, tone=tone, listen=listen))[:20]))
+    return takes
+
+
+def _verify_takes(expected, actual):
+    def index(rows, key):
+        if not isinstance(rows, list) or any(not isinstance(row, dict) or not isinstance(row.get(key), str)
+                                            for row in rows):
+            raise ValueError('Reopen the updated Field Lab panel to verify synced takes.')
+        found = {row[key]: row for row in rows}
+        if len(found) != len(rows):
+            raise ValueError('Premiere reported a duplicate synced take or microphone.')
+        return found
+
+    takes = index(actual, 'id')
+    if set(takes) != {take['id'] for take in expected}:
+        raise ValueError('Premiere has not confirmed all synced takes.')
+    for take in expected:
+        saved = takes[take['id']]
+        if saved.get('camera_muted') is not True or not isinstance(saved.get('name'), str) or not saved['name'].strip():
+            raise ValueError('Premiere has not confirmed muted camera audio on the synced take.')
+        mics = index(saved.get('mics'), 'asset_id')
+        if set(mics) != {mic['asset_id'] for mic in take['mics']}:
+            raise ValueError('Premiere has not confirmed all synced microphones.')
+        tracks = set()
+        for mic in take['mics']:
+            row = mics[mic['asset_id']]
+            track = row.get('track')
+            if type(track) is not int or track < 1 or track in tracks:
+                raise ValueError('Premiere must confirm a separate track for each synced microphone.')
+            tracks.add(track)
+            for key, value in (('start', mic['start']), ('end', mic['end']),
+                               ('source_start', mic['start'] - mic['offset_seconds'])):
+                measured = row.get(key)
+                if (type(measured) not in (int, float) or not math.isfinite(measured)
+                        or measured < 0 or abs(measured - value) > .05):
+                    raise ValueError('Premiere has not confirmed microphone timing on the synced take.')
+            if row['end'] <= row['start']:
+                raise ValueError('Premiere reported an empty synced recording.')
+
+
 def build_snapshot(project, catalog, store):
     """Project the same authoritative human entities used by the web/search UI."""
     project = Path(project).resolve(strict=True)
@@ -201,7 +286,12 @@ def build_snapshot(project, catalog, store):
         for alias,content,relative in store.db.execute('SELECT * FROM premiere_aliases ORDER BY asset'):
             if content in by_content and alias not in exported:
                 by_content[content].setdefault('native_aliases', []).append(dict(asset_id=alias,relative_path=relative))
-    return {'project_id': store.project_id, 'project_root': str(project), 'projection_version': PREMIERE_PROJECTION_VERSION, 'assets': sorted(assets, key=lambda a: a['asset_id'])}
+    snapshot = {'project_id': store.project_id, 'project_root': str(project),
+                'projection_version': PREMIERE_PROJECTION_VERSION, 'assets': sorted(assets, key=lambda a: a['asset_id'])}
+    takes = _synced_takes(source_assets, assets)
+    if takes:
+        snapshot['synced_takes'] = takes
+    return snapshot
 
 
 class PremiereBridge:
@@ -348,6 +438,13 @@ class PremiereBridge:
                     raise ValueError('Waiting for the first clip duration. Sync will retry automatically.')
                 desired['native_project_path'] = config['native_project_path']
                 desired_hash = digest(desired)
+                # A saved sequence belongs to the editor. Never send it back for
+                # reconstruction or require a later mix to match our first delivery.
+                if desired.get('synced_takes'):
+                    delivered = store.db.execute("SELECT value FROM premiere_bridge_meta WHERE key='delivered_takes'").fetchone()
+                    if delivered:
+                        known = set(json.loads(delivered[0]))
+                        desired['synced_takes'] = [t for t in desired['synced_takes'] if t['id'] not in known]
                 baseline = store.db.execute("SELECT revision, receipt FROM premiere_bridge_operations WHERE status='saved' AND operation_kind!='relink' ORDER BY revision DESC LIMIT 1").fetchone()
                 desired['base_readback'] = _baseline(baseline)
                 encoded = canonical(desired)
@@ -413,6 +510,7 @@ class PremiereBridge:
                 if store.db.execute("SELECT 1 FROM premiere_bridge_operations WHERE operation_kind='relink' AND status NOT IN ('saved','cancelled')").fetchone():
                     raise ValueError('Premiere is checking links. Try again when cleanup finishes.')
                 desired = build_snapshot(self.project, catalog, store)
+                desired.pop('synced_takes', None)
                 known = {asset['asset_id']: asset for asset in desired['assets']}
                 by_content = {asset['content_id']:asset['asset_id'] for asset in desired['assets']}
                 redirects = {a['id']:by_content[a['content_id']] for a in catalog['assets']
@@ -551,6 +649,8 @@ class PremiereBridge:
                         raise ValueError('Native readback must account for every projected asset exactly once')
                     if any(asset.get('path') != expected[asset['asset_id']] for asset in actual):
                         raise ValueError('Native readback source path differs from the projected asset')
+                    if row['operation_kind'] == 'snapshot' and projected.get('synced_takes'):
+                        _verify_takes(projected['synced_takes'], readback.get('synced_takes'))
                     if projected.get('projection_version', 0) >= 3 and not projected.get('command'):
                         for asset in actual:
                             transcript = projected_assets[asset['asset_id']].get('transcript_json')
@@ -577,6 +677,12 @@ class PremiereBridge:
                                  (receipt_hash, receipt['operation_id'], time.time(), encoded_receipt))
                 saved_at = time.time()
                 if row['operation_kind']=='snapshot' and receipt['status']=='saved':
+                    if projected.get('synced_takes'):
+                        previous = store.db.execute("SELECT value FROM premiere_bridge_meta WHERE key='delivered_takes'").fetchone()
+                        known = set(json.loads(previous[0])) if previous else set()
+                        known.update(t['id'] for t in projected['synced_takes'])
+                        store.db.execute("INSERT OR REPLACE INTO premiere_bridge_meta VALUES('delivered_takes',?)",
+                                         (canonical(sorted(known)),))
                     summary = _summary(projected['assets'],row['revision'],saved_at)
                     store.db.execute("INSERT OR REPLACE INTO premiere_bridge_meta VALUES('summary',?)",
                                      (canonical(summary),))
@@ -651,7 +757,7 @@ class PremiereBridge:
         config = PremiereBridge._config(store)
         rows = store.db.execute("""SELECT revision,operation_id,status,
             CASE WHEN status='saved' AND length(receipt)>262144
-            THEN json_remove(receipt,'$.readback.assets','$.readback.bins') ELSE receipt END AS receipt,
+            THEN json_remove(receipt,'$.readback.assets','$.readback.bins','$.readback.synced_takes') ELSE receipt END AS receipt,
             operation_kind,updated_at
             FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled') OR revision IN
             (SELECT max(revision) FROM premiere_bridge_operations GROUP BY status) OR revision =

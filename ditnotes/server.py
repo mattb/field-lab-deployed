@@ -475,11 +475,12 @@ class _Handler(BaseHTTPRequestHandler):
                 if not self.server.primary_id:raise PermissionError('Choose a primary volume')
                 self.server.shoot_library.require_profile(self.server.primary_id)
             if path.startswith('/media/'):
-                relative = self._media_relative(self.server.catalog.inventory(), path)
+                catalog = self.server.catalog.inventory()
+                relative = self._media_relative(catalog, path)
                 if relative is None:
                     self.send_error(404, 'Source is not in the current catalog')
                     return
-                self._media(self.server.project, relative, head)
+                self._media(self.server.project, relative, head, catalog)
                 return
             for prefix, base, folder in (
                 ('/notes/', self.server.project, '_DIT_NOTES'),
@@ -587,7 +588,7 @@ class _Handler(BaseHTTPRequestHandler):
                 if not cached:raise FileNotFoundError('No catalogue')
                 relative=self._media_relative(cached['catalog'], path, primary)
                 if relative is None:raise FileNotFoundError('Source is not in the primary catalogue')
-                self._media(project,relative,head);return True
+                self._media(project,relative,head,cached['catalog']);return True
             if not library.available(primary):
                 if post:self._json({'error':'Connect '+profile.get('label',primary)+' to save changes','available':False},head,409);return True
                 from urllib.parse import parse_qs
@@ -607,8 +608,11 @@ class _Handler(BaseHTTPRequestHandler):
         except (OSError,ValueError,PermissionError,KeyError) as error:
             self._json({'error':str(error),'available':False},head,409 if post else 404);return True
 
-    def _media(self, root, relative, head):
+    def _media(self, root, relative, head, catalog):
         query = urlsplit(self.path).query
+        if query.startswith('listen='):
+            from .clean_playback import serve
+            return serve(self, root, relative, catalog, query, head)
         if Path(relative).suffix.lower() == '.osv' and query.startswith('osmo='):
             from .osmo import serve_preview
             return serve_preview(self, root, relative, query, head)

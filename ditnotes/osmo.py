@@ -29,12 +29,12 @@ def _duration(source):
     return duration
 
 
-def _playlist(relative, duration):
+def _playlist(relative, duration, route='osmo'):
     name = quote(Path(relative).name, safe='')
     lines = ['#EXTM3U', '#EXT-X-VERSION:3', f'#EXT-X-TARGETDURATION:{_SEGMENT}',
              '#EXT-X-PLAYLIST-TYPE:VOD', '#EXT-X-INDEPENDENT-SEGMENTS']
     for start in range(0, math.ceil(duration), _SEGMENT):
-        lines += [f'#EXTINF:{min(_SEGMENT, duration-start):.6f},', f'{name}?osmo={start}.ts']
+        lines += [f'#EXTINF:{min(_SEGMENT, duration-start):.6f},', f'{name}?{route}={start}.ts']
     return ('\n'.join(lines) + '\n#EXT-X-ENDLIST\n').encode()
 
 

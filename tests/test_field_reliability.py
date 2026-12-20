@@ -54,8 +54,11 @@ class FieldReliability(unittest.TestCase):
         opened=[]
         connect=sqlite3.connect
         def capture(*args,**kwargs):
-            opened.append(connect(*args,**kwargs))
-            return opened[-1]
+            db = connect(*args,**kwargs)
+            # The concurrent Premiere journal opens its own unrelated project DB.
+            if Path(args[0]) == self.project/'test-queue.sqlite3':
+                opened.append(db)
+            return db
         with patch.object(Path,'home',return_value=self.project),patch('sqlite3.connect',side_effect=capture):
             for _ in range(5):
                 recover({'queue_db':str(self.project/'test-queue.sqlite3')},self.project)

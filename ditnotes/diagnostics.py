@@ -71,6 +71,7 @@ class Diagnostics:
         self.edits = deque(maxlen=20)
         self.premiere = None
         self.duplicates = None
+        self.audio = None
         self.failures = deque(maxlen=20)
         self.last_change = None
         self.previous = None
@@ -95,6 +96,17 @@ class Diagnostics:
         if not isinstance(value,dict):
             return
         path = urlsplit(request.path).path
+        if path in ('/api/inventory','/api/catalog','/api/shoot/catalog') and code == 200 and 'assets' in value:
+            assets = value['assets']
+            cameras = [a for a in assets if (a.get('timecode_audio') or {}).get('kind') == 'ltc']
+            with self.lock:
+                self.audio = dict(at=int(time.time()), videos_with_ltc=len(cameras),
+                    wav_clocks=sum((a.get('timecode_audio') or {}).get('kind') == 'wave' for a in assets),
+                    linked_videos=sum(bool(a.get('synced_audio')) for a in cameras),
+                    links=sum(len(a.get('synced_audio', [])) for a in cameras),
+                    transcripts=sum(bool(a.get('transcript')) for a in assets),
+                    no_speech=sum(a.get('transcript_state') == 'no_speech' for a in assets),
+                    pending=sum(bool(a.get('audio_check_pending')) for a in assets))
         if path == '/api/premiere/status' and code == 200:
             with self.lock:
                 self.premiere = premiere_summary(value)
@@ -171,6 +183,7 @@ class Diagnostics:
             progress = list(self.progress)
             events = list(self.events)
             edits = list(self.edits)
+            audio = self.audio
             duplicates = self.duplicates
             failures = list(self.failures)
             premiere = self.premiere
@@ -192,7 +205,7 @@ class Diagnostics:
                 report[key+'_free_bytes'] = None
         worker = getattr(server,'premiere_worker',None)
         report.update(schema=2, resources=resources(), recent_edits=edits, failures=failures,
-                      duplicates=duplicates, events=events, last_observed_change_at=changed,
+                      duplicates=duplicates, audio=audio, events=events, last_observed_change_at=changed,
                       workers={key:thread.is_alive() for key,thread in getattr(server,'support_threads',{}).items()})
         published = getattr(getattr(worker,'bridge',None),'support_snapshot',None)
         report['premiere'] = max((p for p in (published,premiere) if p),key=lambda p:p['at'], default=None)

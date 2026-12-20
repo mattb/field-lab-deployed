@@ -64,6 +64,32 @@ class StaticExportSafety(unittest.TestCase):
   self.assertEqual(a['transcript'][0]['text'],'Public transcript')
   self.assertTrue((self.output/'notes/display.jpg').is_file())
 
+ def test_synced_audio_preserves_original_and_limits_public_data(self):
+  clip=self.catalog['assets'][0]
+  clip['timecode_audio']=dict(ltc_channels=[0],listen_channels=[1],stream=1,private='PRIVATE_CLOCK')
+  link=dict(asset_id='mic',offset_seconds=-2,start=0,end=12,channel_label='PRIVATE_LABEL',path='PRIVATE_PATH')
+  clip['synced_audio']=[link,dict(link,asset_id='PRIVATE_MISSING'),dict(link,end=18)]
+  (self.project/'tx.wav').write_bytes(b'original wave')
+  self.catalog['assets'].append(dict(id='mic',name='TX02_test.wav',kind='audio',duration=15,relative_path='tx.wav'))
+  self.publish()
+  def render(tool,source,target,info,duration):
+   target.parent.mkdir();target.write_bytes(b'isolated mic')
+  with patch('ditnotes.static_export._listening_copy',side_effect=render):self.run_export()
+  text=(self.output/'data/catalog.json').read_text()
+  self.assertNotIn('PRIVATE_',text)
+  exported=json.loads(text)['assets'][0]
+  self.assertEqual(exported['synced_audio'],[dict(asset_id='mic',offset_seconds=-2,start=0,end=12,channel_label='TX02')])
+  self.assertEqual(exported['timecode_audio'],dict(ltc_channels=[0]))
+  self.assertEqual((self.output/exported['original_url'][1:]).read_bytes(),b'synthetic video bytes')
+  self.assertEqual((self.output/exported['preview_url'][1:]).read_bytes(),b'isolated mic')
+
+ def test_preview_failure_never_publishes_raw_timecode_as_preview(self):
+  self.catalog['assets'][0]['timecode_audio']=dict(ltc_channels=[0],listen_channels=[1],stream=1)
+  self.publish()
+  with patch('ditnotes.static_export._listening_copy',side_effect=OSError('interrupted')):
+   with self.assertRaises(OSError):self.run_export()
+  self.assertFalse(self.output.exists())
+
  def test_existing_export_is_never_overwritten(self):
   self.output.mkdir();(self.output/'operator.txt').write_text('Keep')
   with self.assertRaises(ValueError):self.run_export()

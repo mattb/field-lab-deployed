@@ -2,6 +2,19 @@
 
 Read the entries after the installed version through the selected target before updating. Version boundaries below were checked against Git commits, remote tag targets and published GitHub release metadata; dates for published releases use America/Los_Angeles. A withdrawn draft is not an install target. Detailed historical documents may describe development evidence rather than recipient-machine acceptance.
 
+## v0.1.0-alpha.15 — 2026-12-19
+
+[Release notes](docs/RELEASE-v0.1.0-alpha.15.md) · [Changes since alpha.14](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.14...v0.1.0-alpha.15)
+
+- Premiere builds editable sequences in **Field Lab → Synced Takes** with camera timecode disabled and a separate track for each matching WAV. Each sequence is handed over to the editor after Premiere confirms the save. Later microphone arrivals create a new version.
+- The Library links MOV and MP4 takes with overlapping same-day Broadcast WAV recordings across card folders. Jump between recordings at the matching moment and filter the combined transcript by microphone.
+- Camera previews and speech analysis exclude detected audio timecode. Existing ingests receive background clock checks and affected videos queue for fresh analysis. Static exports include clean previews. Camera originals stay intact.
+- Diagnostics include counts of detected clocks, linked recordings and transcript coverage.
+
+From alpha.14, update existing panels to 0.1.6 and restart Premiere. Older installations should read intervening entries and follow only the selected update procedures. Keep the pairing, current ingest primary, CCC tasks and Backup binding. No new models or data capability change. Existing clocks and delivery records use additive inventory and bridge metadata. Compatible analysis is reused. Allow space for new analysis on affected clips and listening copies on static export. Software rollback cannot undo saved sequences or restore a previous metadata state.
+
+Local tests covered real microphone recordings, browser playback, restart and edit preservation, adapter replay, and Premiere 26.2.2 save and reopen using the development adapter. Verify the CCX installation, actual recordings and a new saved revision on the recipient Mac.
+
 ## v0.1.0-alpha.14 — 2026-12-19
 
 [Release notes](docs/RELEASE-v0.1.0-alpha.14.md) · [Changes since alpha.13](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.13...v0.1.0-alpha.14)

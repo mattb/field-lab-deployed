@@ -100,6 +100,7 @@ class Controller:
     def __init__(self,c,server,stop):
         self.c=c;self.server=server;self.stop=stop;self.project=Path(c['ingest_root']);self.lock=threading.RLock();self.phase='starting';self.active=None;self.error=None;self.unverified=[];self.engine=None;self.native_progress=ProgressState()
         self.inventory_ready = threading.Event()
+        self.audio_recheck = threading.Event()
         self.discovered_jobs = set()
         self.next_projection = time.monotonic() + 120
     def status(self):
@@ -136,6 +137,8 @@ class Controller:
         from ditnotes.library import reconcile, publish_durations, probe_duration, _read, _safe_source
         from ditnotes.primary_routing import (profile_configs, available, event_for_payload, read_registry,
                                              for_payload, OfflinePrimary, UnknownPrimary)
+        from ditnotes.audio_timecode import VERSION, EXTENSIONS, probe_evidence
+        repairs = set()
         retry_probes = {}
         cursors = {}
         while not self.stop.is_set():
@@ -181,7 +184,7 @@ class Controller:
                         self.discovered_jobs.update(arrivals)
                         cursors.pop(project, None)
                     notes = project/'_DIT_NOTES'
-                    if time.monotonic() >= retry_probes.get(project, float('inf')):
+                    if cursors.get(project) is None and time.monotonic() >= retry_probes.get(project, float('inf')):
                         cursors.pop(project, None)
                         retry_probes.pop(project)
                     if project not in cursors:
@@ -190,24 +193,40 @@ class Controller:
                         # duration. Repair those without re-probing good clips.
                         timed = {a['id'] for a in _read(notes/'catalog.json', {}).get('assets', [])
                                  if a.get('duration')}
-                        cursors[project] = iter([(rel, r.get('stat')) for rel, r in paths.items()
-                                                if r['asset_id'] not in timed and not r.get('duration')])
+                        todo = []
+                        for rel,r in paths.items():
+                            duration_missing = r['asset_id'] not in timed and not r.get('duration')
+                            check_audio = Path(rel).suffix.lower() in EXTENSIONS and r.get('clock_version') != VERSION
+                            if duration_missing or check_audio:
+                                todo.append((rel,r.get('stat'),duration_missing,check_audio))
+                        cursors[project] = iter(sorted(todo,key=lambda item:not item[2]))
+                    if cursors[project] is None:
+                        continue
                     measured = {}
                     deadline = time.monotonic() + 1
-                    for relative, stat in cursors[project]:
+                    for relative, stat, duration_missing, check_audio in cursors[project]:
                         if self.stop.is_set():
                             return
                         path = project/relative
                         if stat and _safe_source(path, project):
-                            duration = probe_duration(path)
-                            if duration:
+                            duration = probe_duration(path) if duration_missing else None
+                            routing = probe_evidence(path) if check_audio else None
+                            if routing is not None:
+                                measured[relative] = (stat, duration, routing)
+                            elif duration:
                                 measured[relative] = (stat, duration)
-                            else:
+                            if (duration_missing and not duration) or (check_audio and routing is None):
                                 retry_probes.setdefault(project, time.monotonic() + 60)
                         if time.monotonic() >= deadline or len(measured) >= 32:
                             break
-                    if measured:
-                        publish_durations(project, measured)
+                    else:
+                        cursors[project] = None
+                    if measured and publish_durations(project, measured):
+                        repairs.add(project)
+                    # Reconcile once per complete pass, even for a large legacy library.
+                    if cursors[project] is None and project in repairs:
+                        repairs.remove(project)
+                        self.audio_recheck.set()
                 self.stop.wait(0.5)
             except Exception as exc:
                 cursors.clear()
@@ -432,6 +451,9 @@ class Controller:
                         continue
                     last_receipt_scan=time.monotonic()
                 request=ROOT/'runtime/reconcile.request'
+                if self.audio_recheck.is_set():
+                    self.audio_recheck.clear()
+                    self.reconcile_until_ready()
                 if request.exists():
                     self.publish('starting');self.reconcile_until_ready();request.unlink();fsync_dir(request.parent);self.publish('ready',error=self.error)
                 row,job_config=self.claim_pending()

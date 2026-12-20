@@ -1,0 +1,10 @@
+.synced-files{font-size:13px;margin:12px 0}
+.synced-files>div,.synced-sources{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0;max-height:180px;overflow-y:auto}
+.synced-files button,.synced-sources button{font-size:13px;padding:7px 10px;border:1px solid #ccc;background:#fff;text-align:left;max-width:100%;overflow-wrap:anywhere}
+.synced-files small,.synced-sources small{display:block;font-size:12px;color:#555;margin-top:3px}
+.synced-files button:hover,.synced-sources button:hover{background:#eee}
+.synced-sources button[aria-pressed=true]{background:#222;color:white;border-color:#222}
+.synced-sources button[aria-pressed=true] small{color:#eee}
+.transcript-line .synced-source{font-weight:600;font-size:12px;color:#333}
+.synced-files>div{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr))}
+.synced-files small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

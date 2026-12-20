@@ -1,3 +1,4 @@
+import {voicePreview} from './CleanVideo.jsx';
 import React,{useEffect,useId,useRef,useState} from 'react';
 import {safeLocalUrl,stamp} from './data.js';
 import {apiPath,scopedNotesUrl} from './multivolume.js';
@@ -5,9 +6,9 @@ import {matchingPeople,combineWith} from './person-names.js';
 import './person-names.css';
 import {compareEntries} from './browse.js';
 export const personLabel=p=>p?.name||(p?.name_conflict?'Name needs review':'Person '+String(p?.id||'').replace(/^human_/,'').slice(0,8));
-function AudioSample({sample,asset}){
+function AudioSample({sample,asset}){const preview=voicePreview(asset,sample);
  const ref=useRef(null),[playing,setPlaying]=useState(false),[error,setError]=useState('');
- return <div className="person-audio"><button disabled={!asset||asset.available===false} onClick={async()=>{const a=ref.current;if(playing){a.pause();setPlaying(false);return;}try{a.currentTime=sample.start;await a.play();setPlaying(true);setError('');}catch{setError('Audio unavailable');}}}>{playing?'Stop':'Play audio'} · {stamp(sample.start)}</button><small>{asset?.name}</small><audio ref={ref} preload="none" src={safeLocalUrl(asset?.preview_url||asset?.media_url)} onTimeUpdate={()=>{if(ref.current.currentTime>=sample.end){ref.current.pause();setPlaying(false);}}} onEnded={()=>setPlaying(false)} onError={()=>setError('Audio unavailable')}/>{error&&<span role="alert">{error}</span>}</div>;
+ return <div className="person-audio"><button disabled={!asset||asset.available===false} onClick={async()=>{const a=ref.current;if(playing){a.pause();setPlaying(false);return;}try{a.currentTime=preview.start;await a.play();setPlaying(true);setError('');}catch{setError('Audio unavailable');}}}>{playing?'Stop':'Play audio'} · {stamp(sample.start)}</button><small>{asset?.name}</small><audio ref={ref} preload="none" src={preview.src} onTimeUpdate={()=>{if(ref.current.currentTime>=preview.end){ref.current.pause();setPlaying(false);}}} onEnded={()=>setPlaying(false)} onError={()=>setError('Audio unavailable')}/>{error&&<span role="alert">{error}</span>}</div>;
 }
 function PersonNamePicker({label, value, setValue, selected, all, assets, picture, busy, onPick}) {
  const [open,setOpen]=useState(false), [active,setActive]=useState('');

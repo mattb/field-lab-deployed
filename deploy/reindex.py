@@ -31,8 +31,10 @@ def plan(project):
         rel=path.relative_to(project).as_posix();old=state.get('paths',{}).get(rel,{})
         content=old.get('sha256') if old.get('stat')==_stat(path) else None
         if not content:content=_sha(path)
-        complete=_valid_object(notes/'.objects'/content/profile,content,profile)
-        rows.append({'path':rel,'content_id':content,'previous_profile':old.get('profile_id'),'profile':profile,'action':'reuse' if complete else 'analyze'})
+        from ditnotes.audio_timecode import audio_profile,probe_audio
+        recipe=audio_profile(profile,probe_audio(path))
+        complete=_valid_object(notes/'.objects'/content/recipe,content,recipe)
+        rows.append({'path':rel,'content_id':content,'previous_profile':old.get('profile_id'),'profile':recipe,'action':'reuse' if complete else 'analyze'})
     return {'project':str(project),'scopes':[str(p.relative_to(project)) for p in paths],'profile':profile,'files':len(rows),'analyze':sum(r['action']=='analyze' for r in rows),'reuse':sum(r['action']=='reuse' for r in rows),'rows':rows}
 
 def backup_operator_db(project):

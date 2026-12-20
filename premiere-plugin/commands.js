@@ -1,5 +1,5 @@
 'use strict';
-const BUILD_ID='commands-4e52e4d43bb2';
+const BUILD_ID='commands-5d0fc5e527ab';
 // Bounded native navigation/selects. This path never refreshes source metadata.
 const {stable}=require('./native-values.js');
 function commandAdapter(ppro,helpers){
@@ -25,6 +25,85 @@ function commandAdapter(ppro,helpers){
  }else if(stable(manifest.command)!==stable(command)||!sameLayout(await layout(sequence),manifest.layout))return {status:'conflict',message:'The generated sequence was edited in Premiere; it has been preserved',readback:report};
  if(!await project.openSequence(sequence))throw Error('Could not open generated sequence');if(!await sequence.setPlayerPosition(tick(previewPosition)))throw Error('Could not seek generated sequence');report.navigation={mode:command.kind==='reveal'?'preview_sequence':'selects_sequence',name:sequence.name,sequence_guid:String(sequence.guid),seconds:previewPosition,ranges:command.ranges};report.sequence_layout=manifest.layout;if(!await project.save())return {status:'applied',message:'Created sequence; project save did not complete',readback:report};return {status:'saved',readback:report};
  }
- return {execute,layout,sameLayout};
+ // Only assemble a new take. Never trim a source master or rebuild an editor's timeline.
+ async function syncTakes(project,managed,e,clips){
+  const output=await ensureBin(project,managed,'Synced Takes');
+  const assets=new Map(e.assets.map(a=>[a.asset_id,a]));
+  const existing=new Map(),names=new Set(),results=[];
+  for(const item of await output.getItems()){
+   names.add(item.name);
+   const clip=castClip(item);
+   if(!clip||!await clip.isSequence())continue;
+   const meta=await metadata(clip);
+   if(meta.read('FieldLabProjectId')!==e.project_id)continue;
+   const manifest=JSON.parse(meta.read('FieldLabManifest')||'{}');
+   if(manifest.command?.kind==='sync'&&manifest.state==='complete'){
+    if(existing.has(manifest.operation_id))throw Error('Two copies of a synced take need review in Premiere.');
+    existing.set(manifest.operation_id,{clip,discrete:manifest.discrete});
+   }
+  }
+  for(const take of e.synced_takes){
+   const camera=assets.get(take.camera_id),operation='sync-'+take.id;
+   const prior=existing.get(operation);
+   const title=camera.name.replace(/\.[^.]+$/,'')+' · '+take.mics.length+' mics · '+take.id.slice(0,6);
+   let sequence,discrete=prior?.discrete===true;
+   async function mark(state){
+    const item=await sequence.getProjectItem(),meta=await metadata(item);
+    const manifest={operation_id:operation,state,discrete,command:{kind:'sync',ranges:[{asset_id:take.camera_id,start:0,end:camera.duration}]}};
+    transact(project,[metaAction(item,meta.doc,{FieldLabProjectId:e.project_id,FieldLabManifest:JSON.stringify(manifest)})],'Field Lab: identify synced take');
+   }
+   if(prior)sequence=await prior.clip.getSequence();
+   else{
+    let name=title;
+    for(let i=2;names.has(name);i++)name=title+' ('+i+')';
+    names.add(name);
+    sequence=await project.createSequenceFromMedia(name,[clips.get(take.camera_id)],projectItem(output));
+    if(!sequence)throw Error('Could not make a synced take for '+camera.name);
+    await mark('building');
+    const initial=await layout(sequence);
+    const embedded=initial.filter(r=>r.kind==='audio');
+    discrete=embedded.length===take.channels&&take.tone.length>0;
+    const listen=discrete?take.listen:[];
+    const muted=embedded.filter(r=>!listen.includes(r.track));
+    transact(project,muted.map(r=>({make:()=>r.item.createSetDisabledAction(true)})),'Field Lab: mute camera timecode');
+    const editor=ppro.SequenceEditor.getEditor(sequence);
+    let track=discrete?Math.max(...take.tone,...listen)+1:embedded.length;
+    for(const mic of take.mics){
+     const source=projectItem(clips.get(mic.asset_id));
+     const index=track++;
+     transact(project,[{make:()=>editor.createOverwriteItemAction(source,tick(0),0,index)}],'Field Lab: place microphone');
+     const row=(await layout(sequence)).find(r=>r.kind==='audio'&&r.track===index&&r.path===assets.get(mic.asset_id).path);
+     if(!row)throw Error('Check microphone track '+(index+1)+' in '+name);
+     const start=mic.start-mic.offset_seconds,end=mic.end-mic.offset_seconds;
+     transact(project,[{make:()=>row.item.createSetInPointAction(tick(start))},
+                       {make:()=>row.item.createSetOutPointAction(tick(end))}],'Field Lab: trim microphone to take');
+     const delta=mic.start-(await row.item.getStartTime()).seconds;
+     if(Math.abs(delta)>0.000001)transact(project,[{make:()=>row.item.createMoveAction(tick(delta))}],'Field Lab: align microphone');
+    }
+   }
+   const rows=await layout(sequence);
+   const video=rows.filter(r=>r.kind==='video');
+   const conflict=()=>{throw Error('Check '+sequence.name+' in Synced Takes. Existing edits have been kept.');};
+   if(video.length!==1||video[0].path!==camera.path||await video[0].item.isDisabled()||
+      !close(video[0].start,0)||!close(video[0].source_start,0)||!close(video[0].end,camera.duration))conflict();
+   const audio=rows.filter(r=>r.kind==='audio'),embedded=audio.filter(r=>r.path===camera.path);
+   for(const r of embedded){
+    if((!discrete||!take.listen.includes(r.track))&&!await r.item.isDisabled())conflict();
+   }
+   const mics=[];
+   for(const mic of take.mics){
+    const matches=audio.filter(r=>r.path===assets.get(mic.asset_id).path);
+    const r=matches[0];
+    if(matches.length!==1||await r.item.isDisabled()||await (await sequence.getAudioTrack(r.track)).isMuted()||
+       !close(r.start,mic.start)||!close(r.end,mic.end)||!close(r.source_start,mic.start-mic.offset_seconds)||
+       !close(r.source_end,mic.end-mic.offset_seconds)||mics.some(m=>m.track===r.track+1))conflict();
+    mics.push({asset_id:mic.asset_id,track:r.track+1,start:r.start,end:r.end,source_start:r.source_start});
+   }
+   if(!prior)await mark('complete');
+   results.push({id:take.id,name:sequence.name,camera_muted:true,mics});
+  }
+  return results;
+ }
+ return {execute,layout,sameLayout,syncTakes};
 }
 module.exports={BUILD_ID,commandAdapter};
