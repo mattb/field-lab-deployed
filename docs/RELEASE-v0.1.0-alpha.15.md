@@ -11,7 +11,7 @@ This update includes **Field Lab for Premiere 0.1.6**. Codex should update your 
 - Open **AI Indexer → Open Library**. Under a video, **Synced audio** jumps to the matching moment on each mic. **Synced videos** takes you back.
 - Choose **Transcript → All sources** or filter by camera or mic.
 - In Premiere, open **Field Lab → Synced Takes**. Each matching WAV has its own editable track. Solo a track with **S**.
-- Camera timecode is silent in previews and synced takes. If Premiere packs the shotgun and tone together, both are muted in that sequence. Original files still contain the tone.
+- Library previews mute detected timecode. In Premiere, separate timecode tracks are disabled. A combined stereo camera clip stays enabled so you can edit both channels. You may hear the tone on that track. Original files still contain the tone.
 - Later mic cards can add a new take. Your earlier mix stays intact.
 - **Export diagnostics** includes sync and transcript counts.
 

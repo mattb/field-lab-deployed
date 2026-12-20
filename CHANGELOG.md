@@ -6,7 +6,7 @@ Read the entries after the installed version through the selected target before 
 
 [Release notes](docs/RELEASE-v0.1.0-alpha.15.md) · [Changes since alpha.14](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.14...v0.1.0-alpha.15)
 
-- Premiere builds editable sequences in **Field Lab → Synced Takes** with camera timecode disabled and a separate track for each matching WAV. Each sequence is handed over to the editor after Premiere confirms the save. Later microphone arrivals create a new version.
+- Premiere builds editable sequences in **Field Lab → Synced Takes** with a separate track for each matching WAV. An isolated timecode channel is disabled. Combined stereo camera audio stays enabled for editing. Each sequence is handed over to the editor after Premiere confirms the save. Later microphone arrivals create a new version.
 - The Library links MOV and MP4 takes with overlapping same-day Broadcast WAV recordings across card folders. Jump between recordings at the matching moment and filter the combined transcript by microphone.
 - Camera previews and speech analysis exclude detected audio timecode. Existing ingests receive background clock checks and affected videos queue for fresh analysis. Static exports include clean previews. Camera originals stay intact.
 - Diagnostics include counts of detected clocks, linked recordings and transcript coverage.

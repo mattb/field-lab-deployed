@@ -87,6 +87,16 @@ class BridgeTests(unittest.TestCase):
         self.assertNotEqual(change['operation_id'], op['operation_id'])
         self.assertEqual(change['synced_takes'], [])
 
+    def test_combined_stereo_must_keep_camera_audio_enabled(self):
+        from ditnotes.premiere_bridge import _verify_takes
+        take = dict(id='stereo', channels=2, tone=[1], listen=[0], mics=[])
+        saved = dict(id='stereo', name='Camera', camera_muted=False, camera_mode='combined', mics=[])
+        _verify_takes([take], [saved])
+        with self.assertRaises(ValueError):
+            _verify_takes([take], [dict(saved, camera_muted=True)])
+        with self.assertRaises(ValueError):
+            _verify_takes([dict(take,listen=[])], [saved])
+
     def test_synced_take_uses_retained_sources_and_ignores_unready_or_bad_ranges(self):
         from ditnotes.premiere_bridge import _synced_takes
         video = dict(id='v', content_id='c', copy_rank=0, kind='video', duration=10, name='v.MOV')

@@ -169,8 +169,11 @@ def _verify_takes(expected, actual):
         raise ValueError('Premiere has not confirmed all synced takes.')
     for take in expected:
         saved = takes[take['id']]
-        if saved.get('camera_muted') is not True or not isinstance(saved.get('name'), str) or not saved['name'].strip():
-            raise ValueError('Premiere has not confirmed muted camera audio on the synced take.')
+        combined = saved.get('camera_mode') == 'combined'
+        if combined and not ((take.get('channels') or 0) > 1 and take.get('tone') and take.get('listen')):
+            raise ValueError('Check the camera channel layout on the synced take.')
+        if saved.get('camera_muted') is not (not combined) or not isinstance(saved.get('name'), str) or not saved['name'].strip():
+            raise ValueError('Premiere has not confirmed the camera audio settings on the synced take.')
         mics = index(saved.get('mics'), 'asset_id')
         if set(mics) != {mic['asset_id'] for mic in take['mics']}:
             raise ValueError('Premiere has not confirmed all synced microphones.')

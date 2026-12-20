@@ -19,7 +19,7 @@ Download the CCX from the selected release. With a previously downloaded copy, s
 CCX="$(mktemp -d)/Field-Lab-Premiere-0.1.6.ccx"
 curl --fail --location --retry 3 --output "$CCX" \
   'https://github.com/mattb/field-lab-deployed/releases/download/v0.1.0-alpha.15/Field-Lab-Premiere-0.1.6.ccx'
-printf '%s  %s\n' 'b4535d222ce3ccb322793df69402e5263808c27a20bbbda9507638e0f6c74b67' "$CCX" | shasum -a 256 -c - &&
+printf '%s  %s\n' '3782c6e4e7690646632774166ebe4ac7f830e3c00609478418d8640f377f22f0' "$CCX" | shasum -a 256 -c - &&
   bash deploy/bootstrap.sh premiere --home "$APP_HOME" attach-ccx --candidate "$CANDIDATE" --ccx "$CCX"
 ```
 
@@ -49,4 +49,4 @@ bash deploy/bootstrap.sh premiere --home "$APP_HOME" verify-runtime --candidate 
 
 Report registration, project save and runtime verification separately. Only claim runtime verification when this command confirms the current build and durable save. If the project stalls, choose **Export diagnostics** in the Library before restarting. Keep private installer and project records on the laptop.
 
-For a known matching camera take, compare **Synced audio** in the refreshed Library with **Field Lab → Synced Takes** in Premiere after background checks finish. Look for one editable track per matching WAV and a disabled timecode clip. Use **Export diagnostics** if the files are present but the links are missing. Leave unmatched or unfinished footage intact.
+For a known matching camera take, compare **Synced audio** in the refreshed Library with **Field Lab → Synced Takes** in Premiere after background checks finish. Look for one editable track per matching WAV and a disabled timecode clip when the channel is separate. A combined stereo clip stays enabled for editing. Use **Export diagnostics** if the files are present but the links are missing. Leave unmatched or unfinished footage intact.

@@ -1,5 +1,5 @@
 'use strict';
-const BUILD_ID='commands-5d0fc5e527ab';
+const BUILD_ID='commands-cf2b90eaad91';
 // Bounded native navigation/selects. This path never refreshes source metadata.
 const {stable}=require('./native-values.js');
 function commandAdapter(ppro,helpers){
@@ -39,17 +39,17 @@ function commandAdapter(ppro,helpers){
    const manifest=JSON.parse(meta.read('FieldLabManifest')||'{}');
    if(manifest.command?.kind==='sync'&&manifest.state==='complete'){
     if(existing.has(manifest.operation_id))throw Error('Two copies of a synced take need review in Premiere.');
-    existing.set(manifest.operation_id,{clip,discrete:manifest.discrete});
+    existing.set(manifest.operation_id,{clip,discrete:manifest.discrete,combined:manifest.combined});
    }
   }
   for(const take of e.synced_takes){
    const camera=assets.get(take.camera_id),operation='sync-'+take.id;
    const prior=existing.get(operation);
    const title=camera.name.replace(/\.[^.]+$/,'')+' · '+take.mics.length+' mics · '+take.id.slice(0,6);
-   let sequence,discrete=prior?.discrete===true;
+   let sequence,discrete=prior?.discrete===true,combined=prior?.combined===true;
    async function mark(state){
     const item=await sequence.getProjectItem(),meta=await metadata(item);
-    const manifest={operation_id:operation,state,discrete,command:{kind:'sync',ranges:[{asset_id:take.camera_id,start:0,end:camera.duration}]}};
+    const manifest={operation_id:operation,state,discrete,combined,command:{kind:'sync',ranges:[{asset_id:take.camera_id,start:0,end:camera.duration}]}};
     transact(project,[metaAction(item,meta.doc,{FieldLabProjectId:e.project_id,FieldLabManifest:JSON.stringify(manifest)})],'Field Lab: identify synced take');
    }
    if(prior)sequence=await prior.clip.getSequence();
@@ -63,7 +63,9 @@ function commandAdapter(ppro,helpers){
     const initial=await layout(sequence);
     const embedded=initial.filter(r=>r.kind==='audio');
     discrete=embedded.length===take.channels&&take.tone.length>0;
-    const listen=discrete?take.listen:[];
+    // A packed stereo item cannot be muted without also losing the shotgun.
+    combined=embedded.length===1&&take.channels>1&&take.tone.length>0&&take.listen.length>0;
+    const listen=combined?[0]:discrete?take.listen:[];
     const muted=embedded.filter(r=>!listen.includes(r.track));
     transact(project,muted.map(r=>({make:()=>r.item.createSetDisabledAction(true)})),'Field Lab: mute camera timecode');
     const editor=ppro.SequenceEditor.getEditor(sequence);
@@ -87,8 +89,11 @@ function commandAdapter(ppro,helpers){
    if(video.length!==1||video[0].path!==camera.path||await video[0].item.isDisabled()||
       !close(video[0].start,0)||!close(video[0].source_start,0)||!close(video[0].end,camera.duration))conflict();
    const audio=rows.filter(r=>r.kind==='audio'),embedded=audio.filter(r=>r.path===camera.path);
+   if(combined&&embedded.length!==1)conflict();
    for(const r of embedded){
-    if((!discrete||!take.listen.includes(r.track))&&!await r.item.isDisabled())conflict();
+    const audible=combined||(discrete&&take.listen.includes(r.track));
+    if(await r.item.isDisabled()===audible)conflict();
+    if(audible&&await (await sequence.getAudioTrack(r.track)).isMuted())conflict();
    }
    const mics=[];
    for(const mic of take.mics){
@@ -100,7 +105,7 @@ function commandAdapter(ppro,helpers){
     mics.push({asset_id:mic.asset_id,track:r.track+1,start:r.start,end:r.end,source_start:r.source_start});
    }
    if(!prior)await mark('complete');
-   results.push({id:take.id,name:sequence.name,camera_muted:true,mics});
+   results.push({id:take.id,name:sequence.name,camera_muted:!combined,camera_mode:combined?"combined":"isolated",mics});
   }
   return results;
  }

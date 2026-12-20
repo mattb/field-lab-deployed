@@ -164,11 +164,17 @@ test('synced take disables LTC, keeps discrete shotgun audio and lines up four i
  assert.equal((await project.getSequences()).length,1);
 });
 
-test('a combined stereo camera track is silenced even when timecode is on the right',async()=>{
+test('a packed stereo camera keeps both channels enabled alongside all four mics',async()=>{
  const {adapter,e,project}=syncFixture({channels:2,tracks:1,tone:[1],listen:[0]});
- assert.equal((await adapter.apply(e)).status,'saved');
+ const result=await adapter.apply(e);
+ assert.equal(result.status,'saved');
  const [sequence]=await project.getSequences();
- assert.equal(await sequence.tracks[0].getTrackItems()[0].isDisabled(),true);
+ const [take]=result.readback.synced_takes;
+ assert.equal(take.camera_muted,false);
+ assert.equal(take.camera_mode,'combined');
+ assert.deepEqual(take.mics.map(m=>m.track),[2,3,4,5]);
+ assert.equal(await sequence.tracks[0].getTrackItems()[0].isDisabled(),false);
+ assert.equal((await adapter.apply(e)).status,'saved');
 });
 
 test('native host ignoring a timecode mute prevents synced-take acknowledgement',async()=>{
