@@ -22,8 +22,7 @@ def run(args):
 def graphic(path,scene):
  from PIL import Image,ImageDraw,ImageFont
  im=Image.new('RGB',(960,540),scene['color']);d=ImageDraw.Draw(im)
- fontpath='/System/Library/Fonts/Helvetica.ttc'
- font=ImageFont.truetype(fontpath,36);small=ImageFont.truetype(fontpath,24)
+ font=ImageFont.load_default(size=36);small=ImageFont.load_default(size=24)
  d.text((48,32),scene['title'],font=font,fill='white')
  d.text((48,91),'SYNTHETIC FIELD LAB TEST MEDIA',font=small,fill='#dddddd')
  if scene['person']:
