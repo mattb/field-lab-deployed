@@ -17,6 +17,7 @@ import subprocess
 from .scratch import scratch_directory
 from .transcript_health import routing_key, valid_transcripts
 from .osmo import source_profile
+from . import audio_timecode
 from .audio_timecode import link_audio, probe_evidence, clock_current, set_clock, EXTENSIONS as CLOCK_MEDIA
 
 NOTES='_DIT_NOTES'
@@ -132,6 +133,27 @@ def _analysis_lock(notes):
     return _lock(notes, '.analysis.lock')
 
 
+def _old_silence(complete, result):
+    # A successful empty decode before libltc may have heard tone over speech.
+    # Remember this in the result seal so even a lost inventory can reuse silence.
+    return (not audio_timecode.recipe_current(complete.get('transcript_scan'))
+            and Path(complete.get('source_relative', '')).suffix.lower() in CLOCK_MEDIA
+            and bool(result.get('tracks'))
+            and not any(s['text'].strip() for t in result['tracks'] for s in t['sentences']))
+
+
+def _needs_deep_scan(notes, record):
+    if not record.get('sha256') or not record.get('profile_id'):
+        return False
+    folder = notes/'.objects'/record['sha256']/record['profile_id']
+    try:
+        seal = _read(folder/'complete.json', {})
+        return bool(seal and not audio_timecode.recipe_current(seal.get('transcript_scan'))
+                    and _old_silence(seal, _read(folder/'result.json', {})))
+    except (ValueError, KeyError, OSError, TypeError, AttributeError):
+        return False  # Broken objects already fail ordinary validation.
+
+
 def _valid_object(folder,sha,profile):
     folder=Path(folder)
     try:
@@ -150,7 +172,7 @@ def _valid_object(folder,sha,profile):
             if any((folder/Path(*path.parts[:i])).is_symlink() for i in range(1,len(path.parts)+1)):return False
             if not target.is_file() or target.stat().st_size!=spec['size'] or _sha(target)!=spec['sha256']:return False
         result=_read(folder/'result.json',{})
-        if result.get('status')!='complete' or not valid_transcripts(result):return False
+        if result.get('status')!='complete' or not valid_transcripts(result) or _old_silence(complete, result):return False
         referenced=[h['frame'] for h in result.get('highlights',[])]+[t[key] for t in result.get('tracks',[]) for key in ['json','text_file','srt'] if key in t]
         return all(p in manifest for p in referenced)
     except (ValueError,KeyError,OSError,TypeError,AttributeError,OverflowError):return False
@@ -164,7 +186,7 @@ def _seal(folder,sha,profile,relative,record):
             files[path.relative_to(folder).as_posix()]={'size':path.stat().st_size,'sha256':_sha(path)}
     fsync_tree(folder)
     _save(folder/'complete.json',{'schema_version':2,'content_id':sha,'profile_id':profile,
-          'files':files,'source_relative':relative,'source_record':record})
+          'transcript_scan':audio_timecode.DETECTOR_RECIPE,'files':files,'source_relative':relative,'source_record':record})
     fsync_dir(folder)
 
 
@@ -245,6 +267,8 @@ def _inventory_record(path, project, history, profile, moved, project_id):
                    for key in ('inode', 'size', 'mtime_ns', 'ctime_ns')):
         profile = source_profile(profile,old.get('timecode_audio'),path)
         record = dict(old, stat=stat)
+        if path.suffix.lower() in CLOCK_MEDIA and not clock_current(old) and _needs_deep_scan(project/NOTES, old):
+            record['deep_audio_retry'] = True
         if old.get('profile_id') != profile or old.get('status') != 'ready':
             record.update(profile_id=profile, status='pending', error=None)
         return record
@@ -550,8 +574,8 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
                 # An explicit deeper scan may have replaced a completed negative
                 # probe while this job was hashing or analyzing. The newer on-disk
                 # route wins. Never bless an object made with the old channels.
-                if clock_current(latest):
-                    set_clock(record, latest.get('timecode_audio'))
+                if clock_current(latest) and (not deep_retry or latest.get('timecode_audio') != previous_audio):
+                    record.update({key: latest.get(key) for key in ('clock_version','clock_recipe','timecode_audio')})
                     current = source_profile(base_profile, record.get('timecode_audio'), relative)
                     if current != record.get('profile_id') and record['status'] == 'ready':
                         record['status'] = 'pending'
@@ -572,14 +596,29 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
                 relative=path.relative_to(project).as_posix()
                 record = _read(notes/'state.json', None)['paths'][relative]
                 before = record['stat']
+                previous_audio = record.get('timecode_audio')
+                deep_retry = False
                 failure = None
                 try:
                     if not _safe_source(path, project) or _stat(path) != before:
                         raise RuntimeError('Clip changed after discovery. Recheck the transfer.')
-                    if path.suffix.lower() in CLOCK_MEDIA and not clock_current(record):
+                    # A newer clock may have landed independently of the ASR
+                    # result. The preview worker already uses deep windows on a
+                    # marked retry; otherwise inspect the old seal directly.
+                    if record.get('deep_audio_retry'):
+                        deep_retry = not clock_current(record)
+                    elif path.suffix.lower() in CLOCK_MEDIA:
+                        deep_retry = _needs_deep_scan(notes, record)
+                    if deep_retry:
+                        routing = probe_evidence(path, deep=True)
+                        if routing is None:
+                            raise RuntimeError('Could not read audio. Keep the ingest drive connected and retry.')
+                        set_clock(record, routing)
+                    elif path.suffix.lower() in CLOCK_MEDIA and not clock_current(record):
                         routing = probe_evidence(path)
                         if routing is not None:
                             set_clock(record, routing)
+                    record.pop('deep_audio_retry', None)
                     profile = source_profile(base_profile,record.get('timecode_audio'),path)
                     record['profile_id']=profile
                     sha = record.get('sha256')

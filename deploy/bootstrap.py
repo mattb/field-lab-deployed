@@ -92,6 +92,30 @@ def tool(spec, name, root, cache, offline):
     return target
 
 
+def build_ltc(root, env):
+    """Build against Homebrew on macOS or the system development package in CI."""
+    target = relative(root, 'bin/ltc_frames.so')
+    target.parent.mkdir(exist_ok=True)
+    temp = target.with_name('.ltc-' + uuid.uuid4().hex + '.so')
+    flags = []
+    if platform.system() == 'Darwin':
+        brew = shutil.which('brew', path=env.get('PATH')) or '/opt/homebrew/bin/brew'
+        prefix = Path(brew).parent.parent / 'opt/libltc'
+        flags = ['-I' + str(prefix / 'include'), '-L' + str(prefix / 'lib')]
+    try:
+        run(['cc', '-O2', '-shared', '-fPIC', *flags, root / 'ditnotes/native/ltc_frames.c',
+             '-lltc', '-o', temp], root, env)
+        import ctypes
+        ctypes.CDLL(str(temp)).field_lab_frames
+        os.replace(temp, target)
+        return True
+    except (OSError, AttributeError, subprocess.CalledProcessError):
+        print('Using the built-in timecode reader. Install libltc before the next update.')
+        return False
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def build_ffmpeg(root, lock, cache, offline, env):
     """Build in an explicit space-free temporary path; publish only static tools.
 
@@ -195,6 +219,7 @@ def prepare(root, cache, offline=False):
         run(args, root / part, env)
     run([node / 'bin/npm', 'run', 'build'], root / 'viewer', env)
     # Build LGPL FFmpeg with a disposable prefix, then relocate static binaries.
+    build_ltc(root, env)
     ffmpeg = build_ffmpeg(root, lock, cache, offline, env)
     for name in ['ffmpeg', 'ffprobe']:
         target = root / 'bin' / name
@@ -229,6 +254,8 @@ def prepare(root, cache, offline=False):
     if not status['ready']: raise RuntimeError('Offline readiness failed')
     release_id = json.loads((root / '.field-lab-release.json').read_text())['release_id']
     generated = {}
+    if (root / 'bin/ltc_frames.so').is_file():
+        generated['bin/ltc_frames.so'] = sha(root / 'bin/ltc_frames.so')
     for name in ['.venv/pyvenv.cfg','tools/python/bin/python3.12','tools/node/bin/node','tools/uv/uv','tools/ffmpeg/bin/ffmpeg','tools/ffmpeg/bin/ffprobe','ditnotes/native/feature_select','native-progress/dist/IndexerProgress.app/Contents/MacOS/IndexerProgress','native-progress/dist/IndexerProgress.app/Contents/Info.plist']:
         generated[name] = sha(root / name)
     for directory in ['viewer/dist', '.venv', 'tools/python', 'tools/node', 'tools/uv', 'search/node_modules', 'viewer/node_modules']:
@@ -246,6 +273,10 @@ def check(root):
     try: status = json.loads(result.stdout)
     except ValueError: return {'ready':False, 'error':result.stderr or result.stdout}
     status['ready'] = bool(status.get('ready')) and result.returncode == 0
+    if status['ready']:
+        status['timecode_decoder'] = subprocess.check_output(
+            [root / '.venv/bin/python', '-c', 'from ditnotes.audio_timecode import DECODER; print(DECODER)'],
+            cwd=root, text=True).strip()
     return status
 
 

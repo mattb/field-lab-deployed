@@ -126,6 +126,10 @@ The time beside the Library title totals video across the entire shoot, includin
 
 ### Camera timecode and separate microphones
 
+Field Lab uses libltc to read timecode from camera audio. During setup or update, Codex can run `brew install libltc` before the candidate build. If unavailable, the built-in decoder keeps working offline. **Export diagnostics** reports the active decoder. When a later build has libltc, it revisits earlier fallback scans.
+
+On startup the indexer checks previously verified MOV, MP4 and WAV recordings. Older empty speech results get a deeper scan and a fresh analysis. If a clip is still silent, that result is reused on later starts. Leave the drive connected while it works.
+
 Ingest camera and mic cards with OffShoot in any order. Double-click **Field Lab Library** on the Desktop, open **Files** and select a camera clip. Leave the indexer running after an update so it can check earlier recordings too.
 
 - **Listen.** Under **Audio & transcript**, choose a mic to hear it against the picture. Choose **Camera** for on-camera sound. **Combined transcript** brings the sources together. Click a line to jump to that moment. TX numbers identify transmitters. Listen before naming the speaker.

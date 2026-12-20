@@ -207,7 +207,7 @@ class Controller:
                             duration_missing = r['asset_id'] not in timed and not r.get('duration')
                             check_audio = Path(rel).suffix.lower() in EXTENSIONS and not clock_current(r)
                             if duration_missing or check_audio:
-                                todo.append((rel,r.get('stat'),duration_missing,check_audio))
+                                todo.append((rel,r.get('stat'),duration_missing,check_audio,r.get('deep_audio_retry')))
                         cursors[project] = iter(sorted(todo,key=lambda item:not item[2]))
                     if cursors[project] is None:
                         if not self.stop.is_set():
@@ -216,13 +216,15 @@ class Controller:
                         continue
                     measured = {}
                     deadline = time.monotonic() + 1
-                    for relative, stat, duration_missing, check_audio in cursors[project]:
+                    for relative, stat, duration_missing, check_audio, deep in cursors[project]:
                         if self.stop.is_set():
                             return
                         path = project/relative
                         if stat and _safe_source(path, project):
                             duration = probe_duration(path) if duration_missing else None
-                            routing = probe_evidence(path) if check_audio else None
+                            routing = None
+                            if check_audio:
+                                routing = probe_evidence(path, deep=True) if deep else probe_evidence(path)
                             if routing is not None:
                                 measured[relative] = (stat, duration, routing)
                             elif duration:

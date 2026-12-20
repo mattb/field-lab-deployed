@@ -2,6 +2,14 @@
 
 Read the entries after the installed version through the selected target before updating. Version boundaries below were checked against Git commits, remote tag targets and published GitHub release metadata; dates for published releases use America/Los_Angeles. A withdrawn draft is not an install target. Detailed historical documents may describe development evidence rather than recipient-machine acceptance.
 
+## v0.1.0-alpha.17 — 2026-12-19
+
+[Release notes](docs/RELEASE-v0.1.0-alpha.17.md) · [Changes since alpha.16](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.16...v0.1.0-alpha.17)
+
+- Camera audio timecode now uses libltc. On first installation or update, Codex installs the small Homebrew dependency when available. The built-in decoder remains available offline if installation or loading fails. Readiness and diagnostic reports identify the active decoder.
+- On startup, verified MOV, MP4 and WAV recordings with older empty transcripts get a deeper scan and a fresh analysis. Newly silent results are reusable. Switching from fallback to libltc automatically revisits the affected scans. Existing speech and compatible results remain reusable. No new models, manual database conversion or library reset are needed.
+- From alpha.16 or earlier, read intervening entries and follow the [normal update](docs/UPDATE.md) and [timecode instructions](docs/OPERATIONS.md#camera-timecode-and-separate-microphones). Earlier builds lack the new retry marker. Rolling back software leaves saved results in place. Local checks used one camera MOV and four DJI WAVs, with installation on a field machine still pending.
+
 ## v0.1.0-alpha.16 — 2026-12-19
 
 [Release notes](docs/RELEASE-v0.1.0-alpha.16.md) · [Operator guide](docs/OPERATIONS.md) · [Changes since alpha.15](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.15...v0.1.0-alpha.16)

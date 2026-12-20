@@ -14,6 +14,26 @@ from tests.test_audio_timecode import signal, chunk
 
 
 class AudioProbe(unittest.TestCase):
+    def test_decoder_selection_and_silence(self):
+        from ditnotes import ltc_native
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertIsNone(ltc_native.load(Path(folder)/"missing.so"))
+        with patch.object(ltc_native, "decoder", None):
+            self.assertEqual(tc.decode_ltc(signal(25))[1], 25)
+        if ltc_native.decoder:
+            with patch.object(tc, "_fallback_frames", side_effect=AssertionError("fallback used")):
+                self.assertIsNone(tc.decode_ltc(np.zeros(48000)))
+                self.assertIsNone(tc.decode_ltc(np.random.default_rng(7).normal(size=96000)))
+                self.assertAlmostEqual(tc.decode_ltc(signal(25) * .01)[0], 3723, places=4)
+
+    def test_upgrade_revisits_builtin_only(self):
+        record = dict(clock_version=tc.VERSION, clock_recipe='audio-scan-builtin')
+        with patch.object(tc,'DETECTOR_RECIPE','audio-scan-libltc'):
+            self.assertFalse(tc.clock_current(record))
+            tc.set_clock(record, {})
+        with patch.object(tc,'DETECTOR_RECIPE','audio-scan-builtin'):
+            self.assertTrue(tc.clock_current(record))
+
     def test_multiple_streams_late_tone_and_silent_channels(self):
         info = dict(
             format=dict(duration=10),

@@ -40,6 +40,65 @@ class Health(unittest.TestCase):
                 library._seal(folder,'abc','profile','clip.wav',{})
                 self.assertEqual(library._valid_object(folder,'abc','profile'),valid)
 
+    def test_old_empty_track_is_deep_scanned_and_retried_once(self):
+        from ditnotes import audio_timecode as tc
+        for name, route in [('quiet.wav', {}), ('fresh-clock.mp4', {}), ('tone.mov', dict(kind='ltc', clock=1, rate=25,
+                                  stream=1, ltc_channels=[0], listen_channels=[1]))]:
+            with self.subTest(name=name), patch.object(tc, 'DETECTOR_RECIPE', 'audio-scan-libltc'), \
+                 patch.object(tc, 'DECODER', 'libltc'):
+                root = self.project/name.split('.')[0]
+                root.mkdir()
+                clip = root/name
+                clip.write_bytes(b'test')
+                state = root/'_DIT_NOTES/state.json'
+                calls = []
+
+                class Engine:
+                    def analyze_routed(self, path, folder, routing):
+                        calls.append(routing)
+                        row=dict(stream_index=1,sentences=[],json='a.json',text_file='a.txt',srt='a.srt')
+                        for key in ('json','text_file','srt'):
+                            (folder/row[key]).write_text('')
+                        result=dict(status='complete', duration=10, highlights=[], tracks=[row],
+                                    probe=dict(streams=[dict(codec_type='audio',index=1)]))
+                        (folder/'result.json').write_text(json.dumps(result))
+
+                with patch.object(library, 'probe_evidence', return_value={}):
+                    library.process(clip,root,engine=Engine())
+                data = json.loads(state.read_text())
+                old = data['paths'][name]
+                if name != 'fresh-clock.mp4':
+                    old['clock_recipe'] = 'old' if route else 'audio-scan-builtin'
+                library._save(state,data)
+                seal = state.parent/'.objects'/old['sha256']/old['profile_id']/'complete.json'
+                legacy = json.loads(seal.read_text())
+                if route or name == 'fresh-clock.mp4':
+                    legacy.pop('transcript_scan')
+                else:
+                    legacy['transcript_scan'] = old['clock_recipe']
+                library._save(seal,legacy)
+                self.assertEqual(library.reconcile(root)['pending'],[name])
+                if name != 'fresh-clock.mp4':
+                    self.assertTrue(json.loads(state.read_text())['paths'][name]['deep_audio_retry'])
+                with patch.object(library,'_hash_media',side_effect=AssertionError('rehashed original')), \
+                     patch.object(library,'probe_evidence',side_effect=[None, route]) as probe:
+                    # Failed probe must not permanently mark a silent clip processed.
+                    self.assertEqual(library.process(clip,root,engine=Engine())['counts']['failed'],1)
+                    self.assertEqual(library.reconcile(root)['pending'],[name])
+                    self.assertEqual(library.process(clip,root,engine=Engine())['counts']['processed'],1)
+                    self.assertEqual(library.reconcile(root)['pending'],[])
+                    self.assertEqual(library.process(clip,root,engine=Engine())['counts']['reused'],1)
+                self.assertEqual(calls,[{},route])
+                self.assertEqual(probe.call_count,2)
+                self.assertTrue(all(c.kwargs=={'deep':True} for c in probe.call_args_list))
+                self.assertTrue(tc.clock_current(json.loads(state.read_text())['paths'][name]))
+                with patch.object(tc, 'DETECTOR_RECIPE', 'audio-scan-builtin'), patch.object(tc, 'DECODER', 'builtin'), \
+                     patch.object(library, 'probe_evidence',side_effect=AssertionError('unexpected downgrade')):
+                    self.assertEqual(library.reconcile(root)['pending'],[])
+                    self.assertEqual(library.process(clip,root,engine=Engine())['counts']['reused'],1)
+                self.assertEqual(library.reconcile(root)['pending'],[])
+                self.assertTrue(tc.clock_current(json.loads(state.read_text())['paths'][name]))
+
     def test_corrected_track_cannot_reuse_ordinal_from_previous_mix(self):
         turn=dict(local_speaker='S0',start=0,end=1)
         track=dict(stream_index=0,diarization=dict(model=MODELS['diarization'],turns=[turn]),

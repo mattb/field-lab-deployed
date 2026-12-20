@@ -56,6 +56,10 @@ class BootstrapTests(unittest.TestCase):
   (release/'.field-lab-release.json').write_text(json.dumps({'home':str(home)}))
   lock={'model_files':[{'path':'missing','sha256':'0'*64,'url':'https://example.test/file'}]}
   with self.assertRaisesRegex(RuntimeError,'Active model'):b.install_models(release,lock,self.root/'cache',True)
+ def test_unavailable_ltc_is_optional(self):
+  with patch.object(b,'run',side_effect=FileNotFoundError('compiler')):
+   self.assertFalse(b.build_ltc(self.root,{}))
+  self.assertEqual(list((self.root/'bin').iterdir()),[])
  def test_failed_prepare_removes_ready_receipt(self):
   (self.root/'deploy').mkdir();(self.root/'deploy/assets.lock.json').write_text('{}');(self.root/'deploy-ready.json').write_text('{}')
   with patch('platform.system',return_value='Linux'):

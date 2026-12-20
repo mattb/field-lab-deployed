@@ -28,7 +28,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg libltc-dev
+      - run: |
+          python - <<'PYTHON'
+          import os, pathlib
+          from deploy.bootstrap import build_ltc
+          assert build_ltc(pathlib.Path.cwd(), os.environ)
+          from ditnotes.audio_timecode import DECODER
+          assert DECODER == 'libltc'
+          PYTHON
       # These tests use fake weights and local mocked transports, without MLX.
       # Read exact direct dependency pins from the application lock.
       - run: |

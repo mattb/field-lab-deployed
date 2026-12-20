@@ -9,8 +9,11 @@ import re
 import struct
 import subprocess
 
+from . import ltc_native
+
 VERSION = 1
-DETECTOR_RECIPE = "multistream-ltc-three-windows-ixml-tmcd-pairs-localday"
+DECODER = "libltc" if ltc_native.decoder else "builtin"
+DETECTOR_RECIPE = "audio-scan-" + DECODER
 EXTENSIONS = {".mov", ".mp4", ".wav", ".wave"}
 RATES = (24000 / 1001, 24, 25, 30000 / 1001, 30)
 
@@ -33,8 +36,13 @@ def _same_rate(a, b):
     return math.isclose(address_rate(a), address_rate(b), abs_tol=0.001)
 
 
+def recipe_current(recipe):
+    # A temporary fallback should never undo an existing libltc result.
+    return recipe == DETECTOR_RECIPE or recipe == "audio-scan-libltc"
+
+
 def clock_current(record):
-    return record.get("clock_version") == VERSION and record.get("clock_recipe") == DETECTOR_RECIPE
+    return record.get("clock_version") == VERSION and recipe_current(record.get("clock_recipe"))
 
 
 def set_clock(record, routing):
@@ -127,7 +135,7 @@ def _wave(path):
     return result
 
 
-def _frames(signal):
+def _fallback_frames(signal):
     """Find forward sync words in bi-phase transition intervals at 48 kHz."""
     import numpy as np
 
@@ -166,7 +174,7 @@ def _frames(signal):
 def decode_ltc(signal, hint=None):
     import numpy as np
 
-    rows = list(_frames(signal))
+    rows = ltc_native.frames(signal, hint) if ltc_native.decoder else list(_fallback_frames(signal))
     if len(rows) < 6:
         return None
     lengths = [

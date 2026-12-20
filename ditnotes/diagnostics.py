@@ -85,7 +85,8 @@ def audio_summary(assets):
     """Bound sample size regardless of project size. Prefer conflicts and unmatched clocks."""
     reasons = Counter()
     samples = [[], [], []]
-    summary = dict(videos_with_ltc=0, embedded=0, wav_clocks=0, linked_videos=0, links=0,
+    from .audio_timecode import DECODER
+    summary = dict(decoder=DECODER, videos_with_ltc=0, embedded=0, wav_clocks=0, linked_videos=0, links=0,
                    transcripts=0, no_speech=0, pending=0)
     for asset in assets:
         if not isinstance(asset,dict):
@@ -150,7 +151,7 @@ def prior_session(data):
         result['premiere']['osmo'] = osmo_summary(data['premiere']['osmo'])
     result['progress'] = clean(data['progress'], ('at','pending','errors','library_total','library_ready',
                                'library_failed','queue_unavailable'), {'issue':ISSUES})
-    result['audio'] = clean(data['audio'], ('at','videos_with_ltc','embedded','wav_clocks','linked_videos','pending'), {})
+    result['audio'] = clean(data['audio'], ('at','videos_with_ltc','embedded','wav_clocks','linked_videos','pending'), {'decoder':('libltc','builtin')})
     result['audio']['reasons'] = clean(data['audio'].get('reasons',{}), MATCH_REASONS, {})
     examples = []
     for row in data['audio'].get('examples',[])[:32]:
