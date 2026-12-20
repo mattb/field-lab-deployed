@@ -23,7 +23,8 @@ export function buildDocuments(catalog) {
     const base={assetId:a.id,contentId:a.content_id || a.id,title:a.name,path:a.relative_path,assetKind:a.kind};
     docs.push({...base,id:`${a.id}:file`,kind:'file',text:[a.name,a.relative_path].join(' '),seconds:0,image:a.poster_url || a.highlights[0]?.image_url || '',embed:false});
     a.highlights.forEach((h,i)=>{if(h.note.trim())docs.push({...base,id:`${a.id}:visual:${i}`,kind:'visual',text:h.note,seconds:h.seconds,image:h.image_url,embed:true});});
-    a.transcript.forEach((s,i)=>splitWords(s.text).forEach((text,j)=>docs.push({...base,id:`${a.id}:speech:${i}:${j}`,kind:'speech',text,seconds:s.start,end:s.end,stream:s.stream,image:a.poster_url || a.highlights[0]?.image_url || '',embed:true})));
+    const speech=Array.isArray(a.combined_transcript)?a.combined_transcript:a.transcript;
+    speech.forEach((s,i)=>splitWords(s.text).forEach((text,j)=>docs.push({...base,id:`${a.id}:speech:${i}:${j}`,kind:'speech',text,seconds:s.start,end:s.end,stream:s.stream,image:a.poster_url || a.highlights[0]?.image_url || '',embed:true})));
   }
   return docs;
 }

@@ -219,6 +219,80 @@ class DuplicateSafety(unittest.TestCase):
     def deletion(self):
         return dict(action='delete', project='project', plan=dup.review(self.project)['plan'])
 
+    def audio_fixture(self, original, copied):
+        for video,key,choices in ((self.src,'mic-copy',copied),(self.keep,'mic',original)):
+            camera=self.paths[str(video.relative_to(self.project))]
+            camera.update(duration=30,timecode_audio=dict(kind='ltc',clock=10,rate=25),audio_overrides=choices)
+            path=video.with_name('TX1.wav')
+            path.write_bytes(b'WAV payload')
+            self.paths[str(path.relative_to(self.project))]=dict(asset_id=key,aliases=[],status='pending',
+                sha256=_sha(path),stat=_stat(path),duration=30,profile_id='test',
+                timecode_audio=dict(kind='wave',clock=12,rate=25),
+                retired_ids=['older-mic'] if key=='mic-copy' else [])
+        atomic_json(self.notes/'state.json',dict(paths=self.paths))
+        _catalog(self.notes,self.identity,self.paths)
+
+    def audio_links(self):
+        assets=json.loads((self.notes/'catalog.json').read_text())['assets']
+        return [(a['id'],link['asset_id'],link['offset_seconds'],link.get('manual',False))
+                for a in assets for link in a.get('synced_audio',[])]
+
+    def test_copy_unlink_wins_and_reset_clears_all_aliases(self):
+        from types import SimpleNamespace
+        from threading import Event
+        from ditnotes.audio_edits import edit_audio
+        self.audio_fixture({'older-mic':None},{'mic':4})
+        self.assertEqual(self.audio_links(),[])
+        server=SimpleNamespace(project=self.project,
+            catalog=SimpleNamespace(read=lambda:json.loads((self.notes/'catalog.json').read_text())),
+            metadata=SimpleNamespace(changed=Event(),store=lambda c:ProjectStore(self.db,'project')))
+        edit_audio(server,dict(action='reset',video_id='copy',audio_id='mic-copy'))
+        self.assertEqual(self.audio_links(),[('keeper','mic',2,False)])
+        self.assertEqual(dup.change(self.project,self.deletion()),2)
+        self.assertEqual(self.audio_links(),[('keeper','mic',2,False)])
+
+    def test_copy_decisions_and_conflict_history_survive_catalog_interruption(self):
+        self.audio_fixture({'mic-copy':-3},{'mic':None,'annex::other':5})
+        self.assertEqual(self.audio_links(),[('keeper','mic',-3,True)])
+        with patch.object(dup,'_catalog',side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            dup.change(self.project,self.deletion())
+        with _lock(self.notes):
+            dup.recover_locked(self.project)
+            dup.recover_locked(self.project)
+        self.assertEqual(self.audio_links(),[('keeper','mic',-3,True)])
+        state=json.loads((self.notes/'state.json').read_text())['paths']
+        self.assertEqual(state[str(self.keep.relative_to(self.project))]['audio_overrides'],{'mic':-3,'annex::other':5})
+        self.assertEqual(state[str(self.keep.with_name('TX1.wav').relative_to(self.project))]['retired_ids'],
+                         ['mic-copy','older-mic'])
+        with ProjectStore(self.db,'project') as store:
+            history=store.db.execute("SELECT payload FROM audit WHERE operation='audio_sync_cleanup'").fetchall()
+            self.assertEqual(len(history),1)
+            self.assertEqual(json.loads(history[0][0])['choices']['copy'],{'mic':None,'annex::other':5})
+
+    def test_saved_cleanup_audit_is_idempotent_after_interruption(self):
+        self.audio_fixture({'mic':None},{'mic':3.25})
+        journal=self.folder/'cleanup.json'
+        real_unlink=Path.unlink
+        def interrupted(path, *args, **kwargs):
+            if path==journal:
+                raise KeyboardInterrupt
+            return real_unlink(path,*args,**kwargs)
+        with patch.object(Path,'unlink',interrupted), self.assertRaises(KeyboardInterrupt):
+            dup.change(self.project,self.deletion())
+        self.assertTrue(journal.exists())
+        with _lock(self.notes):
+            dup.recover_locked(self.project)
+        self.assertEqual(self.audio_links(),[])
+        with ProjectStore(self.db,'project') as store:
+            rows=store.db.execute("SELECT count(*) FROM audit WHERE operation='audio_sync_cleanup'")
+            self.assertEqual(rows.fetchone()[0],1)
+
+    def test_only_camera_copy_has_offset(self):
+        self.audio_fixture({},{'older-mic':3.25})
+        self.assertEqual(self.audio_links(),[('keeper','mic',3.25,True)])
+        self.assertEqual(dup.change(self.project,self.deletion()),2)
+        self.assertEqual(self.audio_links(),[('keeper','mic',3.25,True)])
+
     def test_delete_only_recopy_and_preserve_metadata(self):
         request = self.deletion()
         self.assertEqual(dup.change(self.project, request), 1)

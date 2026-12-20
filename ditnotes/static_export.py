@@ -34,17 +34,25 @@ def _copy(source,target):
 
 def _listening_copy(tool_root,source,target,info,duration):
  """Render the staged media once. Static sites have no local streaming server."""
- from .clean_playback import _audio
+ from .clean_playback import _audio,_encode,_probe
  audio=_audio(info)
  bundled=tool_root/'tools/ffmpeg/bin/ffmpeg'
  ffmpeg=str(bundled) if bundled.is_file() else shutil.which('ffmpeg')
- if not ffmpeg:raise ValueError('Open the Field Lab installation with FFmpeg to export timecoded video.')
- codec=['-c:v','h264_videotoolbox','-allow_sw','1'] if sys.platform=='darwin' else ['-c:v','libx264','-preset','veryfast']
+ ffprobe=bundled.with_name('ffprobe') if bundled.is_file() else shutil.which('ffprobe')
+ if not ffmpeg or not ffprobe:raise ValueError('Open the Field Lab installation with FFmpeg to export timecoded media.')
+ container='wav' if source.suffix.lower() in ('.wav','.wave') else 'mov'
+ with source.open('rb') as handle:
+  _,video=_probe(handle,container,ffprobe)
+ if container=='wav':
+  codec=['-vn']
+ elif video.get('codec_name')=='h264' and video.get('pix_fmt')=='yuv420p':
+  codec=['-map','0:v:0','-c:v','copy']
+ else:
+  codec=['-map','0:v:0',*_encode(video,sys.platform=='darwin')]
  target.parent.mkdir(parents=True,exist_ok=True)
- subprocess.run([ffmpeg,'-nostdin','-n','-v','error','-xerror','-threads','3','-f','mov','-i',str(source),
-    '-map','0:v:0',*audio,'-map_metadata','-1','-map_chapters','-1','-write_tmcd','0',
-    '-vf',"scale=w='min(1280,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
-    *codec,'-pix_fmt','yuv420p','-b:v','3M','-c:a','aac','-b:a','128k','-movflags','+faststart',str(target)],
+ subprocess.run([ffmpeg,'-nostdin','-n','-v','error','-xerror','-threads','3','-f',container,'-i',str(source),
+    *codec,*audio,'-map_metadata','-1','-map_chapters','-1','-write_tmcd','0',
+    '-c:a','aac','-b:a','256k','-movflags','+faststart',str(target)],
     check=True,timeout=max(120,8*float(duration or 0)))
  if not target.stat().st_size:raise ValueError('Timecode preview was empty. Check the video and try again.')
 
@@ -118,12 +126,20 @@ def export(project,output,*,tool_root,ui_dist):
    if a['kind']=='video':
     links=_sync_links(a,waves)
     if links:keep['synced_audio']=links
-    info=a.get('timecode_audio') or {}
-    if info.get('ltc_channels'):
-     preview=Path('media/previews')/(a['id']+'.mp4')
+    published={a['id'],*(link['asset_id'] for link in links)}
+    for key in ('synced_transcript','combined_transcript'):
+     if key in a:
+      keep[key]=[{k:r[k] for k in ('start','end','text','id','source','sourceId') if k in r}
+                 for r in a[key] if r.get('sourceId',a['id']) in published]
+   info=a.get('timecode_audio') or {}
+   if info.get('ltc_channels'):
+    has_audio=any(row.get('listen_channels') for row in info.get('audio_streams',[info]))
+    if a['kind']=='video' or has_audio:
+     preview=Path('media/previews')/(a['id']+('.mp4' if a['kind']=='video' else '.m4a'))
      _listening_copy(tool_root,stage/dest,stage/preview,info,a.get('duration'))
-     keep.update(preview_url='/'+preview.as_posix(),timecode_audio={'ltc_channels':info['ltc_channels']})
+     keep['preview_url']='/'+preview.as_posix()
      entry.update(preview_path=preview.as_posix(),preview_bytes=(stage/preview).stat().st_size)
+    keep['timecode_audio']={'ltc_channels':info['ltc_channels'],'has_clean_audio':has_audio}
    manifest.append(entry)
   people=[]
   for p in review['people']:

@@ -1,16 +1,16 @@
 // Link both directions from the same overlap. Only the video stores the relationship.
 export function relatedAudio(selected, assets, locations) {
   if (!selected) return [];
-  const volume = assets.filter(a => a.primary_id === selected.primary_id);
-  const local = new Map(volume.map(a => [a.original_asset_id || a.id, a]));
+  const volume = assets;
+  const local = new Map(volume.map(a => [JSON.stringify([a.primary_id,a.original_asset_id || a.id]), a]));
   const ids = new Map(volume.map(a => [a.id, a]));
   const resolve = id => ids.get(locations.resolve(id));
   const links = new Map();
   for (const video of volume) {
     const camera = resolve(video.id);
-    if (video.kind !== 'video' || (selected.kind === 'video' && camera !== selected)) continue;
+    if (!camera || video.kind !== 'video' || (selected.kind === 'video' && camera !== selected)) continue;
     for (const link of video.synced_audio || []) {
-      const audio = resolve((ids.get(link.asset_id) || local.get(link.asset_id))?.id);
+      const audio = resolve((ids.get(link.asset_id) || local.get(JSON.stringify([video.primary_id,link.asset_id])))?.id);
       if (audio?.kind !== 'audio' || (selected.kind === 'audio' && audio !== selected)) continue;
       const {start,end,offset_seconds:offset} = link;
       if (![start,end,offset].every(Number.isFinite) || end <= start) continue;
@@ -22,7 +22,7 @@ export function relatedAudio(selected, assets, locations) {
       // selected timeline time = linked timeline time + shift
       const shift = reverse ? -offset : offset;
       const key = JSON.stringify([target.id,start,end,offset]);
-      links.set(key,{key,target,label,from,to,shift});
+      links.set(key,{key,target,label,from,to,shift,manual:!!link.manual,reason:link.reason,alignment:link.alignment,brief:!!link.brief_overlap});
     }
   }
   // A transmitter can roll several files during a long take.
@@ -56,10 +56,59 @@ export function transcriptRows(asset, links) {
   return rows.sort((a,b)=>a.start-b.start);
 }
 
+export function sourceRows(asset,links,source){
+  if(!source && links.length && asset?.kind==='video' && Array.isArray(asset.combined_transcript))
+    return asset.combined_transcript;
+  const rows=source&&Array.isArray(asset.synced_transcript)?asset.synced_transcript:transcriptRows(asset,links);
+  return source?rows.filter(row=>row.sourceId===source.id):rows;
+}
+
+export function hasCleanAudio(asset) {
+  const info=asset?.timecode_audio;
+  if(!info?.ltc_channels?.length)return true;
+  if(typeof info.has_clean_audio==='boolean')return info.has_clean_audio;
+  return (info.audio_streams?.length?info.audio_streams:[info]).some(s=>s.listen_channels?.length);
+}
+
+export function matchMessage(asset){
+  if(asset.audio_check_pending)return '';
+  switch(asset.audio_match_reason){
+    case 'no_same_day': return 'No timecoded WAV found for this recording day.';
+    case 'no_overlap': return 'The WAV recordings from this day don’t overlap this video.';
+    case 'clock_conflict': return 'The recorded clocks disagree. You can link the recordings by hand.';
+    case 'rate_mismatch': return 'The video and mic use different timecode rates.';
+    case 'excluded': return 'Automatic sync is off for an unlinked WAV.';
+    case 'no_clock': return asset.timecode_audio?'Recording date or timecode unavailable.':'';
+    default: return asset.timecode_audio?.explanation || (asset.timecode_audio?'Timecode found. No overlapping recording linked yet.':'');
+  }
+}
+
 export function transcriptMessage(asset) {
   if (asset.status==='pending' || asset.transcript_state==='pending') return 'Waiting for transcription';
   if (asset.status==='error' || asset.status==='failed' || asset.transcript_state==='failed') return 'Transcription incomplete. Check AI Progress.';
   if (asset.transcript_state==='no_speech') return 'No speech detected';
   if (asset.transcript_state==='no_audio') return 'No audio track';
   return 'No transcript available';
+}
+
+export function emptyTranscript(asset,source,hasMics) {
+  if(source?.transcript?.length)return 'No speech in this part of the recording';
+  if(hasMics&&!source)return 'No transcript for this take yet';
+  return transcriptMessage(source||asset);
+}
+
+export function suggestedOffset(link){
+  const correction=link?.alignment?.correction_seconds;
+  // The published shift already includes any automatic waveform adjustment.
+  if(link?.alignment?.applied||!Number.isFinite(correction)||correction===0)return null;
+  return +(link.shift+correction).toFixed(6);
+}
+
+export function alignmentLabel(alignment){
+  if(alignment?.applied)return 'Aligned automatically by sound';
+  if(alignment?.status==='confirmed')return 'Sound matches';
+  if(alignment?.status==='drift')return 'Timing changes during take';
+  if(alignment?.status==='offset'&&Number.isFinite(alignment.correction_seconds))
+    return 'Sound differs by '+Math.round(Math.abs(alignment.correction_seconds)*1000)+' ms';
+  return '';
 }

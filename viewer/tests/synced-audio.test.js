@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {normalizeCatalog} from '../src/data.js';
+import {normalizeCatalog,buildDocuments} from '../src/data.js';
 import {clipLocations} from '../src/clip-locations.js';
 import {relatedAudio,transcriptRows,correspondingTime,transcriptMessage} from '../src/synced-audio.js';
 
@@ -37,8 +37,62 @@ test('WAV keeps its own transcript and links back to all same-volume takes',()=>
 });
 test('incomplete or invalid references never create broken links',()=>{
  const {assets,related}=fixture();
- assets[0].synced_audio=[{asset_id:'q:tx1',offset_seconds:1,start:1,end:3},{asset_id:'tx1',offset_seconds:null,start:0,end:3}];
+ assets[0].synced_audio=[{asset_id:'missing:tx1',offset_seconds:1,start:1,end:3},{asset_id:'tx1',offset_seconds:null,start:0,end:3}];
  assert.deepEqual(related(assets[0]),[]);
  assert.equal(transcriptMessage({transcript_state:'no_speech'}),'No speech detected');
  assert.equal(transcriptMessage({status:'pending'}),'Waiting for transcription');
+});
+import {sourceRows,hasCleanAudio,matchMessage,emptyTranscript,alignmentLabel,suggestedOffset} from '../src/synced-audio.js';
+test('only explicitly scoped references connect recordings across primaries',()=>{
+ const {assets,related}=fixture();
+ assets[0].synced_audio=[{asset_id:'q:tx1',offset_seconds:1,start:1,end:3,manual:true}];
+ assert.equal(related(assets[0])[0].target.id,'q:tx1');
+ assert.equal(related(assets[5])[0].target.id,'p:cam');
+ assert.equal(related(assets[5])[0].manual,true);
+});
+test('combined transcript preserves a single utterance, isolated tracks keep overlapping voices',()=>{
+ const {assets,related}=fixture(),camera=assets[0],links=related(camera);
+ camera.combined_transcript=[{id:0,start:1,end:2,text:'hello',source:'TX01',sourceId:'p:tx1'}];
+ camera.synced_transcript=[...camera.combined_transcript,{id:1,start:1,end:2,text:'hello',source:'TX02',sourceId:'p:tx2'}];
+ assert.equal(sourceRows(camera,links,null).length,1);
+ assert.equal(sourceRows(camera,links,assets[2])[0].source,'TX02');
+});
+test('LTC-only WAV has no playable channel',()=>{
+ assert.equal(hasCleanAudio({timecode_audio:{ltc_channels:[0],listen_channels:[]}}),false);
+ assert.equal(hasCleanAudio({timecode_audio:{ltc_channels:[0],listen_channels:[1]}}),true);
+ assert.equal(hasCleanAudio({timecode_audio:{ltc_channels:[1],has_clean_audio:true}}),true);
+ assert.equal(hasCleanAudio({timecode_audio:{ltc_channels:[1],has_clean_audio:false}}),false);
+ assert.equal(hasCleanAudio({}),true);
+});
+
+test('matching status distinguishes reasons without warnings on ordinary clips',()=>{
+ assert.equal(matchMessage({audio_match_reason:'no_clock'}),'');
+ assert.match(matchMessage({audio_match_reason:'no_overlap'}),/overlap/);
+ assert.match(matchMessage({audio_match_reason:'rate_mismatch'}),/rates/);
+ assert.match(matchMessage({audio_match_reason:'excluded'}),/unlinked/);
+});
+
+test('empty transcript is readable with no microphones or after unlinking the last WAV',()=>{
+ const camera={transcript_state:'no_speech',kind:'video',transcript:[]};
+ assert.equal(emptyTranscript(camera,false,false),'No speech detected');
+ assert.equal(emptyTranscript(camera,undefined,true),'No transcript for this take yet');
+ assert.equal(emptyTranscript(camera,{transcript:[{}]},true),'No speech in this part of the recording');
+});
+
+test('automatic waveform corrections use published timing once in both directions',()=>{
+ const {assets,related}=fixture(),camera=assets[0];
+ const alignment={status:'offset',correction_seconds:0.07,applied:true};
+ camera.synced_audio=[{asset_id:assets[1].id,offset_seconds:-9.93,clock_offset_seconds:-10,start:0,end:24,alignment}];
+ const [link]=related(camera);
+ assert.equal(correspondingTime(link,1),10.93);
+ assert.equal(correspondingTime(related(assets[1]).find(r=>r.target===camera),10.93),1);
+ assert.equal(suggestedOffset(link),null);
+ assert.match(alignmentLabel(link.alignment),/Aligned automatically/);
+ assert.equal(suggestedOffset({shift:-10,alignment:{...alignment,applied:false}}),-9.93);
+});
+test('fallback search indexes the combined transcript on the corrected video timeline',()=>{
+ const {assets}=fixture(),camera=assets[0];
+ camera.combined_transcript=[{text:'mic and camera',start:1.07,end:2.07}];
+ const rows=buildDocuments({assets}).filter(row=>row.kind==='speech'&&row.assetId===camera.id);
+ assert.deepEqual(rows.map(r=>[r.text,r.seconds]),[['mic and camera',1.07]]);
 });

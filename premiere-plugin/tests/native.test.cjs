@@ -101,6 +101,8 @@ function syncFixture({channels=10,tracks=channels,tone=[0],listen=[1]}={}) {
  project.createSequenceFromMedia=async(...args)=>{
   const sequence=await original(...args);
   const Item=sequence.audio[0].constructor;
+  Item.prototype.getSpeed=async function(){return this.speed??1;};
+  Item.prototype.isSpeedReversed=async function(){return !!this.reverse;};
   Item.prototype.createSetDisabledAction=function(value){return ()=>{this.disabled=value;};};
   Item.prototype.isDisabled=async function(){return !!this.disabled;};
   const track=items=>({getTrackItems:()=>items,async isMuted(){return !!this.muted;}});
@@ -112,7 +114,11 @@ function syncFixture({channels=10,tracks=channels,tone=[0],listen=[1]}={}) {
    const item=new Item(source,time.seconds);
    item.output=30;
    item.end=item.start+item.output;
-   sequence.tracks[index]=track([item]);
+   if(sequence.tracks[index]){
+    const items=sequence.tracks[index].getTrackItems();
+    assert.ok(items.every(old=>old.end<=item.start||old.start>=item.end),'overwrite would hit an existing edit');
+    items.push(item);
+   }else sequence.tracks[index]=track([item]);
   };
   return sequence;
  };
@@ -185,8 +191,11 @@ test('native host ignoring a timecode mute prevents synced-take acknowledgement'
   sequence.tracks[0].getTrackItems()[0].createSetDisabledAction=()=>()=>{};
   return sequence;
  };
- await assert.rejects(adapter.apply(e),/Synced Takes|timecode/i);
- assert.equal(project.saved,0);
+ const {status,readback}=await adapter.apply(e);
+ assert.equal(status,'saved');
+ assert.deepEqual(readback.synced_takes,[]);
+ assert.equal(readback.deferred_takes[0].id,e.synced_takes[0].id);
+ assert.equal(project.saved,1);
 });
 
 test('replay preserves a manually moved mic and refuses to confirm its old timing',async()=>{
@@ -197,8 +206,275 @@ test('replay preserves a manually moved mic and refuses to confirm its old timin
  const item=sequence.tracks[tx.track-1].getTrackItems()[0];
  item.start+=.5;
  const saves=project.saved;
- await assert.rejects(adapter.apply(e),/Synced Takes|edits/i);
+ assert.equal((await adapter.apply(e)).readback.deferred_takes[0].reason,'review');
  assert.equal(item.start,.5);
- assert.equal(project.saved,saves);
+ assert.equal(project.saved,saves+1);
  assert.equal((await project.getSequences()).length,1);
+});
+
+test('all ten native camera items survive sync including initially silent channels',async()=>{
+ const {adapter,e,project}=syncFixture();
+ const {readback:{synced_takes:[take]}}=await adapter.apply(e);
+ const [sequence]=await project.getSequences();
+ assert.equal(take.camera_tracks,10);
+ assert.deepEqual(take.disabled_tracks,[1]);
+ assert.deepEqual(take.mics.map(m=>m.track),[11,12,13,14]);
+ assert.deepEqual(take.mics.map(m=>m.source_end),[20.16,20.16,20.16,5.5]);
+ for(let i=0;i<10;i++){
+  const [item]=sequence.tracks[i].getTrackItems();
+  assert.equal(item.clip.path,e.assets[0].path);
+  assert.equal(await item.isDisabled(),i===0);
+ }
+});
+
+test('incomplete channel mapping leaves every camera item enabled',async()=>{
+ for(const settings of [{tracks:5},{tracks:1,channels:null,tone:[],listen:[]}]){
+  const {adapter,e,project}=syncFixture(settings);
+  const {readback:{synced_takes:[take]}}=await adapter.apply(e);
+  assert.equal(take.camera_muted,false);
+  assert.deepEqual(take.disabled_tracks,[]);
+  const [sequence]=await project.getSequences();
+  for(let i=0;i<settings.tracks;i++)assert.equal(await sequence.tracks[i].getTrackItems()[0].isDisabled(),false);
+ }
+});
+
+test('restarting after interrupted mic placement, trim or alignment reuses the unfinished timeline',async()=>{
+ for(const phase of ['place microphone','trim microphone to take','align microphone']){
+  const {adapter,e,project,ppro}=syncFixture();
+  const transact=project.executeTransaction;
+  let count=0;
+  project.executeTransaction=function(fn,label){
+   const success=transact(fn,label);
+   if(label.endsWith(phase)&&++count===2)throw Error('simulated interruption');
+   return success;
+  };
+  const interrupted=await adapter.apply(e);
+  assert.deepEqual(interrupted.readback.deferred_takes,[{id:e.synced_takes[0].id,reason:'assembly'}]);
+  assert.equal(project.saved,1);
+  project.executeTransaction=transact;
+  const [before]=await project.getSequences();
+  const replay=await nativeAdapter(ppro,{XMPMeta}).apply(e);
+  assert.equal(replay.status,'saved');
+  assert.equal(replay.readback.synced_takes[0].mics.length,4);
+  const after=await project.getSequences();
+  assert.equal(after.length,1);
+  assert.equal(after[0],before);
+ }
+});
+
+test('replay verifies each existing camera and mic even if tracks were removed or muted',async()=>{
+ for(const change of [
+  s=>s.tracks[0].getTrackItems().pop(),
+  s=>s.tracks[1].muted=true,
+  s=>s.tracks[9].getTrackItems()[0].start=.5,
+  s=>s.tracks[10].muted=true,
+  s=>s.tracks[13].getTrackItems()[0].output-=.5,
+  s=>s.tracks.pop()
+ ]){
+  const {adapter,e,project}=syncFixture();
+  await adapter.apply(e);
+  const [sequence]=await project.getSequences();
+  change(sequence);
+  const saves=project.saved;
+  assert.equal((await adapter.apply(e)).readback.deferred_takes[0].reason,'review');
+  assert.equal(project.saved,saves+1);
+ }
+});
+
+test('explicit re-request after an editor deletes the generated sequence creates a new take',async()=>{
+ const {adapter,e,project,all}=syncFixture();
+ await adapter.apply(e);
+ const [sequence]=await project.getSequences();
+ const bin=all.find(i=>i.name==='Synced Takes');
+ bin.items.splice(bin.items.indexOf(await sequence.getProjectItem()),1);
+ // Moving a take out of the bin keeps it in the project and must not recreate it.
+ const moved=await adapter.apply({...e,operation_id:'moved'});
+ assert.equal(moved.readback.synced_takes.length,1);
+ assert.equal(bin.items.length,0);
+ all.splice(all.indexOf(await sequence.getProjectItem()),1);
+ const next=await adapter.apply({...e,operation_id:'rebuild'});
+ assert.equal(next.status,'saved');
+ assert.equal(bin.items.length,1);
+ assert.notEqual(await bin.items[0].getSequence(),sequence);
+});
+
+test('one interrupted take leaves the next camera free to finish',async()=>{
+ const {adapter,e,project}=syncFixture();
+ e.assets.push({...e.assets[0],asset_id:'second',name:'b.mp4',path:'/test/media/b.mp4',transcript_json:null,markers:[],tags:[]});
+ e.synced_takes.push({...e.synced_takes[0],camera_id:'second',id:'a'.repeat(20)});
+ const create=project.createSequenceFromMedia;
+ project.createSequenceFromMedia=async(name,...args)=>{
+  if(name.startsWith('a · '))throw Error('First camera unavailable');
+  return create(name,...args);
+ };
+ const {status,readback}=await adapter.apply(e);
+ assert.equal(status,'saved');
+ assert.deepEqual(readback.deferred_takes,[{id:e.synced_takes[0].id,reason:'assembly'}]);
+ assert.deepEqual(readback.synced_takes.map(t=>t.id),[e.synced_takes[1].id]);
+ assert.equal(readback.assets.length,6);
+});
+
+async function lateMicFixture(){
+ const f=syncFixture();
+ f.early={...f.e,synced_takes:[{...f.e.synced_takes[0],id:'a'.repeat(20),mics:f.e.synced_takes[0].mics.slice(0,3)}]};
+ const early=await f.adapter.apply(f.early);
+ assert.equal(early.readback.synced_takes.length,1);
+ [f.sequence]=await f.project.getSequences();
+ return f;
+}
+
+test('late mic follows reordered camera cuts and gaps on a new track without changing prior tracks',async()=>{
+ const {adapter,e,project,sequence}=await lateMicFixture();
+ const first=sequence.video[0],second=new first.constructor(first.clip,4);
+ Object.assign(first,{start:0,end:2,input:5,output:7});
+ Object.assign(second,{start:4,end:7,input:1,output:4});
+ sequence.video.push(second);
+ const original=sequence.tracks.slice();
+ original[11].muted=true;
+ sequence.name='Editor assembly';
+ const {readback}=await adapter.apply(e);
+ const [take]=readback.synced_takes;
+ assert.equal(take.extended,true);
+ assert.equal(take.name,'Editor assembly');
+ assert.deepEqual(take.added,['TX04']);
+ assert.deepEqual(take.mics.map(m=>[m.track,m.start,m.end,m.source_start,m.source_end]),
+  [[14,0,2,2.5,4.5],[14,5.5,7,0,1.5]]);
+ assert.equal((await project.getSequences()).length,1);
+ assert.equal(sequence.tracks[11].muted,true);
+ original.forEach((old,i)=>assert.equal(sequence.tracks[i],old));
+ const replay=await adapter.apply(e);
+ assert.deepEqual(replay.readback.synced_takes,[take]);
+ assert.equal(sequence.tracks.length,14);
+});
+
+test('retimed camera edits stay intact and get a separate full take',async()=>{
+ const {adapter,e,project,sequence}=await lateMicFixture();
+ sequence.video[0].speed=2;
+ const result=await adapter.apply(e);
+ assert.equal(result.readback.synced_takes[0].extended,undefined);
+ assert.equal((await project.getSequences()).length,2);
+ assert.equal(sequence.tracks.length,13);
+ assert.equal(sequence.video[0].speed,2);
+});
+
+test('unverified channel order on a pre-existing master stays enabled',async()=>{
+ const {adapter,e,project}=syncFixture();
+ const {synced_takes,...plain}=e;
+ await adapter.apply(plain);
+ const [take]=(await adapter.apply(e)).readback.synced_takes;
+ assert.equal(take.camera_muted,false);
+ assert.equal(take.camera_mode,'combined');
+ const [sequence]=await project.getSequences();
+ assert.equal(await sequence.tracks[0].getTrackItems()[0].isDisabled(),false);
+});
+
+test('replay detects a five millisecond microphone source shift',async()=>{
+ const {adapter,e,sequence}=await lateMicFixture();
+ await adapter.apply(e);
+ sequence.tracks[13].getTrackItems()[0].input+=.005;
+ assert.equal((await adapter.apply(e)).readback.deferred_takes[0].reason,'review');
+});
+
+test('user-enabled camera LTC stays as edited and triggers a separate take for late mics',async()=>{
+ const {adapter,e,project,sequence}=await lateMicFixture();
+ const item=sequence.tracks[0].getTrackItems()[0];
+ item.disabled=false;
+ const [take]=(await adapter.apply(e)).readback.synced_takes;
+ assert.equal(take.extended,undefined);
+ assert.equal((await project.getSequences()).length,2);
+ assert.equal(item.disabled,false);
+ assert.equal(sequence.tracks.length,13);
+});
+
+test('an interrupted take extension resumes the same new track',async()=>{
+ const {adapter,e,project,sequence,ppro}=await lateMicFixture();
+ const transact=project.executeTransaction;
+ project.executeTransaction=function(fn,label){
+  const success=transact(fn,label);
+  if(label.endsWith('place microphone'))throw Error('simulated interruption');
+  return success;
+ };
+ const first=await adapter.apply(e);
+ assert.equal(first.readback.deferred_takes[0].reason,'assembly');
+ project.executeTransaction=transact;
+ const retry=await nativeAdapter(ppro,{XMPMeta}).apply(e);
+ assert.equal(retry.readback.synced_takes[0].extended,true);
+ assert.equal(sequence.tracks.length,14);
+ assert.equal((await project.getSequences()).length,1);
+});
+
+test('split rolls share only disjoint regions on the same recorder and folder',async()=>{
+ const {adapter,e,project}=syncFixture();
+ for(const [i,asset] of e.assets.slice(1).entries()){
+  const name='TX01_MIC001_20261020_20013'+i+'_orig.wav';
+  asset.name=name;
+  asset.path=(i===2?'/test/other/':'/test/mics/')+name;
+ }
+ const mics=e.synced_takes[0].mics;
+ Object.assign(mics[0],{start:0,end:3,offset_seconds:-2});
+ Object.assign(mics[1],{start:3,end:5,offset_seconds:3});
+ Object.assign(mics[2],{start:5,end:8,offset_seconds:5});
+ Object.assign(mics[3],{start:2,end:7,offset_seconds:2});
+ const [take]=(await adapter.apply(e)).readback.synced_takes;
+ assert.deepEqual(take.mics.map(m=>m.track),[11,11,12,13]);
+ const [sequence]=await project.getSequences();
+ assert.deepEqual(sequence.tracks[10].getTrackItems().map(i=>[i.start,i.end]),[[0,3],[3,5]]);
+ assert.deepEqual((await adapter.apply(e)).readback.synced_takes,[take]);
+});
+
+test('a revised waveform offset creates a corrected take and preserves the edited original, even with a late card',async()=>{
+ for(const late of [false,true]){
+  const {adapter,e,project}=syncFixture();
+  const first={...e,synced_takes:[{...e.synced_takes[0],id:'a'.repeat(20),
+    mics:e.synced_takes[0].mics.slice(0,late?3:4)}]};
+  await adapter.apply(first);
+  const [original]=await project.getSequences();
+  original.name='Editor mix';
+  original.tracks[11].muted=true;
+  const oldItem=original.tracks[10].getTrackItems()[0];
+  oldItem.start+=.2;
+  e.synced_takes[0].mics[0].offset_seconds=-12.081;
+  const updated=await adapter.apply({...e,operation_id:'waveform',revision:2});
+  const [take]=updated.readback.synced_takes;
+  assert.equal(take.id,e.synced_takes[0].id);
+  assert.equal(take.extended,undefined);
+  assert.equal(take.mics[0].source_start,12.081);
+  assert.equal((await project.getSequences()).length,2);
+  assert.equal(original.name,'Editor mix');
+  assert.equal(original.tracks[11].muted,true);
+  assert.equal(original.tracks.length,late?13:14);
+  assert.equal(oldItem.input,12.16);
+  assert.equal(oldItem.start,.2);
+  assert.deepEqual((await adapter.apply(e)).readback.synced_takes,[take]);
+  assert.equal((await project.getSequences()).length,2);
+ }
+});
+
+test('Premiere can floor the raw WAV to a frame before trimming, while final offsets stay sample-close',async()=>{
+ for(const floor of [.040,.060]){
+  const {adapter,e,project}=syncFixture();
+  const create=project.createSequenceFromMedia;
+  project.createSequenceFromMedia=async(...args)=>{
+   const seq=await create(...args),overwrite=seq.overwrite;
+   seq.overwrite=(source,time,index)=>{
+    overwrite(source,time,index);
+    const raw=seq.tracks[index].getTrackItems()[0];
+    raw.end-=floor;
+    raw.output-=floor;
+   };
+   return seq;
+  };
+  const {readback}=await adapter.apply(e);
+  if(floor>.045){
+   assert.equal(readback.deferred_takes.length,1);
+   assert.equal(readback.synced_takes.length,0);
+   continue;
+  }
+  const [take]=readback.synced_takes;
+  assert.deepEqual(take.mics.map(m=>m.source_start),[12.16,12.16,12.16,0]);
+  assert.deepEqual(take.mics.map(m=>m.source_end),[20.16,20.16,20.16,5.5]);
+  const [sequence]=await project.getSequences();
+  sequence.tracks[10].getTrackItems()[0].input+=.003;
+  assert.equal((await adapter.apply(e)).readback.deferred_takes[0].reason,'review');
+ }
 });

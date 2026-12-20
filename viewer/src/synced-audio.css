@@ -8,3 +8,9 @@
 .transcript-line .synced-source{font-weight:600;font-size:12px;color:#333}
 .synced-files>div{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr))}
 .synced-files small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sync-editor,.mic-playback,.sync-info{font-size:13px;color:#444;margin:8px 0}
+.sync-editor summary{cursor:pointer;width:fit-content;text-decoration:underline}
+.sync-editor fieldset{display:grid;gap:10px;padding:12px;border:1px solid #ddd;min-width:0}
+.sync-editor input,.sync-editor select,.sync-editor button,.mic-playback button{background:white;color:#222;padding:6px;border:1px solid #ccc;max-width:100%;margin:0 4px}
+.sync-editor input{width:120px}
+.sync-editor button:disabled{opacity:.5}

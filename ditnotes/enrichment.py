@@ -3,6 +3,7 @@ from pathlib import Path
 import copy,json,time,sqlite3,uuid,os,subprocess
 import numpy as np
 from .guards import ROOT
+from .transcript_health import routing_key
 from .models import MODELS,speaker_revision
 from .diarization import supported_turns
 from .project_store import ProjectStore
@@ -47,7 +48,8 @@ def register_voices(store,content,result):
         raw=diar.get('raw_turns',diar.get('turns',[]));diar['raw_turns']=copy.deepcopy(raw)
         diar['turns']=supported_turns(raw,track.get('sentences',[]),result['duration'])
         supported_locals={t['local_speaker'] for t in diar['turns']}
-        prefix=f'stream-{track["stream_index"]}:diar-{MODELS["diarization"]["revision"][:12]}:'
+        route=routing_key(track)
+        prefix=f'stream-{track["stream_index"]}:{route}diar-{MODELS["diarization"]["revision"][:12]}:'
         by_local={};overlaps={}
         for turn in diar.get('turns',[]):
             local=turn['local_speaker'];overlaps.setdefault(local,set())
@@ -62,12 +64,12 @@ def register_voices(store,content,result):
             windows=local['enrollment_windows'][:1]
             for window in windows:
                 row=store.assign_speaker(content,key,window['start'],window['end'],local['embedding'],local['model_revision'],local['quality'],
-                        quality_components=local['quality_components'],auto_assign=features()['automatic_voice_grouping'],exclude_person_ids=excluded,overlap_group=f'audio-stream-{track["stream_index"]}',calibration_id=None,
+                        quality_components=local['quality_components'],auto_assign=features()['automatic_voice_grouping'],exclude_person_ids=excluded,overlap_group=f'audio-stream-{track["stream_index"]}{route}',calibration_id=None,
                         match_threshold=.82,margin=.08)
                 by_local[local['local_speaker']]=row['person_id'];assignments.append(row)
         for turn in diar.get('turns',[]):
             key=prefix+turn['local_speaker']
-            row=store.record_turn(content,key,turn['start'],turn['end'],model_revision=diar.get('speaker_model_revision',speaker_revision()),overlap=turn['overlap'],overlap_group=f'audio-stream-{track["stream_index"]}')
+            row=store.record_turn(content,key,turn['start'],turn['end'],model_revision=diar.get('speaker_model_revision',speaker_revision()),overlap=turn['overlap'],overlap_group=f'audio-stream-{track["stream_index"]}{route}')
             by_local.setdefault(turn['local_speaker'],row['person_id'])
         for token in diar.get('token_speakers',[]):
             token['person_id']=by_local.get(token.get('local_speaker'))

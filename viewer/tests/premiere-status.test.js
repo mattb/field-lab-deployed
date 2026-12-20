@@ -17,3 +17,18 @@ test('a blocked first import takes priority over background retry',()=>{
  const d=premiereStatus({paired:true,state:'error',pending:[{status:'error'}],journal:{error:'unable to open database file'}},'');
  assert.equal(d.next,'Open for steps to retry');
 });
+
+test('an isolated take failure leaves other Premiere saves visible',()=>{
+ const s={paired:true,state:'saved',last_saved_at:100,deferred_takes:[{id:'a'}]};
+ assert.deepEqual(premiereStatus(s,''),{title:'Premiere',next:'1 synced take to retry',attention:true,savedAt:100});
+ assert.equal(premiereStatus({...s,state:'queued',pending:[{}]},'').title,'1 pending for Premiere');
+});
+test('pending Osmo copies stay visible after a save, with one count including retries',()=>{
+ const s={paired:true,state:'saved',pending:[],last_saved_at:10};
+ const status=osmo=>premiereStatus({...s,journal:{osmo}},'');
+ assert.equal(status({pending:0}).next,'');
+ assert.equal(status({pending:1,rendering:true}).next,'1 Osmo editing copy left');
+ assert.equal(status({pending:3,failed:1}).next,'Retrying Osmo previews');
+ assert.equal(status({pending:3,failed:1,low_space:true}).next,'Osmo needs more space');
+ assert.equal(premiereStatus({...s,state:'error',journal:{osmo:{pending:1}}},'').next,'Open for steps to retry');
+});

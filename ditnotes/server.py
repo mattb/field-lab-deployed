@@ -216,7 +216,9 @@ class _ProjectServer(ThreadingHTTPServer):
                 def tick(worker):
                     library.require_profile(primary)
                     return super().tick()
-            self.premiere_worker=VerifiedPremiereWorker(self.project,self.catalog.inventory).start()
+            from .premiere_audio import inventory_provider
+            provider = inventory_provider(self.catalog.inventory, library, primary)
+            self.premiere_worker=VerifiedPremiereWorker(self.project, provider).start()
         else:
             self.metadata=MetadataAPI(self)
             if self.check_project:
@@ -232,6 +234,7 @@ class _ProjectServer(ThreadingHTTPServer):
         self.chat_init_lock=threading.Lock()
         self.backup_action_lock=threading.Lock();self.backup_status_lock=threading.Lock()
         self.backup_csrf=secrets.token_urlsafe(32)
+        self.diagnostics.start_history(self.tool_root/'runtime')
         self.backup_status={'running':False,'status':'idle','message':'','error':None,'primary_id':None,'set_label':None}
 
     def resolve_image(self,url):
@@ -253,6 +256,7 @@ class _ProjectServer(ThreadingHTTPServer):
         if hasattr(self,'chat'):self.chat.close()
         if hasattr(self,'metadata'):self.metadata.close()
         if hasattr(self,'search_backend'):self.search_backend.close()
+        self.diagnostics.close()
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -309,6 +313,8 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._check_project():return
         if getattr(self.server,'shoot_library',None) and urlsplit(self.path).path=='/api/shoot/backup':
             self._backup_request();return
+        if urlsplit(self.path).path=='/api/synced-audio':
+            handle_post(self);return
         if self._primary_request(False,post=True):return
         if getattr(self.server,'shoot_library',None) and urlsplit(self.path).path!='/api/search-models':
             self._json({'error':'Choose a primary volume before changing project metadata'},False,409);return
@@ -345,7 +351,7 @@ class _Handler(BaseHTTPRequestHandler):
         if library and path.startswith('/api/shoot/'):
             library.schedule_refresh()
             registry = library.registry()
-            signature = [registry.get('revision')]
+            signature = [registry.get('revision'), library.cross_audio_revision]
             for pid in registry['profiles']:
                 pointer = library._root(pid) / 'current.json'
                 signature.append((pid, library.available(pid), pointer.stat().st_mtime_ns if pointer.exists() else None))

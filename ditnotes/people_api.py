@@ -1,9 +1,10 @@
 """Compact unified People review projection from the shared durable registry."""
 import json
+from .transcript_health import active_speaker, voice_routes
 
 def review_people(store,catalog):
  store.ensure_unified_people()
- known={a.get('content_id') or a['id'] for a in catalog.get('assets',[])}
+ known={(a.get('content_id') or a['id']):voice_routes(a) for a in catalog.get('assets',[])}
  people=store.unified_people();by_id={p['id']:p for p in people};assignment={}
  for person in people:
   person.update(face_samples=[],voice_samples=[],appearances=[])
@@ -17,8 +18,8 @@ def review_people(store,catalog):
   a=appearances.setdefault((pid,r['content_id']),{'content_id':r['content_id'],'visible':False,'heard':False,'seconds':r['seconds']})
   a['visible']=True;a['seconds']=min(a['seconds'],r['seconds'])
   faces.append(dict(sample,face_id=face))
- for r in store.db.execute('SELECT id,content_id,start,end,person_id FROM observations ORDER BY quality DESC,end-start DESC,id'):
-  if r['content_id'] not in known:continue
+ for r in store.db.execute('SELECT id,content_id,start,end,person_id,local_speaker FROM observations ORDER BY quality DESC,end-start DESC,id'):
+  if r['content_id'] not in known or not active_speaker(known[r['content_id']],r['local_speaker']):continue
   voice=roots['voice',r['person_id']];pid=assignment['voice',voice];p=by_id[pid]
   sample=dict(observation_id=r['id'],content_id=r['content_id'],start=r['start'],end=min(r['end'],r['start']+8),full_end=r['end'],evidence_id=voice)
   if len([x for x in p['voice_samples'] if x['evidence_id']==voice])<3:p['voice_samples'].append(sample)

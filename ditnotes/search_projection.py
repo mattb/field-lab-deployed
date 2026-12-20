@@ -72,7 +72,8 @@ def project_documents(catalog,store):
     for asset in catalog.get('assets',[]):
         asset_id=str(asset['id']);content=asset.get('content_id') or asset_id
         tags=tags_by_content.get(content,[])
-        observations=store.observations(content)
+        from .transcript_health import current_voices
+        observations=current_voices(asset, store.observations(content))
         faces=store.face_observations(content)
         def face_fields(selected):
             ids=sorted({f['face_id'] for f in selected});linked=sorted({link['person_id'] for f in ids for link in face_entities.get(f,{}).get('voice_links',([face_entities[f]['voice_link']] if face_entities.get(f,{}).get('voice_link') else []))})
@@ -110,7 +111,7 @@ def project_documents(catalog,store):
             person=unified_by_id[pid]
             if person.get('notes'):
                 docs.append(dict(visible(base(all_people=True),faces),id=f'{asset_id}:person-note:{pid}',kind='operator',text=person['notes'],seconds=0,image=poster,embed=True,source='operator_person_note',subjectId=pid))
-        transcript=asset.get('transcript',[])
+        transcript=asset.get('combined_transcript', asset.get('transcript',[]))
         if not isinstance(transcript,list):transcript=transcript.get('sentences',[])
         for i,passage in enumerate(_transcript_passages(transcript)):
             start,end=passage['start'],passage['end']

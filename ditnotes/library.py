@@ -15,7 +15,9 @@ import math
 import subprocess
 
 from .scratch import scratch_directory
-from .audio_timecode import audio_profile, link_audio, probe_evidence, VERSION as AUDIO_VERSION, EXTENSIONS as CLOCK_MEDIA
+from .transcript_health import routing_key, valid_transcripts
+from .osmo import source_profile
+from .audio_timecode import link_audio, probe_evidence, clock_current, set_clock, EXTENSIONS as CLOCK_MEDIA
 
 NOTES='_DIT_NOTES'
 MEDIA_EXTENSIONS={'.osv','.mp4','.mov','.m4v','.mxf','.mts','.m2ts','.mkv','.avi','.webm','.3gp','.wav','.wave','.flac','.aif','.aiff','.mp3','.m4a','.ogg','.opus','.aac','.caf','.wma','.mka'}
@@ -148,10 +150,10 @@ def _valid_object(folder,sha,profile):
             if any((folder/Path(*path.parts[:i])).is_symlink() for i in range(1,len(path.parts)+1)):return False
             if not target.is_file() or target.stat().st_size!=spec['size'] or _sha(target)!=spec['sha256']:return False
         result=_read(folder/'result.json',{})
-        if result.get('status')!='complete':return False
+        if result.get('status')!='complete' or not valid_transcripts(result):return False
         referenced=[h['frame'] for h in result.get('highlights',[])]+[t[key] for t in result.get('tracks',[]) for key in ['json','text_file','srt'] if key in t]
         return all(p in manifest for p in referenced)
-    except (ValueError,KeyError,OSError,TypeError,AttributeError):return False
+    except (ValueError,KeyError,OSError,TypeError,AttributeError,OverflowError):return False
 
 
 def _seal(folder,sha,profile,relative,record):
@@ -210,8 +212,10 @@ def _catalog(notes, identity, records, *, changed=None):
     catalog={'schema_version':1,'inventory_revision':uuid.uuid4().hex,'project':dict(identity,updated_at=datetime.now(timezone.utc).isoformat()),
              'assets':[asset(rel, r) for rel, r in sorted(records.items())]}
     from .duplicates import rank_copies
-    link_audio(catalog['assets'], records)
     rank_copies(catalog['assets'], identity.get('transfer_times', {}))
+    link_audio(catalog['assets'], records)
+    from .combined_transcript import add_combined_transcripts
+    add_combined_transcripts(catalog['assets'], notes, changed=changed)
     _save(notes/'catalog.json',catalog)
     return catalog
 
@@ -239,7 +243,7 @@ def _inventory_record(path, project, history, profile, moved, project_id):
     # macOS can assign the same mounted filesystem another device number.
     if old and all((old.get('stat') or {}).get(key) == stat[key]
                    for key in ('inode', 'size', 'mtime_ns', 'ctime_ns')):
-        profile = audio_profile(profile,old.get('timecode_audio'))
+        profile = source_profile(profile,old.get('timecode_audio'),path)
         record = dict(old, stat=stat)
         if old.get('profile_id') != profile or old.get('status') != 'ready':
             record.update(profile_id=profile, status='pending', error=None)
@@ -258,7 +262,7 @@ def _inventory_record(path, project, history, profile, moved, project_id):
                     and all(previous_stat[key] == stat[key] for key in ('size', 'mtime_ns')))
         if same:
             aliases = sorted(set(candidate.get('aliases', []) + [previous]))
-            return dict(candidate, stat=stat, aliases=aliases, profile_id=audio_profile(profile,candidate.get('timecode_audio')),
+            return dict(candidate, stat=stat, aliases=aliases, profile_id=source_profile(profile,candidate.get('timecode_audio'),path),
                         status='pending', error=None)
     # Before the first content hash there is no recovery manifest. Reconstruct
     # the same ID after loss of state.json, even on a different device number.
@@ -329,7 +333,7 @@ def _reconcile_locked(project, notes, identity, state, profile, scopes, *,
             sha = record.get('sha256')
             if not sha:
                 continue
-            recipe = audio_profile(profile,record.get('timecode_audio'))
+            recipe = source_profile(profile,record.get('timecode_audio'),relative)
             key = (sha, recipe)
             target = notes/'.objects'/sha/recipe
             if key not in checked:
@@ -431,9 +435,11 @@ def publish_durations(project, measured):
                 if _safe_source(project/relative, project) and _stat(project/relative) == stat:
                     if duration and math.isfinite(duration) and duration > 0:
                         record['duration'] = duration
-                    if routing and record.get('clock_version') != AUDIO_VERSION:
-                        record.update(timecode_audio=routing[0], clock_version=AUDIO_VERSION)
-                        repair |= bool(routing[0].get('ltc_channels') and record.get('status')=='ready')
+                    if routing and not clock_current(record):
+                        old = record.get('timecode_audio') or {}
+                        set_clock(record, routing[0])
+                        # A late probe can also change routing during active analysis.
+                        repair |= source_profile('', old, relative) != source_profile('', routing[0], relative)
                     changed = True
         if changed:
             _save(notes/'state.json', state)
@@ -476,7 +482,7 @@ def _asset(relative,record,notes):
                           for t in result.get('tracks',[]) for s in t.get('sentences',[])]
     asset['transcript_state']='ready' if any(s['text'] for s in asset['transcript']) else 'no_speech' if result.get('tracks') else 'no_audio'
     asset['transcript'].sort(key=lambda item:(item['start'],item['stream']))
-    asset['tracks']=[{'stream':t['stream_index'],'channels':t.get('channels'),'channel_layout':t.get('channel_layout'),
+    asset['tracks']=[{'stream':t['stream_index'],'voice_route':routing_key(t),'channels':t.get('channels'),'channel_layout':t.get('channel_layout'),
                       'json_url':prefix+quote(t['json'],safe='/'),'text_url':prefix+quote(t['text_file'],safe='/'),
                       'srt_url':prefix+quote(t['srt'],safe='/')} for t in result.get('tracks',[])]
     asset['duration']=result.get('duration') or record.get('duration',0)
@@ -536,8 +542,19 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
                     raise RuntimeError('Clip changed during processing. Refresh the Library.')
                 if latest.get('duration') and not record.get('duration'):
                     record['duration'] = latest['duration']
-                if latest.get('clock_version') == AUDIO_VERSION and record.get('clock_version') != AUDIO_VERSION:
-                    record.update(timecode_audio=latest.get('timecode_audio'), clock_version=AUDIO_VERSION)
+                for key in ('audio_overrides','audio_alignment'):
+                    if key in latest:
+                        record[key] = latest[key]
+                    else:
+                        record.pop(key, None)
+                # An explicit deeper scan may have replaced a completed negative
+                # probe while this job was hashing or analyzing. The newer on-disk
+                # route wins. Never bless an object made with the old channels.
+                if clock_current(latest):
+                    set_clock(record, latest.get('timecode_audio'))
+                    current = source_profile(base_profile, record.get('timecode_audio'), relative)
+                    if current != record.get('profile_id') and record['status'] == 'ready':
+                        record['status'] = 'pending'
                 if failure:
                     state.setdefault('failures', []).append(failure)
                 state['paths'][relative] = record
@@ -559,11 +576,11 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
                 try:
                     if not _safe_source(path, project) or _stat(path) != before:
                         raise RuntimeError('Clip changed after discovery. Recheck the transfer.')
-                    if path.suffix.lower() in CLOCK_MEDIA and record.get('clock_version') != AUDIO_VERSION:
+                    if path.suffix.lower() in CLOCK_MEDIA and not clock_current(record):
                         routing = probe_evidence(path)
                         if routing is not None:
-                            record.update(timecode_audio=routing,clock_version=AUDIO_VERSION)
-                    profile = audio_profile(base_profile,record.get('timecode_audio'))
+                            set_clock(record, routing)
+                    profile = source_profile(base_profile,record.get('timecode_audio'),path)
                     record['profile_id']=profile
                     sha = record.get('sha256')
                     if not sha:
@@ -576,6 +593,8 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
                             store.bind_content(record['asset_id'], sha)
                         record['sha256'] = sha
                         retry_project(lambda: checkpoint(relative, record))
+                        profile = source_profile(base_profile,record.get('timecode_audio'),path)
+                        record['profile_id'] = profile
                     target=notes/'.objects'/sha/profile
                     if _valid_object(target,sha,profile):counts['reused']+=1
                     else:
@@ -584,7 +603,10 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
                             temporary=Path(scratch)
                             emit('analysis',current=relative)
                             if hasattr(engine,'progress_callback'):engine.progress_callback=lambda stage:emit(stage,current=relative)
-                            engine.analyze(path,temporary)
+                            if hasattr(engine, 'analyze_routed'):
+                                engine.analyze_routed(path,temporary,record.get('timecode_audio'))
+                            else:
+                                engine.analyze(path,temporary)
                             if _stat(path)!=before:raise RuntimeError('Source changed during analysis; result was not published')
                             emit('publication',current=relative)
                             _seal(temporary,sha,profile,relative,record)

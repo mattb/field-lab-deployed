@@ -120,3 +120,66 @@ class CleanPlayback(unittest.TestCase):
             self.assertLess(power[2000], power[500] / 100)
         self.assertEqual(get(url), raw)
         self.assertEqual(clip.read_bytes(), raw)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "requires FFmpeg")
+    def test_more_than_one_stream_and_wav(self):
+        import numpy as np
+        from ditnotes.clean_playback import _probe, _segment
+        from ditnotes.static_export import _listening_copy
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        mic = ["-f", "lavfi", "-i", "aevalsrc=0.25*sin(2*PI*500*t)|0.25*sin(2*PI*2000*t):s=48000:d=1.5"]
+        video = ["-f", "lavfi", "-i", "color=s=1440x810:d=1.5"]
+        extra = ["-f", "lavfi", "-i", "aevalsrc=0.25*sin(2*PI*700*t)|0.25*sin(2*PI*900*t):s=48000:d=1.5"]
+        for wav in (False, True):
+            clip = root / ("mic.wav" if wav else "camera.mov")
+            preview = root / ("mic.m4a" if wav else "camera.mp4")
+            container = "wav" if wav else "mov"
+            inputs = (
+                mic
+                if wav
+                else video + mic + extra + ["-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "mpeg4"]
+            )
+            subprocess.run(["ffmpeg", "-v", "error", *inputs, "-c:a", "pcm_s24le", str(clip)], check=True)
+            base = dict(stream=0 if wav else 1, channels=2, listen_channels=[0], ltc_channels=[1])
+            tracks = (
+                [base] if wav else [base, dict(stream=2, channels=2, listen_channels=[0, 1], ltc_channels=[])]
+            )
+            info = dict(base, audio_streams=tracks)
+            with clip.open("rb") as src:
+                _, v = _probe(src, container)
+                src.seek(0)
+                data = _segment(src, 0, _audio(info), container, v)
+            _listening_copy(root, clip, preview, info, 1.5)
+            for payload in (data, preview.read_bytes()):
+                if not wav:
+                    size = subprocess.check_output(
+                        [
+                            "ffprobe",
+                            "-v",
+                            "error",
+                            "-select_streams",
+                            "v:0",
+                            "-show_entries",
+                            "stream=width,height",
+                            "-of",
+                            "csv=p=0",
+                            "pipe:0",
+                        ],
+                        input=payload,
+                    )
+                    self.assertIn(b"1440,810", size)
+                samples = subprocess.check_output(
+                    ["ffmpeg", "-v", "error", "-i", "pipe:0", "-map", "0:a:0", "-f", "f32le", "pipe:1"],
+                    input=payload,
+                )
+                pcm = np.frombuffer(samples, dtype="<f4").reshape(-1, 1 if wav else 2)
+                power = np.abs(np.fft.rfft(pcm[4800:52800], axis=0))
+                self.assertGreater(power[500].min(), 100)
+                self.assertLess(power[2000].max(), power[500].min() / 100)
+                if not wav:
+                    for side, hz in enumerate((700, 900)):
+                        self.assertGreater(power[hz, side], 100)
+                        self.assertLess(power[hz, 1 - side], power[hz, side] / 10)

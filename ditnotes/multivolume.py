@@ -53,7 +53,7 @@ def _ns(primary,value):return primary+'::'+str(value)
 
 def _rewrite(value,primary):
     """Namespace identities without merging unrelated names/evidence."""
-    ids={'id','asset_id','content_id','contentId','assetId','document_id','person_id','face_id','evidence_id','observation_id','subject_id','candidate_id','source_id','target_id','person_a','person_b','face_a','face_b','event_id','annotation_id','link_id'}
+    ids={'sourceId','id','asset_id','content_id','contentId','assetId','document_id','person_id','face_id','evidence_id','observation_id','subject_id','candidate_id','source_id','target_id','person_a','person_b','face_a','face_b','event_id','annotation_id','link_id'}
     lists={'contents','visible_contents','heard_contents','asset_ids','visiblePersonIds','heardPersonIds','personIds','faceIds','voiceIds','annotationIds','tagIds'}
     if isinstance(value,list):return [_rewrite(v,primary) for v in value]
     if not isinstance(value,dict):return value
@@ -65,6 +65,70 @@ def _rewrite(value,primary):
         elif key in lists and isinstance(item,list):result[key]=[_ns(primary,v) for v in item]
         else:result[key]=_rewrite(item,primary)
     return result
+
+
+def _shoot_speech(cameras, documents):
+    """Project aligned lines onto the camera timeline, preserving every WAV result."""
+    from .search_projection import _transcript_passages
+    previous = {}
+    kept = []
+    for doc in documents:
+        if doc['kind'] == 'speech':
+            previous[doc['assetId'], doc['text']] = doc['id']
+            if doc['assetId'] in cameras:
+                continue
+        kept.append(doc)
+    for key, camera in cameras.items():
+        # Keep sources separate so a complete mic passage can reuse its own
+        # embedding. Partial passages remain searchable by their actual text.
+        rows = [dict(row, stream=row.get('sourceId', key)) for row in
+                camera.get('combined_transcript', camera.get('transcript', []))]
+        for i, passage in enumerate(_transcript_passages(rows)):
+            text = passage['text']
+            local_id = f"{camera['original_asset_id']}:shoot:speech:{i}"
+            doc = dict(id=_ns(camera['primary_id'],local_id), original_document_id=local_id,
+                       assetId=key, contentId=camera['content_id'], title=camera['name'],
+                       path=camera['primary_id']+'/'+camera['relative_path'],
+                       original_path=camera['relative_path'], assetKind='video',
+                       primary_id=camera['primary_id'], primary_label=camera['primary_label'],
+                       available=camera['available'], kind='speech', source='ai_transcript',
+                       seconds=passage['start'], end=passage['end'], text=text, embed=True,
+                       sentence_indices=passage['sentence_indices'], image=camera.get('poster_url'))
+            source = previous.get((passage['stream'],text))
+            if source:
+                doc['vector_source'] = source
+            kept.append(doc)
+    return kept
+
+
+def _chat_speech(pair, primary, shoot, projected):
+    """Keep chat scoped to the primary, adding only speech on its own cameras."""
+    local = pair['catalog']
+    known = {a['id']: a.get('content_id',a['id']) for a in local['assets']}
+    cameras = {a['original_asset_id']:a for a in shoot['assets'] if a['primary_id']==primary
+               and a.get('shoot_speech') and known.get(a['original_asset_id']) == a['original_content_id']}
+    if not cameras:
+        return pair
+    assets = [dict(a, combined_transcript=cameras[a['id']].get('combined_transcript',a.get('transcript',[])))
+              if a['id'] in cameras else a for a in local['assets']]
+    docs = local['search_projection']['documents']
+    replaced = {d['id'] for d in docs if d['kind']=='speech' and d['assetId'] in cameras}
+    docs = [d for d in docs if d['id'] not in replaced]
+    vectors = [v for v in pair['vectors']['vectors'] if v['document_id'] not in replaced]
+    selected = {}
+    for doc in shoot['search_projection']['documents']:
+        if doc['primary_id'] != primary or doc['kind'] != 'speech':
+            continue
+        key = doc['assetId'].removeprefix(primary+'::')
+        if key in cameras:
+            selected[doc['id']] = doc['original_document_id']
+            docs.append(dict(doc,id=doc['original_document_id'],assetId=key,contentId=known[key],
+                             path=doc['original_path']))
+    if projected['revision']==pair['vectors'].get('revision'):
+        vectors.extend(dict(v,document_id=selected[v['document_id']]) for v in projected['vectors']
+                       if v['document_id'] in selected)
+    return dict(catalog=dict(local,assets=assets,search_projection=dict(documents=docs)),
+                vectors=dict(pair['vectors'],vectors=vectors))
 
 
 def _image_refs(value):
@@ -88,6 +152,9 @@ class MultiVolumeLibrary:
         self.closing = False
         self.capture_lock=threading.Lock();self.lock=threading.RLock();self.contexts={};self.signatures={};self._cached={};self.errors={};self.last_refresh={}
         self.registry()
+        self._audio_generation = self._audio_worker = None
+        self._audio_retry = 0
+        self._cross_audio = self._load_cross_audio()
 
     @classmethod
     def discover(cls,tool_root):
@@ -189,7 +256,82 @@ class MultiVolumeLibrary:
                 finally:
                     # Slow cache builds should leave disk time for playback.
                     self.last_refresh[pid] = time.monotonic() + min(15, time.monotonic()-started)
-            return self.status()
+            status = self.status()
+            self._schedule_cross_audio(status)
+            return status
+
+    @property
+    def cross_audio_revision(self):
+        return self._cross_audio[0]
+
+    def _cross_cache(self):
+        return self._root(self.registry()['active_primary']).parent/'cross-audio.json'
+
+    def _load_cross_audio(self):
+        try:
+            path = self._cross_cache()
+            if path.is_symlink() or not path.is_file():
+                return '', {}
+            data = json.loads(path.read_text())
+            if isinstance(data['revision'], str) and isinstance(data['entries'], dict):
+                return data['revision'], data['entries']
+        except (OSError, ValueError, TypeError, KeyError):
+            pass  # Derived measurements can be rebuilt.
+        return '', {}
+
+    def _schedule_cross_audio(self, status):
+        profiles = [p for p in status['profiles'] if p['available'] and p['cached']]
+        if len(profiles) < 2:
+            self._audio_generation = None
+            return
+        generation = (status['revision'], tuple((p['id'], self._cached[p['id']]['signature'])
+                                                 for p in profiles if p['id'] in self._cached))
+        with self.refresh_guard:
+            if self.closing or (self._audio_worker and self._audio_worker.is_alive()):
+                return
+            if generation == self._audio_generation and time.monotonic() < self._audio_retry:
+                return
+            self._audio_generation = generation
+            self._audio_worker = threading.Thread(target=self._measure_cross_audio,
+                                                  name='shoot-audio',daemon=True)
+            self._audio_worker.start()
+
+    def _measure_cross_audio(self):
+        from .audio_alignment import compare_audio
+        from .library import _stat
+        self._audio_retry = float('inf')
+        pending = []
+        try:
+            self._shoot_pair(pending=pending)
+        except (OSError, ValueError, KeyError, TypeError):
+            self._audio_retry = time.monotonic() + 30
+            return
+
+        def source(asset):
+            root = self.require_profile(asset['primary_id'])
+            path = _safe(root,asset['relative_path'])
+            return path, _stat(path)
+
+        for key, camera, mic, link in pending:
+            if self.closing:
+                return
+            try:
+                before = source(camera), source(mic)
+                result = compare_audio(before[0][0],before[1][0],link,
+                                       camera['timecode_audio'],mic['timecode_audio'])
+                if self.closing:
+                    return
+                if result['status']=='unavailable' or (source(camera), source(mic)) != before:
+                    self._audio_retry = time.monotonic()+120
+                    continue
+                # Publish the same immutable generation for the panel and browser.
+                # A crash before replace leaves the prior validated generation intact.
+                revision = uuid.uuid4().hex
+                cache = {**self._cross_audio[1],key:result}
+                atomic_json(self._cross_cache(),dict(revision=revision,entries=cache))
+                self._cross_audio = revision, cache
+            except (OSError, ValueError, KeyError, TypeError):
+                self._audio_retry = time.monotonic()+120
 
     def _snapshot(self,primary):
         try:return self.cached(primary)
@@ -292,36 +434,99 @@ class MultiVolumeLibrary:
         self._cached[primary]={'signature':signature,'value':result};return result
 
     def catalog(self):
+        return self._shoot_pair()[0]
+
+    def vectors(self):
+        return self._shoot_pair(with_vectors=True)[1]
+
+    def _shoot_pair(self, with_vectors=False, pending=None):
+        audio_revision, evidence = self._cross_audio
+        payloads = {}
         registry=self.registry();assets=[];documents=[];revisions=[]
         for pid,profile in registry['profiles'].items():
             cached=self._snapshot(pid)
             if not cached:continue
+            payloads[pid] = cached['vectors']
             available=self.available(pid);catalog=cached['catalog'];revisions.append((pid,available,catalog.get('catalog_revision') or catalog.get('inventory_revision'),cached['vectors'].get('catalog_revision')))
             for original in catalog.get('assets',[]):
+                if pending is not None:
+                    if not available:continue
+                    original = {k:original[k] for k in ('id','content_id','name','relative_path','duration',
+                        'timecode_audio','recording_day','provisional','audio_overrides','recording_ids',
+                        'retired_ids','copy_rank') if k in original}
                 asset=_rewrite(original,pid);asset.update(primary_id=pid,primary_label=profile.get('label',pid),available=available,offline=not available,
                     original_asset_id=str(original.get('id',original.get('content_id',''))),original_content_id=str(original.get('content_id',original.get('id',''))),
                     original_relative_path=original.get('relative_path',''),metadata_base='/primaries/'+pid)
                 asset['id']=_ns(pid,asset['original_asset_id']);asset['content_id']=_ns(pid,asset['original_content_id']);assets.append(asset)
+            if pending is not None:continue
             for original in catalog.get('search_projection',{}).get('documents',[]):
                 doc=_rewrite(original,pid);doc.update(primary_id=pid,primary_label=profile.get('label',pid),available=available,
                     original_document_id=original.get('id'),original_path=original.get('path',''))
                 doc['path']=pid+'/'+original.get('path','');documents.append(doc)
-        revision=hashlib.sha256(json.dumps([registry.get('revision'),revisions],sort_keys=True).encode()).hexdigest()
-        return {'project':{'id':registry['shoot_id'],'name':registry.get('name','Shoot')},'shoot_id':registry['shoot_id'],'catalog_revision':revision,
+        if len(registry['profiles']) > 1:
+            from .audio_timecode import match_audio
+            from .audio_alignment import apply_alignment, clock_link, VERSION
+            from .combined_transcript import add_combined_transcripts
+            old = {a['id']:a.get('synced_audio',[]) for a in assets}
+            match_audio(assets)
+            changed = {}
+            by_id = {a['id']:a for a in assets}
+            for camera in assets:
+                previous = {l['asset_id']:l for l in old[camera['id']]}
+                links = camera.get('synced_audio',[])
+                for link in links:
+                    mic = by_id[link['asset_id']]
+                    if (camera['primary_id'] != mic['primary_id'] and not link.get('manual')
+                            and not camera.get('provisional') and not mic.get('provisional')
+                            and link['end'] - link['start'] >= 4):
+                        signature = [VERSION,link, *[[a['id'],a['content_id'],a['duration'],a['timecode_audio']]
+                                                   for a in (camera,mic)]]
+                        key = hashlib.sha256(json.dumps(signature,sort_keys=True).encode()).hexdigest()
+                        if key in evidence:
+                            try:
+                                apply_alignment(link, evidence[key],camera['duration'],mic['duration'])
+                            except (TypeError,ValueError,KeyError,AttributeError):
+                                link.pop('alignment',None)
+                        elif pending is not None:
+                            pending.append((key,camera,mic,link))
+                        continue
+                    prior = previous.get(link['asset_id'],{})
+                    if 'alignment' in prior and not link.get('manual'):
+                        raw = clock_link(prior)
+                        if all(raw[k] == link[k] for k in ('offset_seconds','start','end')):
+                            apply_alignment(link, prior['alignment'], camera['duration'], by_id[link['asset_id']]['duration'])
+                if pending is not None:continue
+                links.sort(key=lambda l:(l['start'],l['channel_label'],l['asset_id']))
+                if links != old[camera['id']]:
+                    add_combined_transcripts([camera, *(by_id[l['asset_id']] for l in links)])
+                    camera['shoot_speech'] = True
+                    changed[camera['id']] = camera
+            if changed:
+                documents = _shoot_speech(changed, documents)
+        revision=hashlib.sha256(json.dumps([registry.get('revision'),revisions,audio_revision],sort_keys=True).encode()).hexdigest()
+        catalog = {'project':{'id':registry['shoot_id'],'name':registry.get('name','Shoot')},'shoot_id':registry['shoot_id'],'catalog_revision':revision,
                 'assets':assets,'search_projection':{'documents':documents},'multivolume':True}
 
-    def vectors(self):
+        if not with_vectors:
+            return catalog, None
         revision=None;vectors=[];conflict=False
-        for pid in self.registry()['profiles']:
-            cached=self._snapshot(pid)
-            if not cached:continue
-            payload=cached['vectors']
+        retained = {doc['id'] for doc in documents}
+        aliases = {}
+        for doc in documents:
+            if doc.get('vector_source'):
+                aliases.setdefault(doc['vector_source'], []).append(doc['id'])
+        for pid, payload in payloads.items():
             if not payload.get('vectors'):continue
             if revision is None:revision=payload.get('revision',{})
             if payload.get('revision',{})!=revision:conflict=True;continue
-            vectors.extend([{**entry,'document_id':_ns(pid,entry['document_id'])} for entry in payload.get('vectors',[])])
-        # Incompatible model revisions must be re-embedded by the same existing worker, never mixed.
-        return {'catalog_revision':self.catalog()['catalog_revision'],'revision':revision or {},'vectors':vectors,'partial':conflict}
+            for entry in payload['vectors']:
+                key = _ns(pid, entry['document_id'])
+                if key in retained:
+                    vectors.append(dict(entry, document_id=key))
+                if entry['kind']=='text':
+                    vectors.extend(dict(entry, document_id=target) for target in aliases.get(key, ()))
+        return catalog, {'catalog_revision':catalog['catalog_revision'],'revision':revision or {},
+                         'vectors':vectors,'partial':conflict}
 
     def browse(self):
         combined={'tags':[],'faces':[],'people':[],'asset_times':{}};tags={}
@@ -378,6 +583,8 @@ class MultiVolumeLibrary:
             self.closing = True
         if self.refresh_worker:
             self.refresh_worker.join()
+        if self._audio_worker:
+            self._audio_worker.join()
         for context in self.contexts.values():
             if hasattr(context,'chat'):context.chat.close()
             context.metadata.close()
@@ -390,6 +597,11 @@ class _PrimaryContext:
         if self.primary == getattr(self.parent, 'primary_id', None):
             return getattr(self.parent, 'premiere_worker', None)
         return None
+
+    def chat_pair(self, pair):
+        if len(self.library.registry()['profiles']) < 2:
+            return pair
+        return _chat_speech(pair, self.primary, *self.library._shoot_pair(with_vectors=True))
 
     def __init__(self,library,primary,parent):
         self.library,self.primary,self.parent=library,primary,parent

@@ -91,6 +91,18 @@ class PremiereRelinkTests(unittest.TestCase):
             time.sleep(.01)
         self.fail('Premiere received no relink request')
 
+    def test_busy_premiere_waits_before_reading_media(self):
+        self.verify_copies()
+        initial = self.bridge.queue_snapshot()
+        plan = dup.review(self.project)
+        self.assertEqual(plan['waiting_for_sync'], 'queued')
+        with patch.object(dup, '_identical', side_effect=AssertionError('premature comparison')):
+            with self.assertRaisesRegex(ValueError, 'Premiere'):
+                dup.change(self.project, dict(action='delete', project='shoot', plan=plan['plan']))
+        self.assertTrue(self.copy.exists())
+        self.bridge.acknowledge(self.receipt(initial))
+        self.assertIsNone(dup.review(self.project)['waiting_for_sync'])
+
     def test_verified_recopy_never_imported(self):
         self.verify_copies()
         initial = self.bridge.queue_snapshot()

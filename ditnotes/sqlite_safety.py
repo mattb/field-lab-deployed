@@ -31,3 +31,29 @@ class IntegrityFailure(sqlite3.DatabaseError):
 def damaged(error):
     return isinstance(error, IntegrityFailure) or (getattr(error, 'sqlite_errorcode', 0) & 255) in (
         sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+
+
+def retryable(error):
+    """Retry access failures only. A failed integrity check must stay paused."""
+    if not isinstance(error, sqlite3.Error) or damaged(error):
+        return False
+    code = getattr(error, 'sqlite_errorcode', 0) & 255
+    return code in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+                    sqlite3.SQLITE_READONLY, sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR,
+                    sqlite3.SQLITE_PERM) or str(error).lower() in (
+        'unable to open database file', 'database is locked', 'database table is locked',
+        'attempt to write a readonly database', 'database or disk is full', 'disk i/o error')
+
+
+def recovery_action(error, attempts):
+    """Only operator-facing text crosses into the progress views."""
+    if not retryable(error):
+        return 'Indexing is paused. Choose Export diagnostics in the Library and send the file for help. Keep your existing ingests in place.'
+    code = getattr(error, 'sqlite_errorcode', 0) & 255
+    if code == sqlite3.SQLITE_FULL or str(error) == 'database or disk is full':
+        return 'Check available space on the Mac and the ingest drive. Field Lab will retry automatically.'
+    if code in (sqlite3.SQLITE_READONLY, sqlite3.SQLITE_PERM) or 'readonly' in str(error):
+        return 'Check that the Mac can write to the ingest drive. Field Lab will retry automatically.'
+    if attempts >= 3:
+        return 'Field Lab is still trying. Choose Export diagnostics in the Library and send the file for help. Leave the ingest drive connected.'
+    return 'Field Lab will retry automatically. Leave the ingest drive connected.'

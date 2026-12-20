@@ -1,10 +1,13 @@
 import React, {useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react';
+import {LibraryTitle} from './LibraryTitle.jsx';
 import {createRoot} from 'react-dom/client';
 import {normalizeCatalog,buildDocuments,stamp,folderOf,safeLocalUrl} from './data.js';
 import './style.css';
+import {SyncEditor} from './synced-editor.jsx';
 import {CleanVideo} from './CleanVideo.jsx';
 import {SyncedFiles,TranscriptSources} from './synced-audio.jsx';
-import {relatedAudio,transcriptRows,transcriptMessage} from './synced-audio.js';
+import {MicPlayer} from './synced-player.jsx';
+import {relatedAudio,sourceRows,emptyTranscript,hasCleanAudio} from './synced-audio.js';
 import {OsmoPlayer} from './OsmoPlayer.jsx';
 import {clipLocations,clipMatches} from './clip-locations.js';
 import {DuplicateReview} from './DuplicateReview.jsx';
@@ -140,13 +143,18 @@ function App(){
  const [sourceId,setSourceId]=useState('');
  useEffect(()=>setSourceId(''),[selectedId]);
  const source=hasMics&&(sourceId===selected.id?selected:synced.find(link=>link.target.id===sourceId)?.target);
- const transcript=useMemo(()=>{
-  const rows=transcriptRows(selected,synced);
-  return source?rows.filter(row=>row.sourceId===source.id):rows;
- },[selected,synced,source]);
+ const transcript=useMemo(()=>sourceRows(selected,synced,source),[selected,synced,source]);
+ const mic=hasMics&&synced.find(l=>l.target.id===sourceId);
+ function saveSync(update){
+  setSourceId('');
+  setCatalog(old=>({...old,assets:old.assets.map(a=>a.id===selected.id?{...a,
+   synced_audio:update.synced_audio||[],combined_transcript:update.combined_transcript,
+   synced_transcript:update.synced_transcript}:a)}));
+  revisions.current.clear();setRevision(r=>r+1);
+ }
  const activeSentence=transcript.findLastIndex((s,i)=>playhead>=s.start&&playhead<(s.end>s.start?s.end:(transcript[i+1]?.start||s.start+5)));
  function openSynced(target,time){
-  setKind('all');setTab('transcript');
+  setKind('all');setTab('transcript');if(volumeId&&target.primary_id)setVolumeId(target.primary_id);
   if(!query.trim()&&searchMode==='all'){
    setSelection({type:'asset',id:target.id,name:target.name});setFolder('');
   }
@@ -162,7 +170,7 @@ function App(){
  const statusReady=indexState.phase==='ready',statusLoading=['loading','indexing','starting'].includes(indexState.phase);
  const resultLabel={all:'Matches',text:'Text',hybrid:'Text',reranked:'Text',images:'Images', 'images-pending':'Loading images', 'images-unavailable':'Image search unavailable'}[searchState.stage]||'Text matches';
  return <div className="app-shell">
-  <header className="topbar"><h1>{catalog?.project.name||'Media library'}</h1><div className="topbar-actions">{catalog?.assets?.length>0&&(!shoot||(selected?selected.available!==false:volume?.available!==false)&&(selectedScope||volumeId))&&<PremiereBridge key={catalog.project.id+bridgeScope} apiBase={bridgeScope}/>}<a className="diagnostics-link" href="/api/diagnostics" download>Export diagnostics</a><button className="icon-button refresh" onClick={()=>setRevision(x=>x+1)} title="Refresh" aria-label="Refresh library"><Icon name="refresh"/></button></div></header>
+  <header className="topbar"><LibraryTitle catalog={catalog}/><div className="topbar-actions">{catalog?.assets?.length>0&&(!shoot||(selected?selected.available!==false:volume?.available!==false)&&(selectedScope||volumeId))&&<PremiereBridge key={catalog.project.id+bridgeScope} apiBase={bridgeScope}/>}<a className="diagnostics-link" href="/api/diagnostics" download>Export diagnostics</a><button className="icon-button refresh" onClick={()=>setRevision(x=>x+1)} title="Refresh" aria-label="Refresh library"><Icon name="refresh"/></button></div></header>
   <div className="global-layout">{navigation}<main>
    <IngestProgress status={ingestStatus} assets={catalog?.assets||[]}/>
    {shoot&&<div className="volume-bar"><label>Browse volume<select aria-label="Browse volume" value={volumeId} onChange={e=>{setVolumeId(e.target.value);setSelection({type:'files',id:'',name:'Files'});setQuery('');setSearchMode('all');}}><option value="">All volumes</option>{profiles.map(profile=><option key={profile.id} value={profile.id}>{volumeLabel(profile)}</option>)}</select></label><span>Ingest: {profiles.find(p=>p.id===shoot.active_primary)?.label||'Not selected'}</span>{shoot.pending_cutover&&<span role="status">Primary cutover pending</span>}{volume&&<BackupSets key={volume.id} shoot={shoot} primary={volume}/>}{profiles.filter(p=>p.metadata_error&&(!volumeId||p.id===volumeId)).map(p=><span role="alert" key={p.id}>{p.label}: showing the last saved Library. Check the drive connection and export diagnostics if this continues.</span>)}</div>}
@@ -186,20 +194,23 @@ function App(){
        {copy.id===selected.id && <strong> · Viewing</strong>}
       </div>)}
      </details>}
-     {selected.projection==='dji-dual-fisheye'?<p className="osmo-hint">For Premiere, export a stitched MP4 from DJI Studio.</p>:<PremiereActions key={'premiere:'+catalog.project.id+':'+selected.id} projectId={selectedScope.projectId||catalog.project.id} asset={selectedApi} apiBase={selectedScope.apiBase} readOnly={selectedScope.readOnly} seconds={playhead}/>}
+     {selected.projection==='dji-dual-fisheye'?<p className="osmo-hint">Field Lab prepares a lightweight 360° editing copy for paired Premiere projects. Use DJI Studio for the final stitch.</p>:<PremiereActions key={'premiere:'+catalog.project.id+':'+selected.id} projectId={selectedScope.projectId||catalog.project.id} asset={selectedApi} apiBase={selectedScope.apiBase} readOnly={selectedScope.readOnly} seconds={playhead}/>}
      {searching&&matchSelects&&<PremiereActions key={'selects:'+matchSelects.apiBase} projectId={matchSelects.projectId||catalog.project.id} apiBase={matchSelects.apiBase} ranges={matchSelects.ranges}/>}
      {searching&&shoot&&!matchSelects&&timedSelects(results,assets).length>0&&<p className="metadata-provenance">Premiere selects require timed matches from one connected volume.</p>}
      <AssetTags aliases={selected.recording_ids||selected.retired_ids} assetId={selectedScope.assetId} key={catalog.project.id+':'+(selected.content_id||selected.id)+':'+(selected.recording_ids||selected.retired_ids||[]).join(',')} projectId={selectedScope.projectId||catalog.project.id} contentId={selectedScope.contentId} apiBase={selectedScope.apiBase} readOnly={selectedScope.readOnly} onChanged={()=>setRevision(x=>x+1)}/>
-     {selected.available===false?<div className="offline-volume" role="status"><p>Connect {selected.primary_label||'the original volume'} to play or edit this footage.</p><Thumbnail url={selected.poster_url||selected.highlights[0]?.image_url} alt="Cached still"/></div>:selected.projection==='dji-dual-fisheye'?<OsmoPlayer key={selected.id} src={safeLocalUrl(selected.media_url)} mediaRef={mediaRef} onReady={mediaReady} playhead={playhead} onTime={setPlayhead}/>:<div className={`player-wrap ${selected.kind==='audio'?'audio-player':''}`}>{selected.kind==='audio'&&<Placeholder audio/>}{selected.kind==='audio'?<audio key={selected.id} ref={mediaRef} src={safeLocalUrl(selected.preview_url||selected.media_url)} controls preload="metadata" onLoadedMetadata={mediaReady} onTimeUpdate={e=>setPlayhead(e.currentTarget.currentTime)} onError={()=>setMediaError('This recording could not be played by the browser. The original file may be unavailable or use an unsupported codec.')}/>:<>{selected.audio_check_pending&&<small role="status">Checking audio. Preview starts muted.</small>}<CleanVideo muted={!!selected.audio_check_pending} key={selected.id} mediaRef={mediaRef} clean={!!selected.timecode_audio?.ltc_channels?.length} src={safeLocalUrl(selected.timecode_audio?.ltc_channels?.length ? selected.media_url : selected.preview_url||selected.media_url)} poster={safeLocalUrl(selected.poster_url||selected.highlights[0]?.image_url)} controls preload="metadata" playsInline onLoadedMetadata={mediaReady} onTimeUpdate={e=>setPlayhead(e.currentTarget.currentTime)} onError={()=>setMediaError('This clip could not be played by the browser. The original file may be unavailable or use an unsupported codec.')}/></>}</div>}
+     {selected.available===false?<div className="offline-volume" role="status"><p>Connect {selected.primary_label||'the original volume'} to play or edit this footage.</p><Thumbnail url={selected.poster_url||selected.highlights[0]?.image_url} alt="Cached still"/></div>:selected.projection==='dji-dual-fisheye'?<OsmoPlayer key={selected.id} src={safeLocalUrl(selected.media_url)} mediaRef={mediaRef} onReady={mediaReady} playhead={playhead} onTime={setPlayhead}/>:<div className={`player-wrap ${selected.kind==='audio'?'audio-player':''}`}>{selected.kind==='audio'&&<Placeholder audio/>}{selected.kind==='audio'?!hasCleanAudio(selected)?<p>Timecode only. No microphone track.</p>:<CleanVideo as="audio" key={selected.id} mediaRef={mediaRef} clean={!!selected.timecode_audio?.ltc_channels?.length} muted={!!selected.audio_check_pending} src={safeLocalUrl(selected.timecode_audio?.ltc_channels?.length?selected.media_url:selected.preview_url||selected.media_url)} controls preload="metadata" onLoadedMetadata={mediaReady} onTimeUpdate={e=>setPlayhead(e.currentTarget.currentTime)} onError={()=>setMediaError('This recording could not be played by the browser. The original file may be unavailable or use an unsupported codec.')}/>:<>{selected.audio_check_pending&&<small role="status">Checking audio. Preview starts muted.</small>}<CleanVideo muted={!!selected.audio_check_pending} key={selected.id} mediaRef={mediaRef} clean={!!selected.timecode_audio?.ltc_channels?.length} src={safeLocalUrl(selected.timecode_audio?.ltc_channels?.length ? selected.media_url : selected.preview_url||selected.media_url)} poster={safeLocalUrl(selected.poster_url||selected.highlights[0]?.image_url)} controls preload="metadata" playsInline onLoadedMetadata={mediaReady} onTimeUpdate={e=>setPlayhead(e.currentTarget.currentTime)} onError={()=>setMediaError('This clip could not be played by the browser. The original file may be unavailable or use an unsupported codec.')}/></>}</div>}
      {mediaError&&selected.available!==false&&<p className="media-error" role="alert">{mediaError} {!selected.timecode_audio?.ltc_channels?.length&&safeLocalUrl(selected.media_url)&&<a href={safeLocalUrl(selected.original_url||selected.media_url)} target="_blank" rel="noreferrer">Open original</a>}</p>}
      {selected.available!==false&&<div className="player-caption">{!!selected.timecode_audio?.ltc_channels?.length&&<span>Timecode muted in preview · </span>}<a href={safeLocalUrl(selected.original_url||selected.media_url)} target="_blank" rel="noreferrer">Original file <Icon name="arrow" size={12}/></a></div>}
+     {hasMics&&<TranscriptSources asset={selected} links={synced} source={source?.id} onChange={id=>{setSourceId(id);setTab('transcript');}}/>}
+     {mic&&selected.available!==false&&<MicPlayer key={selected.id+':'+mic.key} link={mic} mediaRef={mediaRef}/>}
      <SyncedFiles links={synced} asset={selected} mediaRef={mediaRef} onOpen={openSynced}/>
+     <SyncEditor key={selected.id} asset={selected} links={synced} assets={assets} onChanged={saveSync}/>
      {selected.highlights.length>0&&<div className="filmstrip" aria-label="Sampled visual highlights">{selected.highlights.map((h,i)=><button key={i} className={Math.abs(playhead-h.seconds)<1?'current':''} onClick={()=>seek(h.seconds)} title={`${stamp(h.seconds)} · ${h.note}`} aria-label={`Seek to ${stamp(h.seconds)}: ${h.note}`}><Thumbnail url={h.image_url} alt=""/><span>{stamp(h.seconds)}</span></button>)}</div>}
      <div className="detail-tabs" role="tablist" aria-label="Clip information">{[['transcript','Transcript',null],['visual','Stills',null],['people','People',null],['notes','Notes',null],['info','Details',null]].map(([id,label,count])=><button key={id} role="tab" aria-selected={tab===id} className={tab===id?'active':''} onClick={()=>setTab(id)}>{label}{count!=null&&<span>{count}</span>}</button>)}</div>
      <div className="detail-content" role="tabpanel">
       {tab==='transcript'&&<>
-       {hasMics&&<TranscriptSources asset={selected} links={synced} source={source?.id} onChange={setSourceId}/>}
-       {transcript.length?<div className="transcript-list">{transcript.map((s,i)=><button key={s.id} ref={i===activeSentence?activeTranscriptRef:null} className={`transcript-line ${i===activeSentence?'is-playing':''}`} onClick={()=>seek(s.start)}><time>{stamp(s.start)}</time><span>{s.source&&<small className="synced-source">{s.source}</small>}<HighlightText text={s.text.trim()} query={query}/>{multiStream&&s.stream!=null&&<small>Stream {s.stream}</small>}</span><Icon name="play" size={13}/></button>)}</div>:<div className="section-empty"><Icon name="sound" size={25}/><p>{source?.transcript.length?'No speech in this part of the recording':hasMics&&!source?'No transcript for this take yet':transcriptMessage(source||selected)}</p></div>}</>}
+
+       {transcript.length?<div className="transcript-list">{transcript.map((s,i)=><button key={s.id} ref={i===activeSentence?activeTranscriptRef:null} className={`transcript-line ${i===activeSentence?'is-playing':''}`} onClick={()=>seek(s.start)}><time>{stamp(s.start)}</time><span>{s.source&&<small className="synced-source">{s.source}</small>}<HighlightText text={s.text.trim()} query={query}/>{multiStream&&s.stream!=null&&<small>Stream {s.stream}</small>}</span><Icon name="play" size={13}/></button>)}</div>:<div className="section-empty"><Icon name="sound" size={25}/><p>{emptyTranscript(selected,source,hasMics)}</p></div>}</>}
       {tab==='visual'&&<>{selected.highlights.length?<div className="visual-grid">{selected.highlights.map((h,i)=><button className="visual-card" key={i} onClick={()=>seek(h.seconds)}><Thumbnail url={h.image_url} alt=""/><div><time>{stamp(h.seconds)}</time><p><HighlightText text={h.note} query={query}/></p></div></button>)}</div>:<div className="section-empty"><Icon name="film" size={25}/><p>{selected.kind==='audio'?'Audio only':'No stills'}</p></div>}</>}
       {tab==='people'&&<PeopleReview key={'clip-people:'+selected.id} apiBase={selectedScope.apiBase} readOnly={selectedScope.readOnly} catalog={selected.primary_id?scopedCatalog(catalog,selected.primary_id):catalog} contentId={selectedScope.contentId} revision={browse.revision} onOpen={(id,time)=>selectAsset(id,time)} onChanged={()=>setRevision(x=>x+1)}/>}
       {tab==='notes'&&<MetadataPanel key={selected.id+tab} asset={selectedApi} apiBase={selectedScope.apiBase} readOnly={selectedScope.readOnly} playhead={playhead} projectId={selectedScope.projectId||catalog.project.id} catalog={selected.primary_id?scopedCatalog(browseCatalog,selected.primary_id):browseCatalog} mode={tab} onSeek={seek} onChanged={()=>setRevision(x=>x+1)}/>}

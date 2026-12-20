@@ -58,6 +58,14 @@ function PersonForm({person,save,busy,all,assets,picture,onPick}){
  const [name,setName]=useState(person.name||''),[notes,setNotes]=useState(person.notes||'');
  const [baseline,setBaseline]=useState({name:person.name,notes:person.notes});
  useEffect(()=>{setName(person.name||'');setNotes(person.notes||'');setBaseline({name:person.name,notes:person.notes});},[person.id]);
+ // A confirmation may arrive on a later read after the connection recovers.
+ // Only advance fields whose current drafts already match that read.
+ useEffect(()=>{
+  setBaseline(old=>({
+   name:(name.trim()||null)===person.name?person.name:old.name,
+   notes:notes.trim()===person.notes?person.notes:old.notes,
+  }));
+ },[person.name,person.notes]);
  const [pending,setPending]=useState(false);
  const changedElsewhere=baseline.name!==person.name||baseline.notes!==person.notes;
  return <><form className="metadata-row" onSubmit={e=>{e.preventDefault();save('/api/people/name',{person_id:person.id,name:name.trim()||null}).then(ok=>{if(ok)setBaseline(old=>({...old,name:name.trim()||null}));});}}><PersonNamePicker label="Person name" value={name} setValue={setName} selected={[person.id]}
@@ -69,24 +77,46 @@ export function PeopleReview({catalog,onOpen,sortMode='alpha',contentId=null,rev
  const [data,setData]=useState(null),[selected,setSelected]=useState(''),[compare,setCompare]=useState(''),[presence,setPresence]=useState('all'),[error,setError]=useState(''),[busy,setBusy]=useState(false),[saved,setSaved]=useState('');
  const generation=useRef(0),writing=useRef(false);
  const [needsRead,setNeedsRead]=useState(false);
+ const recovery=useRef(null);
+ const [retry,setRetry]=useState(0);
  async function load(){
   const id=++generation.current;
   try{
    const r=await fetch(apiPath(apiBase,reviewPath),{cache:'no-store',signal:AbortSignal.timeout(30000)});
    if(!r.ok)throw Error();
    const d=await r.json();
-   if(id===generation.current){setData(d);setNeedsRead(false);}
+   if(id!==generation.current)return;
+   setData(d);setNeedsRead(false);
+   const pending=recovery.current;
+   if(pending){
+    recovery.current=null;
+    const current=d.people.find(p=>p.id===pending.id);
+    if(current&&pending.field&&current[pending.field]===pending.expected&&
+       !(pending.field==='name'&&current.name_conflict)){
+     setSaved(pending.message);setError('');onChanged?.();
+    }else{
+     setSaved('');
+     setError(pending.field?'Your entry is still here. Check it before saving again.':'Check the latest People list before trying again.');
+    }
+   }
   }catch{
-   if(id===generation.current)setNeedsRead(true);
+   if(id===generation.current){setNeedsRead(true);setRetry(n=>n+1);}
   }
  }
  useEffect(()=>{
   if(!writing.current)load();
   return ()=>{if(!writing.current)generation.current++;};
  },[catalog.project.id,revision,apiBase,reviewPath]);
+ useEffect(()=>{
+  if(!needsRead||busy)return;
+  const timer=setTimeout(load,4000);
+  return ()=>clearTimeout(timer);
+ },[needsRead,busy,retry,catalog.project.id,apiBase,reviewPath]);
  async function save(path,value){
   if(readOnly||writing.current||needsRead)return false;
   writing.current=true;generation.current++;setBusy(true);setError('');setSaved('Saving…');
+  const field=path.endsWith('/name')?'name':path.endsWith('/note')?'notes':null;
+  const message=field==='name'?'Name saved.':path.includes('/combine')?'People combined.':'Saved.';
   const timer=setTimeout(()=>setSaved('Still saving… Keep this page open.'),4000);
   try{
    const r=await fetch(apiPath(apiBase,path),{method:'POST',headers:{'Content-Type':'application/json'},
@@ -105,7 +135,6 @@ export function PeopleReview({catalog,onOpen,sortMode='alpha',contentId=null,rev
     else throw Error();
     return false;
    }
-   const message=path.endsWith('/name')?'Name saved.':path.includes('/combine')?'People combined.':'Saved.';
    setSaved(message+' Updating People…');
    // A slow or unavailable review list does not undo a committed edit.
    if(path.endsWith('/name')||path.endsWith('/note')){
@@ -117,14 +146,20 @@ export function PeopleReview({catalog,onOpen,sortMode='alpha',contentId=null,rev
    await load();
    setSaved(message);onChanged?.();return true;
   }catch{
-   setSaved('');setError('Save unconfirmed. Reload People to check before trying again.');
-   setNeedsRead(true);return false;
+   clearTimeout(timer);
+   // The write may have committed. Read back the exact value; never replay a
+   // mutation (especially a merge or undo) after a lost acknowledgement.
+   recovery.current={id:value.person_id,field,message,
+    expected:field==='name'?value.name:value.text?.trim()};
+   setSaved('Checking whether your change was saved…');
+   await load();
+   return false;
   }finally{clearTimeout(timer);writing.current=false;setBusy(false);}
  }
  const feedback=<div className="people-feedback">
   {saved&&<span role="status">{saved}</span>}
   {error&&<span role="alert">{error}</span>}
-  {needsRead&&<>{!error&&'People hasn’t refreshed. '}<button disabled={busy} onClick={()=>{setError('');load();}}>Reload People</button></>}
+  {needsRead&&<>{!error&&' Reconnecting… '}<button disabled={busy} onClick={()=>load()}>Reload People</button></>}
  </div>;
  if(!data)return needsRead?feedback:<p role="status">Loading people…</p>;
  const assets=new Map(catalog.assets.flatMap(a=>[[a.content_id||a.id,a],...(apiBase&&a.original_content_id?[[a.original_content_id,a]]:[])]));

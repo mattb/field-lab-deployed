@@ -39,6 +39,98 @@ class BridgeTests(unittest.TestCase):
     def receipt(self, op, status='saved', **kwargs):
         return {key: op[key] for key in ('protocol', 'project_id', 'operation_id', 'desired_hash', 'native_project_path')} | {'status': status, 'readback': {'assets': [{'asset_id': 'asset-1', 'path': str(self.project.resolve() / 'clip.mp4')}]}} | kwargs
 
+    def test_new_metadata_while_take_is_pending_does_not_schedule_that_take_twice(self):
+        (self.project/'TX01.wav').write_bytes(b'mic')
+        self.cat['assets'][0].update(synced_audio=[dict(asset_id='mic',start=0,end=10,offset_seconds=0)],
+                                     timecode_audio=dict(channels=2,ltc_channels=[0],listen_channels=[1]))
+        self.cat['assets'].append(dict(id='mic',relative_path='TX01.wav',duration=10,kind='audio'))
+        self.write_catalog()
+        first = self.bridge.queue_snapshot()
+        self.assertEqual(len(first['synced_takes']),1)
+        self.cat['assets'][0]['highlights'][0]['note'] = 'Other editorial change'
+        self.write_catalog()
+        second = self.bridge.queue_snapshot()
+        self.assertNotEqual(first['operation_id'],second['operation_id'])
+        self.assertEqual(second['synced_takes'],[])
+
+    def test_partial_take_receipt_and_explicit_restore_are_durable(self):
+        # Two cameras, one mic. Failure on one camera must never stop the other.
+        (self.project/'second.mp4').write_bytes(b'camera two')
+        (self.project/'TX01.wav').write_bytes(b'mic')
+        route = dict(channels=2, ltc_channels=[0], listen_channels=[1])
+        self.cat['assets'].append(dict(id='camera-two',relative_path='second.mp4',duration=10,kind='video'))
+        for camera in self.cat['assets']:
+            camera.update(synced_audio=[dict(asset_id='mic',start=0,end=10,offset_seconds=0)],timecode_audio=route)
+        self.cat['assets'].append(dict(id='mic',relative_path='TX01.wav',duration=10,kind='audio'))
+        self.write_catalog()
+        op = self.bridge.queue_snapshot()
+        first, second = op['synced_takes']
+        def packet(operation, successful, deferred):
+            response = self.receipt(operation)
+            response['readback'].update(
+                assets=[dict(asset_id=a['asset_id'],path=a['path']) for a in operation['assets']],
+                synced_takes=[dict(id=t['id'], name='Synced', camera_muted=True, camera_mode='isolated',
+                                   camera_tracks=2, disabled_tracks=[1],
+                                   mics=[dict(asset_id='mic',track=3,start=0,end=10,source_start=0,source_end=10)])
+                              for t in successful],
+                deferred_takes=[dict(id=t['id'],reason='assembly') for t in deferred])
+            return response
+
+        for invalid in [[first, first], [first,second], [dict(id='unknown')]]:
+            with self.assertRaises(ValueError):
+                self.bridge.acknowledge(packet(op,[second],invalid))
+        # Simulate power loss after DB commit and before the exchange refresh.
+        receipt = packet(op,[second],[first])
+        with patch.object(self.bridge,'publish',side_effect=OSError('interrupted')):
+            with self.assertRaises(OSError):
+                self.bridge.acknowledge(receipt)
+        b = PremiereBridge(self.project)
+        state = b.acknowledge(receipt)
+        self.assertEqual(state['saved_revision'], op['revision'])
+        self.assertEqual(state['deferred_takes'],[dict(id=first['id'],reason='assembly',name='clip.mp4')])
+        self.assertEqual(state['delivered_takes'],[dict(id=second['id'],name='second.mp4')])
+        self.cat['assets'][0]['highlights'][0]['note']='New metadata'
+        self.write_catalog()
+        other = b.queue_snapshot()
+        self.assertEqual(other['synced_takes'],[])
+        b.acknowledge(packet(other,[],[]))
+        with self.assertRaises(ValueError):
+            b.queue_snapshot(retry_take=first['id'],base_revision=op['revision'])
+        with patch.object(b,'publish',side_effect=OSError('interrupted')):
+            with self.assertRaises(OSError):
+                b.queue_snapshot(retry_take=first['id'],base_revision=other['revision'])
+        b = PremiereBridge(self.project)
+        b.reconcile()
+        retry = json.loads((b.exchange/'request.json').read_text())
+        self.assertEqual(retry['synced_takes'],[first])
+        state = b.acknowledge(packet(retry,[first],[]))
+        self.assertEqual(state['deferred_takes'],[])
+        self.assertEqual(len(state['delivered_takes']),2)
+        self.assertEqual(b.queue_snapshot()['revision'],retry['revision'])
+        restore = b.queue_snapshot(retry_take=second['id'],base_revision=retry['revision'])
+        self.assertEqual(restore['synced_takes'],[second])
+        b.acknowledge(packet(restore,[second],[]))
+        self.assertEqual(b.queue_snapshot()['revision'],restore['revision'])
+
+    def test_legacy_take_receipt_does_not_stall_the_next_import(self):
+        (self.project/'TX01.wav').write_bytes(b'mic')
+        self.cat['assets'][0]['synced_audio']=[dict(asset_id='mic',start=0,end=10,offset_seconds=0)]
+        self.cat['assets'].append(dict(id='mic',relative_path='TX01.wav',duration=10,kind='audio'))
+        self.write_catalog()
+        op = self.bridge.queue_snapshot()
+        with self.bridge._store() as store, store._transaction():
+            store.db.execute("UPDATE premiere_bridge_operations SET payload=json_remove(payload,'$.take_labels')")
+        receipt = self.receipt(op)
+        receipt['readback']['assets'] = [dict(asset_id=a['asset_id'],path=a['path']) for a in op['assets']]
+        key = op['synced_takes'][0]['id']
+        receipt['readback']['synced_takes'] = [dict(id=key, name='Synced', camera_muted=True,
+            mics=[dict(asset_id='mic',track=2,start=0,end=10,source_start=0)])]
+        self.bridge.acknowledge(receipt)
+        self.assertEqual(self.bridge.status()['deferred_takes'][0]['id'],key)
+        self.cat['assets'][0]['highlights'][0]['note']='Next edit'
+        self.write_catalog()
+        self.assertGreater(self.bridge.queue_snapshot()['revision'],op['revision'])
+
     def test_synced_takes_require_per_mic_readback_and_survive_restart(self):
         import copy
         self.cat['assets'][0]['synced_audio'] = []
@@ -58,14 +150,14 @@ class BridgeTests(unittest.TestCase):
         receipt['readback']['assets'] = [dict(asset_id=a['asset_id'],path=a['path']) for a in op['assets']]
         with self.assertRaisesRegex(ValueError, 'synced'):
             self.bridge.acknowledge(receipt)
-        receipt['readback']['synced_takes'] = [dict(id=take['id'], name='Synced', camera_muted=True,
-            mics=[dict(asset_id=str(i), track=i+2, start=0, end=10.004, source_start=12.15) for i in range(1,5)])]
-        for invalid in (dict(camera_muted=False),dict(mics=[]),dict(id='wrong'),dict(name='')):
+        receipt['readback']['synced_takes'] = [dict(id=take['id'], name='Synced', camera_muted=False, camera_tracks=2, camera_mode='combined', disabled_tracks=[],
+            mics=[dict(asset_id=str(i), track=i+2, start=0, end=10.004, source_start=12.16, source_end=22.164) for i in range(1,5)])]
+        for invalid in (dict(camera_muted=True),dict(mics=[]),dict(id='wrong'),dict(name='')):
             bad = copy.deepcopy(receipt)
             bad['readback']['synced_takes'][0].update(invalid)
             with self.assertRaises(ValueError):
                 self.bridge.acknowledge(bad)
-        for invalid in (dict(track=4),dict(track=0),dict(source_start=0),dict(end=11),dict(start=True),
+        for invalid in (dict(track=4),dict(track=2),dict(track=0),dict(source_start=12.163),dict(source_start=0),dict(end=11),dict(start=True),
                         dict(asset_id='2')):
             bad = copy.deepcopy(receipt)
             bad['readback']['synced_takes'][0]['mics'][0].update(invalid)
@@ -90,12 +182,12 @@ class BridgeTests(unittest.TestCase):
     def test_combined_stereo_must_keep_camera_audio_enabled(self):
         from ditnotes.premiere_bridge import _verify_takes
         take = dict(id='stereo', channels=2, tone=[1], listen=[0], mics=[])
-        saved = dict(id='stereo', name='Camera', camera_muted=False, camera_mode='combined', mics=[])
+        saved = dict(id='stereo', name='Camera', camera_muted=False, camera_mode='combined', camera_tracks=1, disabled_tracks=[], mics=[])
         _verify_takes([take], [saved])
         with self.assertRaises(ValueError):
             _verify_takes([take], [dict(saved, camera_muted=True)])
         with self.assertRaises(ValueError):
-            _verify_takes([dict(take,listen=[])], [saved])
+            _verify_takes([take], [dict(saved,disabled_tracks=[1])])
 
     def test_synced_take_uses_retained_sources_and_ignores_unready_or_bad_ranges(self):
         from ditnotes.premiere_bridge import _synced_takes

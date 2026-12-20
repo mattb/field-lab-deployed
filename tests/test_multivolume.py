@@ -52,6 +52,105 @@ class MultiVolumeTests(unittest.TestCase):
         thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         def cleanup():server.shutdown();server.server_close();thread.join(3)
         self.addCleanup(cleanup);return server
+    def test_cross_primary_transcript_search_and_scoped_chat(self):
+        from ditnotes.multivolume import _chat_speech
+        self.library.refresh()
+        camera = copy.deepcopy(self.library._snapshot('old'))
+        mic = copy.deepcopy(self.library._snapshot('annex'))
+        camera['catalog']['assets'][0].update(duration=10,kind='video',recording_day='2026-12-24',
+            timecode_audio=dict(kind='camera',clock=100))
+        mic['catalog']['assets'][0].update(duration=20,kind='audio',recording_day='2026-12-24',
+            name='TX1.wav',timecode_audio=dict(kind='wave',clock=103))
+        self.connected['annex']=False
+        with patch.object(self.library,'_snapshot',side_effect={'old':camera,'annex':mic}.get):
+            catalog, vectors = self.library._shoot_pair(with_vectors=True)
+            docs = catalog['search_projection']['documents']
+            matches = [d for d in docs if d['assetId']=='old::same-asset' and d['text']=='annex spoken words']
+            row, = matches
+            self.assertEqual(row['seconds'],3)
+            self.assertEqual({d['id'] for d in docs}, {v['document_id'] for v in vectors['vectors']})
+            scoped = _chat_speech(camera, 'old', catalog, vectors)
+            self.assertEqual(scoped['catalog']['assets'][0]['combined_transcript'][1]['start'], 3)
+            self.assertEqual({d['assetId'] for d in scoped['catalog']['search_projection']['documents']}, {'same-asset'})
+            self.assertIn(row['original_document_id'],{v['document_id'] for v in scoped['vectors']['vectors']})
+            self.assertNotIn('combined_transcript', camera['catalog']['assets'][0])
+            mic['vectors']['revision']['text']='different'
+            incompatible = self.library.vectors()
+            self.assertTrue(incompatible['partial'])
+            self.assertNotIn(row['id'], {v['document_id'] for v in incompatible['vectors']})
+
+    def test_premiere_uses_only_linked_external_originals(self):
+        from ditnotes.premiere_audio import inventory_provider
+        from ditnotes.premiere_bridge import build_snapshot
+        from ditnotes.project_store import ProjectStore
+        from ditnotes.catalog_index import Snapshots
+        for pid,kind,clock in [('old','embedded',100),('annex','wave',101)]:
+            notes = self.project(pid)/'_DIT_NOTES'
+            (notes/'current.json').unlink()
+            name = 'TX02.wav' if pid=='annex' else 'clip.mp4'
+            (self.project(pid)/name).write_bytes(b'sample')
+            asset = dict(id='source',name=name,relative_path=name,duration=20,
+                         content_id='hash-'+pid,recording_day='2026-12-23',
+                         kind='audio' if kind=='wave' else 'video',timecode_audio=dict(kind=kind,clock=clock))
+            assets = [asset]
+            if pid=='annex':
+                assets.append(dict(asset,id='unused',relative_path='other.wav',recording_day='2026-12-25'))
+            (notes/'catalog.json').write_text(json.dumps(dict(project=dict(id=pid+'-project'),assets=assets)))
+        self.library.refresh()
+        project = self.project('old')
+        catalog = inventory_provider(Snapshots(project).inventory,self.library,'old')
+        with ProjectStore(project/'_DIT_NOTES/project.sqlite3','old-project') as store:
+            snapshot = build_snapshot(project,catalog(),store)
+            self.assertEqual(len(snapshot['assets']),2)
+            self.assertEqual(snapshot['synced_takes'][0]['mics'][0]['asset_id'],'annex::source')
+            self.assertIn(str(self.project('annex')/'TX02.wav'),[a['path'] for a in snapshot['assets']])
+            self.connected['annex']=False
+            self.assertNotIn('synced_takes',build_snapshot(project,catalog(),store))
+            self.connected['annex']=True
+            self.assertEqual(snapshot,build_snapshot(project,catalog(),store))
+
+    def test_cross_audio_background_restart_and_invalidation(self):
+        for pid, kind, clock in [('old','embedded',100), ('annex','wave',101)]:
+            notes = self.project(pid)/'_DIT_NOTES'
+            (notes/'current.json').unlink()
+            asset = dict(id='source',name='clip.mp4',relative_path='clip.mp4',duration=20,
+                         content_id='hash-'+pid,recording_day='2026-12-23',
+                         kind='audio' if kind=='wave' else 'video',timecode_audio=dict(kind=kind,clock=clock),
+                         transcript=[dict(start=5,end=7,text=pid+' recorded.')])
+            (notes/'catalog.json').write_text(json.dumps(dict(project=dict(id=pid+'-project'),assets=[asset])))
+        def camera(library):
+            return next(a for a in library.catalog()['assets'] if a['primary_id']=='old')
+        started, finish = threading.Event(), threading.Event()
+        def compare(*args):
+            started.set()
+            finish.wait(4)
+            return dict(status='offset',correction_seconds=.125,
+                        points=[dict(camera_seconds=t,correction_seconds=.125,score=11) for t in (2,9)])
+        with patch('ditnotes.audio_alignment.compare_audio',side_effect=compare) as measure:
+            self.library.refresh()
+            self.assertTrue(started.wait(2))
+            before = self.library.catalog()['catalog_revision']
+            self.assertEqual(camera(self.library)['synced_audio'][0]['offset_seconds'],1)
+            finish.set()
+            self.library._audio_worker.join(5)
+            self.assertNotEqual(self.library.catalog()['catalog_revision'],before)
+            corrected = camera(self.library)
+            self.assertEqual(corrected['synced_audio'][0]['offset_seconds'],1.125)
+            self.assertEqual(corrected['combined_transcript'][1]['start'],6.125)
+            self.connected['annex']=False
+            restarted=MultiVolumeLibrary(self.shared,probe=self.probe);self.addCleanup(restarted.close)
+            self.assertEqual(camera(restarted)['synced_audio'],corrected['synced_audio'])
+            self.assertEqual(restarted.cross_audio_revision,self.library.cross_audio_revision)
+            self.connected['annex']=True
+            restarted.refresh()
+            restarted._audio_worker.join(5)
+            measure.assert_called_once()
+            restarted._snapshot('annex')['catalog']['assets'][0]['content_id']='new'
+            self.assertEqual(camera(restarted)['synced_audio'][0]['offset_seconds'],1)
+            restarted._snapshot('annex')['catalog']['assets'][0]['content_id']='hash-annex'
+            restarted._snapshot('old')['catalog']['assets'][0]['audio_overrides']={'annex::source':2}
+            self.assertEqual(camera(restarted)['synced_audio'][0]['offset_seconds'],2)
+
     def test_osmo_preview_stays_on_selected_primary(self):
         for pid in ['old','annex']:
             project=self.project(pid)

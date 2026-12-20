@@ -69,6 +69,8 @@ class StaticExportSafety(unittest.TestCase):
   clip['timecode_audio']=dict(ltc_channels=[0],listen_channels=[1],stream=1,private='PRIVATE_CLOCK')
   link=dict(asset_id='mic',offset_seconds=-2,start=0,end=12,channel_label='PRIVATE_LABEL',path='PRIVATE_PATH')
   clip['synced_audio']=[link,dict(link,asset_id='PRIVATE_MISSING'),dict(link,end=18)]
+  row=dict(start=1,end=2,text='Hello',id='abc',source='TX02',sourceId='mic')
+  clip['combined_transcript']=clip['synced_transcript']=[dict(row,path='PRIVATE_WAV'),dict(row,sourceId='PRIVATE_MISSING')]
   (self.project/'tx.wav').write_bytes(b'original wave')
   self.catalog['assets'].append(dict(id='mic',name='TX02_test.wav',kind='audio',duration=15,relative_path='tx.wav'))
   self.publish()
@@ -78,8 +80,9 @@ class StaticExportSafety(unittest.TestCase):
   text=(self.output/'data/catalog.json').read_text()
   self.assertNotIn('PRIVATE_',text)
   exported=json.loads(text)['assets'][0]
+  for key in ('synced_transcript','combined_transcript'):self.assertEqual(exported[key],[row])
   self.assertEqual(exported['synced_audio'],[dict(asset_id='mic',offset_seconds=-2,start=0,end=12,channel_label='TX02')])
-  self.assertEqual(exported['timecode_audio'],dict(ltc_channels=[0]))
+  self.assertEqual(exported['timecode_audio'],dict(ltc_channels=[0],has_clean_audio=True))
   self.assertEqual((self.output/exported['original_url'][1:]).read_bytes(),b'synthetic video bytes')
   self.assertEqual((self.output/exported['preview_url'][1:]).read_bytes(),b'isolated mic')
 

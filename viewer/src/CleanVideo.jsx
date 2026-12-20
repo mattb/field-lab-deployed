@@ -11,7 +11,7 @@ export function voicePreview(asset,sample){
 }
 
 // Never let an unsupported browser fall back to playing raw timecode.
-export function CleanVideo({mediaRef,clean,src,onError,...props}){
+export function CleanVideo({as:Element="video",mediaRef,clean,src,onError,...props}){
   const error=useRef(onError);
   error.current=onError;
   useEffect(()=>{
@@ -33,5 +33,5 @@ export function CleanVideo({mediaRef,clean,src,onError,...props}){
     start().catch(fail);
     return ()=>{closed=true;hls?.destroy();video.removeAttribute('src');video.load();};
   },[mediaRef,clean,src]);
-  return <video key={clean?'clean':'original'} {...props} onError={onError} ref={mediaRef} src={clean?undefined:src}/>;
+  return <Element key={clean?'clean':'original'} {...props} onError={onError} ref={mediaRef} src={clean?undefined:src}/>;
 }

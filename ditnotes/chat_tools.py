@@ -10,6 +10,7 @@ class FootageTools:
         self.server=server;self.notify=notify;self.pool={};self.shown=[];self.lock=threading.Lock();self.node=None;self.evidence_checks=0;self.inspected=set();self.required_face_groups=[];self.combined_search=None
         pair=read_snapshot(server.project)
         if not pair:raise ValueError('The project search index is not ready')
+        if hasattr(server,'chat_pair'):pair=server.chat_pair(pair)
         self.catalog=pair['catalog'];self.assets={a['id']:a for a in self.catalog['assets']}
         self.documents=self.catalog['search_projection']['documents']
         self.node=subprocess.Popen([str(server.tool_root/'bin/node'),str(server.tool_root/'search/chat-search.mjs')],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,bufsize=1)
@@ -148,7 +149,7 @@ class FootageTools:
         state=self.refresh_identity();content=a['content_id'];entities={f['id']:f for f in state['faces']}
         self.notify('Reading clip',{'filename':a['name'],'start':start,'end':end})
         return {'asset_id':asset_id,'filename':a['name'],'duration':a['duration'],
-                'transcript':[s for s in a.get('transcript',[]) if s['start']<end and s['end']>start][:80],
+                'transcript':[s for s in a.get('combined_transcript', a.get('transcript',[])) if s['start']<end and s['end']>start][:80],
                 'visual_notes':[{'seconds':h['seconds'],'text':h['note']} for h in a.get('highlights',[]) if start<=h['seconds']<=end],
                 'voices_heard':[{k:v for k,v in o.items() if k in ('person_id','start','end','identity_basis')} for o in state['observations'] if o['content_id']==content and o['start']<end and o['end']>start],
                 'faces_seen':[{'face_id':o['face_id'],'seconds':o['seconds'],'name':entities.get(o['face_id'],{}).get('name'),'name_source':'operator_face_group_label' if entities.get(o['face_id'],{}).get('name') else None,'appearance_basis':'local_face_embedding_group','bbox':o.get('bbox'),'status':o.get('status')} for o in state['face_observations'] if o['content_id']==content and start<=o['seconds']<=end],

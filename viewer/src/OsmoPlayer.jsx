@@ -1,6 +1,7 @@
 import React, {useEffect,useRef,useState} from 'react';
 import {stamp} from './data.js';
 import './osmo.css';
+import {smoother} from './osmo-motion.js';
 
 // Sample the two circular images directly. This is a viewing approximation,
 // without the camera-specific calibration or stabilization of a final stitch.
@@ -21,15 +22,22 @@ function renderer(canvas,video,view) {
     varying vec2 uv;
     uniform vec4 camera;
     uniform sampler2D lenses;
+    uniform vec2 correction;
+    vec4 lens(vec3 d,float side){
+      float r=acos(clamp(side*d.z,-1.,1.))/radians(97.);
+      vec2 xy=vec2(side*d.x,-d.y)/max(length(d.xy),0.00001);
+      return texture2D(lenses,vec2(0.5-side*0.25,0.5)+min(r,.999)*xy*vec2(0.25,0.5));
+    }
     void main(){
       vec3 d=normalize(vec3(uv.x*camera.z,uv.y,camera.w));
       float a=camera.x,b=camera.y;
       d.yz=mat2(cos(b),-sin(b),sin(b),cos(b))*d.yz;
       d.xz=mat2(cos(a),-sin(a),sin(a),cos(a))*d.xz;
-      float side=d.z>=0.0?1.0:-1.0;
-      float r=acos(clamp(abs(d.z),0.,1.))/radians(95.);
-      vec2 xy=vec2(side*d.x,-d.y)/max(length(d.xy),0.00001);
-      gl_FragColor=texture2D(lenses,vec2(0.5-side*0.25,0.5)+r*xy*vec2(0.25,0.5));
+      float u=correction.x,v=correction.y;
+      d.xz=mat2(cos(u),-sin(u),sin(u),cos(u))*d.xz;
+      d.yz=mat2(cos(v),-sin(v),sin(v),cos(v))*d.yz;
+      // Feather two degrees on either side of the seam.
+      gl_FragColor=mix(lens(d,-1.),lens(d,1.),smoothstep(-.035,.035,d.z));
     }`);
   gl.linkProgram(program);
   if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error('Could not draw panorama');
@@ -43,14 +51,21 @@ function renderer(canvas,video,view) {
   gl.bindTexture(gl.TEXTURE_2D,tex);
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
   for(const key of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D,key,gl.CLAMP_TO_EDGE);
+  const offset=gl.getUniformLocation(program,'correction');
+  let estimate,delta=[0,0];
   function draw(){
     if(video.readyState<2)return;
     const {yaw,pitch,zoom}=view.current;
     gl.uniform4f(camera,yaw,pitch,canvas.width/canvas.height,zoom);
+    gl.uniform2fv(offset,delta);
     gl.drawArrays(gl.TRIANGLES,0,3);
   }
   function frame(){
     if(video.readyState<2)return;
+    if(view.current.smooth){
+      try {estimate??=smoother();delta=estimate(video);}
+      catch {estimate=null;delta=[0,0];}
+    }else {estimate=null;delta=[0,0];}
     gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,video);
     draw();
   }
@@ -66,7 +81,7 @@ function renderer(canvas,video,view) {
   for(const event of ['loadeddata','seeked','pause'])video.addEventListener(event,frame);
   if(video.requestVideoFrameCallback) next();
   else video.addEventListener('timeupdate',frame);
-  return {draw,dispose(){
+  return {draw,frame,dispose(){
     resize.disconnect();
     if(token!==undefined)video.cancelVideoFrameCallback(token);
     for(const event of ['loadeddata','seeked','pause','timeupdate'])video.removeEventListener(event,frame);
@@ -78,6 +93,7 @@ const initial=()=>({yaw:0,pitch:0,zoom:1.45});
 export function OsmoPlayer({src,mediaRef,onReady,onTime,playhead}){
   const fallbackPreview=useRef(),canvas=useRef(),view=useRef(initial()),render=useRef(),drag=useRef();
   const [playing,play]=useState(false),[muted,mute]=useState(false),[duration,setDuration]=useState(0);
+  const [smooth,setSmooth]=useState(false);
   const [status,setStatus]=useState('Loading 360° preview…'),[flat,setFlat]=useState(false);
   useEffect(()=>{
     const video=mediaRef.current;
@@ -170,9 +186,12 @@ export function OsmoPlayer({src,mediaRef,onReady,onTime,playhead}){
     </div>
     <div className="osmo-bar">{flat?'Dual lens preview · Enable WebGL to look around':<>
       <span>360° preview · Drag to look around</span>
+      <label><input type="checkbox" checked={smooth} onChange={e=>{
+        view.current.smooth=e.target.checked;setSmooth(e.target.checked);render.current?.frame();
+      }}/> Smooth motion</label>
       <button onClick={()=>zoom(.8)} aria-label="Zoom out">−</button>
       <button onClick={()=>zoom(1.25)} aria-label="Zoom in">+</button>
-      <button onClick={()=>{view.current=initial();render.current?.draw();}}>Reset view</button>
+      <button onClick={()=>{view.current={...initial(),smooth};render.current?.draw();}}>Reset view</button>
     </>}</div>
   </section>;
 }

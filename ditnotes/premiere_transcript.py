@@ -87,7 +87,8 @@ def _language(track):
 def _local_people(track, observations, people):
     stream = track.get('stream_index', 0)
     revision = track.get('diarization', {}).get('model', {}).get('revision', '')
-    prefix = f'stream-{stream}:diar-{revision[:12]}:' if revision else None
+    from .transcript_health import routing_key
+    prefix = f'stream-{stream}:{routing_key(track)}diar-{revision[:12]}:' if revision else None
     candidates = {}
     for row in observations:
         local = row['local_speaker']

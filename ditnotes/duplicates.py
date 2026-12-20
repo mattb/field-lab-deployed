@@ -132,6 +132,10 @@ def review(project):
         references = _references(db) if any(len(m)>1 for m in by_hash.values()) else set()
         paired = (db.execute("SELECT 1 FROM sqlite_master WHERE name='premiere_bridge_config'").fetchone()
                   and db.execute('SELECT 1 FROM premiere_bridge_config WHERE id=1').fetchone())
+        # An outstanding snapshot may already have reached Premiere. Wait for
+        # its acknowledgement before spending time comparing large files.
+        waiting = db.execute("SELECT status FROM premiere_bridge_operations "
+                             "WHERE status NOT IN ('saved','cancelled') ORDER BY revision LIMIT 1").fetchone() if paired else None
         for digest, members in by_hash.items():
             if len(members) < 2:
                 continue
@@ -161,7 +165,7 @@ def review(project):
     candidates = [(g['digest'], g['keep'], c['asset'], c['path'], g['size'])
                   for g in groups for c in g['copies'] if c['delete']]
     plan = hashlib.sha256(json.dumps(sorted(candidates)).encode()).hexdigest()
-    return dict(project=identity, paired=bool(paired), plan=plan, groups=groups, checking=checking, history=history, unresolved=unresolved)
+    return dict(project=identity, paired=bool(paired), waiting_for_sync=waiting[0] if waiting else None, plan=plan, groups=groups, checking=checking, history=history, unresolved=unresolved)
 
 
 def _move(source, destination):
@@ -385,6 +389,7 @@ def _settle_cleanup(project, db=None):
         raise ValueError('Reconnect the original project to finish cleanup.')
     state = _read(notes / 'state.json')
     changed = set()
+    removed = []
     for item in batch['items']:
         if not OPERATION.fullmatch(item['id']):
             raise ValueError('Check the interrupted cleanup in Finder.')
@@ -398,14 +403,46 @@ def _settle_cleanup(project, db=None):
         record = state['paths'].get(relative)
         if not os.path.lexists(source):
             changed.add(relative)
+            # A retry after state publication must also rebuild the survivor.
+            changed.add(item['keep'])
             if record and record['asset_id'] == item['asset'] and record.get('sha256') == item['digest']:
                 keeper = state['paths'].get(item['keep'])
                 if keeper and keeper.get('sha256') == item['digest']:
                     keeper['retired_ids'] = sorted({*keeper.get('retired_ids', []), record['asset_id'],
                                                     *record.get('retired_ids', [])})
-                    changed.add(item['keep'])
+                    if record.get('audio_overrides'):
+                        removed.append((record, keeper))
                 del state['paths'][relative]
     if changed:
+        from .audio_timecode import canonical_choices
+        aliases = {key: row['asset_id'] for row in state['paths'].values()
+                   for key in row.get('retired_ids', [])}
+        history = {}
+        for relative, row in state['paths'].items():
+            current = row.get('audio_overrides')
+            if current:
+                merged = canonical_choices(current, aliases)
+                if current != merged:
+                    history[row['asset_id']] = current
+                    row['audio_overrides'] = merged
+                    changed.add(relative)
+        for record, keeper in removed:
+            history[record['asset_id']] = record['audio_overrides']
+            choices = keeper.setdefault('audio_overrides', {})
+            for key, offset in canonical_choices(record['audio_overrides'], aliases).items():
+                choices.setdefault(key, offset)
+        # Journal displaced choices before replacing state. Recovery may run
+        # after a committed SQL write, so the audit is idempotent per batch.
+        if history:
+            batch['audio_history'] = history
+            atomic_json(journal, batch)
+        if batch.get('audio_history'):
+            payload = json.dumps(dict(cleanup=batch['items'][0]['id'], choices=batch['audio_history']),
+                                 sort_keys=True)
+            db.execute("""INSERT INTO audit(operation,payload,created_at)
+                       SELECT 'audio_sync_cleanup',?,? WHERE NOT EXISTS (
+                       SELECT 1 FROM audit WHERE operation='audio_sync_cleanup' AND payload=?)""",
+                       (payload,time.time(),payload))
         atomic_json(notes / 'state.json', state)
         _catalog(notes, identity, state['paths'], changed=changed)
         db.execute("UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='edit_revision'")
@@ -458,6 +495,8 @@ def _delete(project, request, check):
         if recover_locked(project):
             raise ValueError('Check the interrupted move in Finder.')
         snapshot = review(project)
+    if snapshot.get('waiting_for_sync'):
+        raise ValueError('Let Premiere finish syncing, then try again.')
     identity = snapshot['project']
     if identity != request.get('project') or snapshot['plan'] != request.get('plan'):
         raise ValueError('The file list changed. Refresh Duplicates.')

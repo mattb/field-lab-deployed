@@ -118,8 +118,10 @@ class MetadataAPI:
  def browse(self):
   self.ensure_people_ready()
   """Cached navigation projection, with no embeddings or voice windows."""
+  from .transcript_health import active_speaker, voice_routes
   catalog=self._inventory();assets=catalog.get('assets',[])
-  known={a.get('content_id') or a['id'] for a in assets}
+  routes={(a.get('content_id') or a['id']):voice_routes(a) for a in assets}
+  known=routes.keys()
   signature=tuple((a['id'],a.get('content_id'),a.get('relative_path')) for a in assets)
   if not (self.server.project/'_DIT_NOTES/project.sqlite3').is_file():return {'tags':[],'faces':[],'asset_times':{}}
   with self.store(catalog) as store:
@@ -128,7 +130,7 @@ class MetadataAPI:
    try:
     revision=store.edit_revision
     cached=getattr(self,'_browse_cache',None)
-    if cached and cached[0]==(signature,revision):return cached[1]
+    if cached and cached[0]==(signature,revision,routes):return cached[1]
     if getattr(self,'_browse_time_signature',None)!=signature:
      self._browse_times={}
      for a in assets:
@@ -163,13 +165,14 @@ class MetadataAPI:
      pid=face_subject.get(f['id'])
      if pid:present[pid]['visible'].update(f['contents']);present[pid]['sample']=present[pid]['sample'] or f['sample']
     voice_roots={r['id']:r['merged_into'] for r in store.db.execute('SELECT id,merged_into FROM people')}
-    for r in store.db.execute('SELECT DISTINCT person_id,content_id FROM observations'):
+    for r in store.db.execute('SELECT DISTINCT person_id,content_id,local_speaker FROM observations'):
+     if not active_speaker(routes.get(r['content_id']),r['local_speaker']):continue
      current=r['person_id']
      while voice_roots.get(current):current=voice_roots[current]
      pid=voice_subject.get(current)
      if pid and r['content_id'] in known:present[pid]['heard'].add(r['content_id'])
     result['people']=[dict(id=p['id'],name=p['name'],name_conflict=p['name_conflict'],created_at=p['created_at'],contents=sorted(present[p['id']]['visible']|present[p['id']]['heard']),visible_contents=sorted(present[p['id']]['visible']),heard_contents=sorted(present[p['id']]['heard']),sample=present[p['id']]['sample']) for p in subjects]
-    self._browse_cache=((signature,revision),result)
+    self._browse_cache=((signature,revision,routes),result)
     return result
    finally:store.db.rollback()
  def people_review(self):
@@ -178,7 +181,8 @@ class MetadataAPI:
   catalog=self._inventory()
   with self.store(catalog) as store:
    store.ensure_unified_people()
-   revision=store.edit_revision;signature=(revision,tuple((a['id'],a.get('content_id')) for a in catalog.get('assets',[])))
+   from .transcript_health import voice_routes
+   revision=store.edit_revision;signature=(revision,tuple((a['id'],a.get('content_id'),voice_routes(a)) for a in catalog.get('assets',[])))
    cached=getattr(self,'_people_review_cache',None)
    if cached and cached[0]==signature:return cached[1]
    with store._transaction():result=review_people(store,catalog)
@@ -270,7 +274,7 @@ class MetadataAPI:
     # Revision gap is durable; retry periodically without dropping edits.
     if self.stop.wait(5):break
 
-ACTIONS={'/api/people/combine-many','/api/metadata/copy','/api/metadata/undo-copy','/api/people/note','/api/people/reject','/api/people/name','/api/people/combine','/api/people/detach','/api/people/undo','/api/asset-tags','/api/face/reject-voice','/api/face/review','/api/people/merge','/api/face/merge','/api/people/split','/api/face/split','/api/name','/api/face/name','/api/face/link','/api/face/unlink','/api/annotation','/api/annotation/update','/api/annotation/remove-inherited','/api/link/accept','/api/link/reject'}
+ACTIONS={'/api/synced-audio','/api/people/combine-many','/api/metadata/copy','/api/metadata/undo-copy','/api/people/note','/api/people/reject','/api/people/name','/api/people/combine','/api/people/detach','/api/people/undo','/api/asset-tags','/api/face/reject-voice','/api/face/review','/api/people/merge','/api/face/merge','/api/people/split','/api/face/split','/api/name','/api/face/name','/api/face/link','/api/face/unlink','/api/annotation','/api/annotation/update','/api/annotation/remove-inherited','/api/link/accept','/api/link/reject'}
 def handle_post(handler):
  path=urlsplit(handler.path).path
  if path not in ACTIONS:return False
@@ -283,7 +287,10 @@ def handle_post(handler):
   if not 0<length<=1024*1024:raise ValueError('Invalid request size')
   values=json.loads(handler.rfile.read(length))
   if not isinstance(values,dict):raise ValueError('Expected a JSON object')
-  result=handler.server.metadata.mutate(path,values)
+  if path=='/api/synced-audio':
+   from .audio_edits import edit_audio
+   result=edit_audio(handler.server,values)
+  else:result=handler.server.metadata.mutate(path,values)
  except TagConflict as e:handler._json({'error':'People changed in another session. Your entry is kept; refresh and review before saving.' if e.current.get('entity')=='people' else str(e),'current':e.current},False,409)
  except Exception as e:
   owner=getattr(handler.server,'parent',handler.server)

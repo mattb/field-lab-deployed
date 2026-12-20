@@ -45,7 +45,7 @@ export function IngestProgress({status, assets}) {
   if (!status) return null;
   const {stage, phase, bytes_read, bytes_total, bytes_per_second, eta_seconds, current} = status;
   if (phase === 'waiting_for_database' || status.queue_unavailable) return <div role="status">
-    Waiting for Library access. Field Lab will retry automatically. If this continues, choose Export diagnostics.
+    {status.database_action || 'Waiting for Library access. Field Lab will retry automatically. If this continues, choose Export diagnostics.'}
   </div>;
   if (phase === 'waiting_for_drive' || phase === 'error') {
     return <div role="status" className="ingest-status">{phase === 'error' ?

@@ -4,81 +4,147 @@ import re
 import subprocess
 import sys
 
-from .osmo import _duration, _playlist, _run, _SEGMENT, _slots
+from .osmo import _playlist, _run, _SEGMENT, _slots
 
 
 def _audio(info):
-    """Map only allowlisted channels. Never fall back to the original mix."""
-    stream = info["stream"]
-    listen, tone = info["listen_channels"], info["ltc_channels"]
+    """Preserve stereo pairs, center unpaired mics and never mix timecode."""
+    rows = info.get("audio_streams", [info])
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 64:
+        raise ValueError("Invalid audio tracks")
+    by_stream = {}
+    for row in rows:
+        stream, listen, tone = row["stream"], row["listen_channels"], row["ltc_channels"]
+        count = row.get("channels") or 64
+        if (
+            type(stream) is not int
+            or not 0 <= stream < 128
+            or stream in by_stream
+            or type(count) is not int
+            or not 1 <= count <= 64
+            or not isinstance(listen, list)
+            or not isinstance(tone, list)
+            or any(type(c) is not int or not 0 <= c < count for c in listen + tone)
+            or len(set(listen + tone)) != len(listen + tone)
+        ):
+            raise ValueError("Invalid playback channels")
+        by_stream[stream] = row
     if (
-        type(stream) is not int
-        or not 0 <= stream < 128
-        or not isinstance(listen, list)
-        or not isinstance(tone, list)
-        or not tone
-        or any(type(c) is not int or not 0 <= c < 64 for c in listen + tone)
-        or set(listen).intersection(tone)
+        not info["ltc_channels"]
+        or by_stream.get(info["stream"], {}).get("ltc_channels") != info["ltc_channels"]
     ):
-        raise ValueError("Invalid playback channels")
-    if not listen:
+        raise ValueError("Timecode mapping changed")
+    active = [row for row in rows if row["listen_channels"]]
+    if not active:
         return ["-an"]
-    mix = "+".join("c" + str(c) for c in sorted(set(listen)))
-    return ["-map", f"0:{stream}", "-af", "pan=mono|c0<" + mix, "-ar", "48000"]
+    if len(active) == 1 and len(active[0]["listen_channels"]) == 1:
+        return [
+            "-map",
+            f"0:{active[0]['stream']}",
+            "-af",
+            f"pan=mono|c0<c{active[0]['listen_channels'][0]}",
+            "-ar",
+            "48000",
+        ]
+    # Extra channels are often completely silent. Avoid dividing the live mic
+    # by their count. Limit only when simultaneously active inputs would clip.
+    filters = []
+    for n, row in enumerate(active):
+        channels = row["listen_channels"]
+
+        def side(i):
+            return "+".join(f"c{c}" for c in channels if c % 2 == i or (c ^ 1) not in channels)
+
+        filters.append(f"[0:{row['stream']}]pan=stereo|c0={side(0)}|c1={side(1)}[s{n}]")
+    inputs = "".join(f"[s{i}]" for i in range(len(active)))
+    mix = f"amix=inputs={len(active)}:normalize=0:duration=longest," if len(active) > 1 else ""
+    filters.append(inputs + mix + "alimiter=limit=0.98:level=false:latency=true[out]")
+    return ["-filter_complex", ";".join(filters), "-map", "[out]", "-ar", "48000"]
 
 
-def _segment(source, start, audio):
-    # Decode only the requested window. A keyframe starts every independent segment.
+def _probe(source, container, program="ffprobe"):
+    import json
+
+    result = _run(
+        source,
+        [
+            str(program),
+            "-v",
+            "error",
+            "-f",
+            container,
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "format=duration:stream=codec_name,pix_fmt,width,height",
+            "-of",
+            "json",
+            "{source}",
+        ],
+        12,
+    )
+    data = json.loads(result)
+    duration = float(data["format"]["duration"])
+    if not 0 < duration <= 86400:
+        raise ValueError("Invalid media duration")
+    return duration, next(iter(data.get("streams", [])), {})
+
+
+def _encode(video, hardware):
+    # Keep source dimensions on standard camera footage up to UHD/DCI 4K.
+    # Larger frames need a bounded browser decode size and segment budget.
+    pixels = min(4096 * 2160, int(video.get("width", 1920)) * int(video.get("height", 1080)))
+    bitrate = max(3, min(32, round(pixels / 300000)))
     args = [
-        "ffmpeg",
-        "-nostdin",
-        "-v",
-        "error",
-        "-ss",
-        str(start),
-        "-threads",
-        "3",
-        "-f",
-        "mov",
-        "-i",
-        "{source}",
-        "-t",
-        str(_SEGMENT),
-        "-map",
-        "0:v:0",
+        "-vf",
+        "scale=w='min(if(gte(iw,ih),4096,2160),iw)':h='min(if(gte(iw,ih),2160,4096),ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+        "-pix_fmt",
+        "yuv420p",
+        "-b:v",
+        f"{bitrate}M",
+        "-maxrate",
+        f"{bitrate*2}M",
+        "-bufsize",
+        f"{bitrate*2}M",
+    ]
+    if hardware:
+        return args + ["-c:v", "h264_videotoolbox", "-allow_sw", "1"]
+    return args + ["-c:v", "libx264", "-threads", "3", "-preset", "veryfast"]
+
+
+def _segment(source, start, audio, container="mov", video=None):
+    # Each range must start at a keyframe to support precise arbitrary seeks.
+    args = ["ffmpeg", "-nostdin", "-v", "error", "-ss", str(start)]
+    inputs = ["-threads", "3", "-f", container, "-i", "{source}", "-t", str(_SEGMENT)]
+    output = [
         *audio,
         "-c:a",
         "aac",
         "-b:a",
-        "128k",
+        "256k",
         "-filter_threads",
         "2",
-        "-vf",
-        "scale=w='min(1280,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
-        "-pix_fmt",
-        "yuv420p",
-        "-b:v",
-        "3M",
-        "-bf",
-        "0",
         "-output_ts_offset",
         str(start),
         "-muxdelay",
         "0",
+        "-f",
+        "mpegts",
+        "pipe:1",
     ]
-    end = ["-f", "mpegts", "pipe:1"]
+    if container == "wav":
+        return _run(source, args + inputs + ["-vn"] + output, 15)
+    inputs += ["-map", "0:v:0", "-bf", "0"]
     if sys.platform == "darwin":
-        try:
-            accelerated = (
-                args[: args.index("-threads")] + ["-hwaccel", "videotoolbox"] + args[args.index("-threads") :]
-            )
-            return _run(source, accelerated + ["-c:v", "h264_videotoolbox", "-allow_sw", "1"] + end, 30)
-        except subprocess.CalledProcessError:
-            source.seek(0)
-    return _run(source, args + ["-c:v", "libx264", "-threads", "3", "-preset", "veryfast"] + end, 30)
+        for accelerate in (["-hwaccel", "videotoolbox"], []):
+            try:
+                return _run(source, args + accelerate + inputs + _encode(video or {}, True) + output, 30)
+            except subprocess.CalledProcessError:
+                source.seek(0)
+    return _run(source, args + inputs + _encode(video or {}, False) + output, 30)
 
 
-def _sample(source, start, length, audio):
+def _sample(source, start, length, audio, container="mov"):
     return _run(
         source,
         [
@@ -89,7 +155,7 @@ def _sample(source, start, length, audio):
             "-ss",
             str(start),
             "-f",
-            "mov",
+            container,
             "-i",
             "{source}",
             "-t",
@@ -98,6 +164,8 @@ def _sample(source, start, length, audio):
             *audio,
             "-c:a",
             "aac",
+            "-b:a",
+            "256k",
             "-movflags",
             "frag_keyframe+empty_moov",
             "-f",
@@ -118,7 +186,7 @@ def serve(handler, root, relative, catalog, query, head):
     sample = re.fullmatch(r"listen=sample&start=([0-9]{1,8})&length=([0-9]{1,5})", query)
     if (
         not info
-        or Path(relative).suffix.lower() not in (".mov", ".mp4", ".m4v")
+        or Path(relative).suffix.lower() not in (".mov", ".mp4", ".m4v", ".wav", ".wave")
         or not (segment or sample or query == "listen=playlist")
     ):
         handler.send_error(404)
@@ -129,20 +197,24 @@ def serve(handler, root, relative, catalog, query, head):
     try:
         audio = _audio(info)
         with _open_file(root, relative) as source:
-            duration = _duration(source)
+            container = "wav" if Path(relative).suffix.lower() in (".wav", ".wave") else "mov"
+            duration, video = _probe(source, container)
+            if audio == ["-an"] and container == "wav":
+                handler.send_error(404)
+                return
             source.seek(0)
             if segment:
                 start = int(segment[1])
                 if start % _SEGMENT or start >= duration:
                     handler.send_error(404)
                     return
-                body, mime = _segment(source, start, audio), "video/mp2t"
+                body, mime = _segment(source, start, audio, container, video), "video/mp2t"
             elif sample:
                 start, length = int(sample[1]) / 1000, int(sample[2]) / 1000
-                if start >= duration or not 0 < length <= 60 or not info["listen_channels"]:
+                if start >= duration or not 0 < length <= 60 or audio == ["-an"]:
                     handler.send_error(404)
                     return
-                body, mime = _sample(source, start, length, audio), "audio/mp4"
+                body, mime = _sample(source, start, length, audio, container), "audio/mp4"
             else:
                 body, mime = _playlist(relative, duration, "listen"), "application/vnd.apple.mpegurl"
     except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError):

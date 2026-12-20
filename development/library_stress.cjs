@@ -13,8 +13,9 @@ const assert = require("assert/strict");
   const txt = (text) => page.getByText(text, { exact: true }),
     click = async (text) => txt(text).click();
   page.setDefaultTimeout(4000);
+  page.on("console",m=>{if(m.type()==="error" && /TypeError/.test(m.text()))console.log(m.text().slice(0,1100));});
   const errors = [];
-  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("pageerror", (e) => errors.push(e.stack));
   page.on("response", (r) => {
     // Single-project servers answer the optional multi-volume probe with 404.
     if (r.status() === 404 && new URL(r.url()).pathname === "/api/shoot") return;
@@ -145,11 +146,13 @@ const assert = require("assert/strict");
       /Fish under ice|Fish test caption|Card-000|DCIM|\.MP4/
     );
     const person={id:'human_demo',name:'',notes:'',aliases:[],members:[],face_samples:[],voice_samples:[],appearances:[]};
-    let acknowledge, dropped=false, readsFail=false;
+    let acknowledge, dropped=false, readsFail=false, writes=0;
     const gate=new Promise(resolve=>{acknowledge=resolve;});
     await page.route('**/api/people/review',r=>readsFail?r.abort():r.fulfill({json:{people:[person],candidates:[],history:[],edit_revision:1}}));
     await page.route('**/api/people/name',async r=>{
       await gate;
+      writes++;
+      if(writes===3)return r.abort();
       person.name=r.request().postDataJSON().name;
       if(dropped)return r.abort();
       await r.fulfill({json:{person_id:person.id}});
@@ -165,14 +168,22 @@ const assert = require("assert/strict");
     acknowledge();
     await txt('Name saved.').waitFor();
     readsFail=false;
-    await click('Reload People');
+    await txt('Reload People').waitFor({state:'hidden',timeout:8000});
     await input.fill('Updated');
     assert.equal(await txt('Name saved.').count(),0);
     dropped=true;
     await click('Save name');
-    await txt('Save unconfirmed. Reload People to check before trying again.').waitFor();
-    await click('Reload People');
+    await txt('Name saved.').waitFor();
     await page.locator('.face-card').filter({hasText:'Updated'}).waitFor();
+    assert.equal(writes,2);
+    await input.fill('Draft');
+    await click('Save name');
+    await txt('Your entry is still here. Check it before saving again.').waitFor();
+    assert.equal(await input.inputValue(),'Draft');
+    assert.equal(writes,3);
+    await click('Save name');
+    await txt('Name saved.').waitFor();
+    assert.equal(writes,4);
     await page.unroute('**/api/people/name');
     await page.unroute('**/api/people/review');
     await page.locator('.nav-root').filter({hasText:'Files'}).click();
@@ -199,10 +210,17 @@ const assert = require("assert/strict");
       copies:[{asset:'a'+i,path:'first/'+i,available:true,delete:false},
               {asset:'b'+i,path:'repeat/'+i,delete:i%10===0,premiere:true,available:i%10===0}]
     }));
-    const fixture = r=>r.fulfill({json:{groups,paired:true,checking:56,history:[],unresolved:0}});
+    let waiting='queued';
+    const fixture = r=>r.fulfill({json:{groups,paired:true,waiting_for_sync:waiting,checking:56,history:[],unresolved:0}});
     await page.route('**/api/duplicates',fixture);
     await click("Duplicates");
     await txt("Delete 7 duplicates permanently · 50.21 GB").waitFor();
+    const deleteButton=page.getByRole('button',{name:/Delete 7 duplicates/});
+    assert.equal(await deleteButton.isDisabled(),true);
+    await page.getByText(/You can delete these copies once sync finishes/).waitFor();
+    waiting=null;
+    await page.getByText(/You can delete these copies once sync finishes/).waitFor({state:'hidden',timeout:8000});
+    assert.equal(await deleteButton.isEnabled(),true);
     assert.deepEqual(await page.locator('.duplicate-plan tbody td:first-child').allTextContents(),
       [0,10,20,30,40,50,60].map(i=>'repeat/'+i));
     assert.deepEqual(await page.locator('.duplicate-plan tbody td:nth-child(2)').allTextContents(),
@@ -225,6 +243,7 @@ const assert = require("assert/strict");
     assert.deepEqual(errors, []);
     console.log("permanent cleanup passed");
   } catch (e) {
+    console.error(errors);
     console.log((await page.locator("body").innerText()).slice(-700));
     throw e;
   } finally {

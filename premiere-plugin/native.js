@@ -1,5 +1,5 @@
 'use strict';
-const BUILD_ID='native-534a070b9f67';
+const BUILD_ID='native-8a5cd749bd70';
 // Deterministic native adapter. Source descriptions and transcripts are data.
 const NS='http://ns.adobe.com/premierePrivateProjectMetaData/1.0/';
 // Custom schema fields use their exact registered name; Column.* is for built-ins.
@@ -21,8 +21,8 @@ function validateTakes(e){
      !Array.isArray(t.tone)||!Array.isArray(t.listen))throw Error('Invalid synced camera');
   seen.add(t.camera_id);
   const channels=[...t.tone,...t.listen];
-  if((t.channels!=null&&(!Number.isInteger(t.channels)||t.channels<1||t.channels>16))||
-     new Set(channels).size!==channels.length||channels.some(c=>!Number.isInteger(c)||c<0||c>=(t.channels??16)))throw Error('Invalid timecode channels');
+  if((t.channels!=null&&(!Number.isInteger(t.channels)||t.channels<1||t.channels>64))||
+     new Set(channels).size!==channels.length||channels.some(c=>!Number.isInteger(c)||c<0||c>=(t.channels??64)))throw Error('Invalid timecode channels');
   const used=new Set();
   for(const m of t.mics){
    const mic=assets.get(m.asset_id);
@@ -33,7 +33,13 @@ function validateTakes(e){
   }
  }
 }
-function validate(e){if(e?.projection_version!=null&&![1,2,3].includes(e.projection_version)&&!(e.projection_version===4&&e.relink===true&&!e.command))throw Error('Unsupported native projection version');if(!e||e.protocol!==1||typeof e.project_id!=='string'||!e.project_id||!Number.isInteger(e.revision)||e.revision<1||!e.operation_id||!e.desired_hash||!Array.isArray(e.assets)||e.assets.length>10000||typeof e.native_project_path!=='string'||!e.native_project_path.startsWith('/')||!e.native_project_path.endsWith('.prproj'))throw Error('Invalid bridge request');const seen=new Set();for(const a of e.assets){if(!a.asset_id||seen.has(a.asset_id)||typeof a.path!=='string'||!a.path.startsWith('/')||(e.projection_version!==4&&(!Number.isFinite(a.duration)||a.duration<=0)))throw Error('Invalid asset');seen.add(a.asset_id);if(e.project_root&&(a.path!==e.project_root&&!a.path.startsWith(e.project_root+'/')))throw Error('Source lies outside paired Field Lab project');for(const m of a.markers||[])if(!m.id||typeof m.name!=='string'||!Number.isFinite(m.start)||!Number.isFinite(m.end)||m.start<0||m.end<m.start||m.end>a.duration+0.05)throw Error('Invalid marker range');for(const t of a.tags||[])token(t.id);}validateTakes(e);return e;}
+function linkedMicrophone(a){
+ const root=a.microphone_root;
+ return typeof root==='string'&&root.startsWith('/')&&root.length>1&&a.kind==='audio'&&
+  /^[A-Za-z0-9_-]+::.+/.test(a.asset_id)&&/[.]wave?$/i.test(a.path)&&
+  a.path===root+'/'+a.relative_path&&!a.path.slice(1).split('/').some(p=>!p||p==='.'||p==='..');
+}
+function validate(e){if(e?.projection_version!=null&&![1,2,3].includes(e.projection_version)&&!(e.projection_version===4&&e.relink===true&&!e.command))throw Error('Unsupported native projection version');if(!e||e.protocol!==1||typeof e.project_id!=='string'||!e.project_id||!Number.isInteger(e.revision)||e.revision<1||!e.operation_id||!e.desired_hash||!Array.isArray(e.assets)||e.assets.length>10000||typeof e.native_project_path!=='string'||!e.native_project_path.startsWith('/')||!e.native_project_path.endsWith('.prproj'))throw Error('Invalid bridge request');const seen=new Set();for(const a of e.assets){if(!a.asset_id||seen.has(a.asset_id)||typeof a.path!=='string'||!a.path.startsWith('/')||(e.projection_version!==4&&(!Number.isFinite(a.duration)||a.duration<=0)))throw Error('Invalid asset');seen.add(a.asset_id);if(e.project_root&&(a.path!==e.project_root&&!a.path.startsWith(e.project_root+'/'))&&!linkedMicrophone(a))throw Error('Source lies outside paired Field Lab project');for(const m of a.markers||[])if(!m.id||typeof m.name!=='string'||!Number.isFinite(m.start)||!Number.isFinite(m.end)||m.start<0||m.end<m.start||m.end>a.duration+0.05)throw Error('Invalid marker range');for(const t of a.tags||[])token(t.id);}validateTakes(e);return e;}
 function ownership(project,id){return '\n\n[Field Lab '+project+':'+id+']';}
 function transcriptInfo(value){try{const doc=typeof value==='string'?JSON.parse(value):value;if(!doc||!Array.isArray(doc.segments))return null;const words=doc.segments.flatMap(segment=>Array.isArray(segment.words)?segment.words:[]).filter(word=>word.type==='word'&&typeof word.text==='string'&&word.text.trim());if(!words.length||words.some(word=>!Number.isFinite(word.start)||!Number.isFinite(word.duration)||word.start<0||word.duration<0))return null;const speakerNames=new Map((doc.speakers||[]).map(s=>[s.id,String(s.name||'')]));const wordSpeakers=doc.segments.flatMap(segment=>(Array.isArray(segment.words)?segment.words:[]).filter(word=>word.type==='word'&&typeof word.text==='string'&&word.text.trim()).map(()=>segment.speaker==null?'':speakerNames.has(segment.speaker)?speakerNames.get(segment.speaker):null));if(wordSpeakers.some(name=>name===null))return null;return {language:doc.language||null,word_count:words.length,speakers:(doc.speakers||[]).map(s=>({id:s.id,name:s.name})),words,wordSpeakers};}catch{return null;}}
 function transcriptSummary(value){const info=transcriptInfo(value);if(!info)return {verified:false,word_count:0};return {verified:true,language:info.language,word_count:info.word_count,speakers:info.speakers,first_text:info.words[0].text,last_text:info.words[info.words.length-1].text,first_start:info.words[0].start,last_end:info.words[info.words.length-1].start+info.words[info.words.length-1].duration};}
@@ -124,10 +130,10 @@ function nativeAdapter(ppro,xmp,ownershipStore){
    expanded.push({...asset,asset_id:alias.asset_id,relative_path:alias.relative_path,alias:true});
   }
  }
- const states=[],conflicts=[];
+ const states=[],conflicts=[],newMasters=new Set();
  // Adoption of an unmarked imported clip is allowed only inside our owned Media bin
  // and only by an unambiguous exact path; this closes the import/metadata crash gap.
- for(const asset of expanded){let destination=media;const relative=asset.relative_path||asset.name;const parts=relative.split('/');if(parts.some(p=>!p||p==='.'||p==='..'))throw Error('Invalid ingest hierarchy');for(const segment of parts.slice(0,-1))destination=await ensureBin(project,destination,segment);let clip=mapped.get(asset.asset_id);if(!clip&&e.base_readback?.assets?.some(a=>a.asset_id===asset.asset_id)){conflicts.push({asset_id:asset.asset_id,message:'Owned source was moved or removed in Premiere'});continue;}if(!clip){const matches=[];for(const i of await descend(media)){const c=castClip(i);if(c&&await c.getMediaFilePath()===asset.path){const meta=await metadata(c);if(!meta.read('FieldLabAssetId')||meta.read('FieldLabAssetId')===asset.asset_id)matches.push(c);}}if(matches.length>1)throw Error('Ambiguous source import: '+asset.name);clip=matches[0];if(!clip){if(!await project.importFiles([asset.path],true,projectItem(destination),false))throw Error('Import failed: '+asset.name);const imported=[];for(const i of await destination.getItems()){const c=castClip(i);if(c&&await c.getMediaFilePath()===asset.path)imported.push(c);}if(imported.length!==1)throw Error('Import could not be read back: '+asset.name);clip=imported[0];}}
+ for(const asset of expanded){let destination=media;const relative=asset.relative_path||asset.name;const parts=relative.split('/');if(parts.some(p=>!p||p==='.'||p==='..'))throw Error('Invalid ingest hierarchy');for(const segment of parts.slice(0,-1))destination=await ensureBin(project,destination,segment);let clip=mapped.get(asset.asset_id);if(!clip&&e.base_readback?.assets?.some(a=>a.asset_id===asset.asset_id)){conflicts.push({asset_id:asset.asset_id,message:'Owned source was moved or removed in Premiere'});continue;}if(!clip){const matches=[];for(const i of await descend(media)){const c=castClip(i);if(c&&await c.getMediaFilePath()===asset.path){const meta=await metadata(c);if(!meta.read('FieldLabAssetId')||meta.read('FieldLabAssetId')===asset.asset_id)matches.push(c);}}if(matches.length>1)throw Error('Ambiguous source import: '+asset.name);clip=matches[0];if(!clip){if(!await project.importFiles([asset.path],true,projectItem(destination),false))throw Error('Import failed: '+asset.name);const imported=[];for(const i of await destination.getItems()){const c=castClip(i);if(c&&await c.getMediaFilePath()===asset.path)imported.push(c);}if(imported.length!==1)throw Error('Import could not be read back: '+asset.name);clip=imported[0];newMasters.add(asset.asset_id);}}
  let inDestination=false;for(const entry of await destination.getItems()){const candidate=castClip(entry);if(candidate&&await candidate.getMediaFilePath()===asset.path){const meta=await metadata(candidate);if(!meta.read('FieldLabAssetId')||meta.read('FieldLabAssetId')===asset.asset_id)inDestination=true;}}if(!inDestination)transact(project,[{make:()=>media.createMoveItemAction(projectItem(clip),destination)}],'Field Lab: preserve ingest hierarchy');
  if(await clip.getMediaFilePath()!==asset.path)throw Error('Owned asset points to a different source file');let state;try{state=await snapshotAsset(clip,asset,e.project_id);}catch(error){throw Error('Inspect '+asset.name+': '+String(error.message||error));}conflicts.push(...checkConflicts(state,asset));states.push({asset,state});}
  if(conflicts.length)return {status:'conflict',message:'Premiere edits need review',readback:{conflicts}};
@@ -141,7 +147,9 @@ function nativeAdapter(ppro,xmp,ownershipStore){
  const tags=new Map();for(const asset of e.assets)for(const tag of asset.tags||[])tags.set(tag.id,tag);for(const tag of tags.values()){let bin;try{bin=await ensureBin(project,tagsBin,tag.name,token(tag.id));}catch(error){throw Error('Tag bin '+tag.name+': '+String(error.message||error));}const expected=e.assets.filter(a=>(a.tags||[]).some(t=>t.id===tag.id)).map(a=>a.path).sort();let paths=[];for(let attempt=0;attempt<31;attempt++){paths=[];for(const i of await bin.getItems()){const c=castClip(i);if(c)paths.push(await c.getMediaFilePath());}if(same([...new Set(paths)].sort(),[...new Set(expected)].sort()))break;if(attempt<30)await new Promise(resolve=>setTimeout(resolve,100));}if(!same([...new Set(paths)].sort(),[...new Set(expected)].sort()))return {status:'conflict',message:'Native Search Bin membership needs validation: '+tag.name,readback:{...report,tag_bin:{name:tag.name,expected,actual:paths}}};report.bins.push({tag_id:tag.id,name:tag.name,paths});}
  if(e.synced_takes?.length){
   const editor=commandAdapter(ppro,{metadata,metaAction,transact,ensureBin,castClip,castFolder,projectItem});
-  report.synced_takes=await editor.syncTakes(project,managed,e,new Map(states.map(({asset,state})=>[asset.asset_id,state.clip])));
+  const {results,deferred}=await editor.syncTakes(project,managed,e,new Map(states.map(({asset,state})=>[asset.asset_id,state.clip])),newMasters);
+  report.synced_takes=results;
+  if(deferred.length)report.deferred_takes=deferred;
  }
  if(!await project.save())return {status:'applied',message:'Applied in Premiere; project save did not complete',readback:report};return {status:'saved',readback:report};
  }

@@ -149,6 +149,8 @@ def _synced_takes(source_assets, assets):
         listen = routing.get('listen_channels', [])
         tracks = item.get('tracks') or []
         channels = routing.get('channels', tracks[0].get('channels') if len(tracks)==1 and tone else None)
+        if len(routing.get('audio_streams', [])) > 1:
+            channels = None  # Stream-local indexes cannot identify Premiere tracks.
         take.update(channels=channels, tone=tone, listen=listen)
         takes.append(dict(take, id=digest(dict(camera_id=camera_id, mics=links, channels=channels, tone=tone, listen=listen))[:20]))
     return takes
@@ -170,28 +172,40 @@ def _verify_takes(expected, actual):
     for take in expected:
         saved = takes[take['id']]
         combined = saved.get('camera_mode') == 'combined'
-        if combined and not ((take.get('channels') or 0) > 1 and take.get('tone') and take.get('listen')):
+        count = saved.get('camera_tracks')
+        disabled = saved.get('disabled_tracks')
+        if (type(count) is not int or count < 1 or saved.get('camera_mode') not in ('combined', 'isolated')
+                or (combined and disabled != [])
+                or (not combined and (not take.get('tone') or count != take.get('channels')
+                                      or disabled != [i + 1 for i in take['tone']]))):
             raise ValueError('Check the camera channel layout on the synced take.')
         if saved.get('camera_muted') is not (not combined) or not isinstance(saved.get('name'), str) or not saved['name'].strip():
             raise ValueError('Premiere has not confirmed the camera audio settings on the synced take.')
+        if saved.get('extended'):
+            from .take_extension import verify_extension
+            verify_extension(take, saved)
+            continue
         mics = index(saved.get('mics'), 'asset_id')
         if set(mics) != {mic['asset_id'] for mic in take['mics']}:
             raise ValueError('Premiere has not confirmed all synced microphones.')
-        tracks = set()
+        tracks = {}
         for mic in take['mics']:
             row = mics[mic['asset_id']]
             track = row.get('track')
-            if type(track) is not int or track < 1 or track in tracks:
-                raise ValueError('Premiere must confirm a separate track for each synced microphone.')
-            tracks.add(track)
-            for key, value in (('start', mic['start']), ('end', mic['end']),
-                               ('source_start', mic['start'] - mic['offset_seconds'])):
+            if type(track) is not int or track <= count:
+                raise ValueError('Keep microphone tracks separate from camera tracks.')
+            for key in ('start','end','source_start','source_end'):
                 measured = row.get(key)
-                if (type(measured) not in (int, float) or not math.isfinite(measured)
-                        or measured < 0 or abs(measured - value) > .05):
+                if type(measured) not in (int,float) or not math.isfinite(measured) or measured < 0:
                     raise ValueError('Premiere has not confirmed microphone timing on the synced take.')
-            if row['end'] <= row['start']:
-                raise ValueError('Premiere reported an empty synced recording.')
+            for key in ('start','end'):
+                if (abs(row[key]-mic[key]) > .022 or
+                        abs(row[key]-row['source_'+key]-mic['offset_seconds']) > .001):
+                    raise ValueError('Check microphone timing on the synced take.')
+            ranges = tracks.setdefault(track, [])
+            if row['end'] <= row['start'] or any(row['start'] < hi and row['end'] > lo for lo,hi in ranges):
+                raise ValueError('Check overlapping microphone clips on the synced take.')
+            ranges.append((row['start'],row['end']))
 
 
 def build_snapshot(project, catalog, store):
@@ -219,13 +233,18 @@ def build_snapshot(project, catalog, store):
         imported = {r[0] for r in store.db.execute('SELECT asset FROM premiere_sources')}
         linked = {r[0] for r in store.db.execute('SELECT asset FROM premiere_aliases')}
     for item in source_assets:
-        # Raw lens tracks require a separate stitch/import workflow.
+        # Render outside the metadata transaction. A late proxy joins the
+        # next snapshot with the original's identity, markers and bin path.
+        proxy = None
         if item.get('projection') == 'dji-dual-fisheye':
-            continue
+            from .osmo import editing_proxy
+            proxy = editing_proxy(project, item)
+            if not proxy or item.get('copy_rank'):
+                continue
         if (item.get('copy_rank', 0) and item.get('content_id') in keepers
                 and (item['id'] not in imported or item['id'] in linked)):
             continue
-        asset_id = str(item['id'])
+        asset_id = 'osmo_'+item['content_id'] if proxy else str(item['id'])
         if asset_id in seen:
             raise ValueError('Duplicate asset identity')
         seen.add(asset_id)
@@ -233,7 +252,9 @@ def build_snapshot(project, catalog, store):
         if item.get('duration') in (None, 0):
             continue
         duration = _seconds(item['duration'], float('inf'))
-        path = _local_path(project, item['relative_path'])
+        linked_mic = getattr(catalog, 'microphones', {}).get(asset_id)
+        source_root = linked_mic[0] if linked_mic else project
+        path = str(proxy) if proxy else _local_path(source_root, item['relative_path'])
         notes = []
         markers = []
         for note in store.annotations(content_id):
@@ -270,11 +291,18 @@ def build_snapshot(project, catalog, store):
             row['start'], row['end'] = _range(row['start'], row.get('end'), duration)
             if not isinstance(row.get('text'), str):
                 raise ValueError('Invalid transcript text')
-        observations = store.observations(content_id)
+        from .transcript_health import current_voices
+        observations = current_voices(item, store.observations(content_id))
         visible = sorted({row['face_id'] for row in store.face_observations(content_id)})
         speakers = sorted({row['person_id'] for row in observations})
-        native_transcript, transcript_status = project_transcript(project, item, people=all_people, observations=observations)
+        source = item
+        if linked_mic:
+            source = dict(item, content_id=item['original_content_id'],
+                          result_url=(item.get('result_url') or '').removeprefix(item['metadata_base']))
+        native_transcript, transcript_status = project_transcript(source_root, source, people=all_people, observations=observations)
         assets.append({'asset_id': asset_id, 'content_id': content_id, 'path': path,
+                       **({'original_asset_id':item['id']} if proxy else {}),
+                       **({'microphone_root':str(source_root)} if linked_mic else {}),
                        'name': str(item.get('name') or Path(path).name), 'relative_path': item['relative_path'], 'duration': duration,
                        'kind': item.get('kind', 'video'), 'tags': tags.get(content_id, []),
                        'notes': notes, 'markers': markers, 'transcript': transcript,
@@ -293,8 +321,32 @@ def build_snapshot(project, catalog, store):
                 'projection_version': PREMIERE_PROJECTION_VERSION, 'assets': sorted(assets, key=lambda a: a['asset_id'])}
     takes = _synced_takes(source_assets, assets)
     if takes:
+        from .combined_transcript import project_combined_transcripts
+        project_combined_transcripts(source_assets, assets, takes)
         snapshot['synced_takes'] = takes
     return snapshot
+
+
+def _take_history(db):
+    rows = db.execute("SELECT key,value FROM premiere_bridge_meta WHERE key IN ('delivered_takes','deferred_takes','take_labels')")
+    history = {key:json.loads(value) for key,value in rows}
+    return set(history.get('delivered_takes', [])), history.get('deferred_takes', {}), history.get('take_labels', {})
+
+
+def _take_results(requested, readback):
+    """Every take needs either full native evidence or an explicit retry record."""
+    deferred = {}
+    ids = {take['id'] for take in requested}
+    rows = readback.get('deferred_takes', [])
+    if not isinstance(rows, list):
+        raise ValueError('Check the synced take results in Premiere.')
+    for row in rows:
+        if (not isinstance(row,dict) or not isinstance(row.get('id'),str) or row['id'] not in ids
+                or row['id'] in deferred or row.get('reason') not in ('review','assembly')):
+            raise ValueError('Premiere reported an unexpected synced take.')
+        deferred[row['id']] = row['reason']
+    _verify_takes([t for t in requested if t['id'] not in deferred], readback.get('synced_takes'))
+    return deferred
 
 
 class PremiereBridge:
@@ -421,7 +473,7 @@ class PremiereBridge:
             raise
         return key
 
-    def queue_snapshot(self):
+    def queue_snapshot(self, *, retry_take=None, base_revision=None):
         """Commit desired state first. Repeat unchanged state is a no-op."""
         catalog = self.catalog()
         with self._store() as store:
@@ -437,17 +489,36 @@ class PremiereBridge:
                 if store.db.execute("SELECT 1 FROM premiere_bridge_operations WHERE operation_kind='relink' AND status NOT IN ('saved','cancelled')").fetchone():
                     raise ValueError('Premiere is checking links. Try again when cleanup finishes.')
                 desired = build_snapshot(self.project, catalog, store)
-                if not desired['assets'] and any(a.get('projection') != 'dji-dual-fisheye' for a in catalog.get('assets', [])):
+                if not desired['assets'] and catalog.get('assets'):
+                    if all(a.get('projection')=='dji-dual-fisheye' for a in catalog['assets']):
+                        raise ValueError('Preparing 360° editing copies. Sync will continue automatically.')
                     raise ValueError('Waiting for the first clip duration. Sync will retry automatically.')
                 desired['native_project_path'] = config['native_project_path']
                 desired_hash = digest(desired)
                 # A saved sequence belongs to the editor. Never send it back for
                 # reconstruction or require a later mix to match our first delivery.
-                if desired.get('synced_takes'):
-                    delivered = store.db.execute("SELECT value FROM premiere_bridge_meta WHERE key='delivered_takes'").fetchone()
-                    if delivered:
-                        known = set(json.loads(delivered[0]))
-                        desired['synced_takes'] = [t for t in desired['synced_takes'] if t['id'] not in known]
+                takes = desired.get('synced_takes', [])
+                if takes or retry_take is not None:
+                    known, failed, _ = _take_history(store.db)
+                    paths = {a['asset_id']:a['relative_path'] for a in desired['assets']}
+                    desired['take_labels'] = {t['id']:paths[t['camera_id']] for t in takes}
+                    if retry_take is not None:
+                        latest = store.db.execute("SELECT max(revision) FROM premiere_bridge_operations").fetchone()[0]
+                        if (type(base_revision) is not int or latest != base_revision
+                                or store.db.execute("SELECT 1 FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled')").fetchone()):
+                            raise ValueError('Premiere is updating. Check the take after the next save.')
+                        if (not isinstance(retry_take,str) or retry_take not in desired['take_labels']
+                                or retry_take not in known and retry_take not in failed):
+                            raise ValueError('This take has changed. Check the latest camera clips in the Library.')
+                    # With a manual refresh or a legacy provider a second snapshot can
+                    # enter the queue before the first is saved. Never schedule it twice.
+                    scheduled = {r[0] for r in store.db.execute('''
+                        SELECT json_extract(t.value,'$.id')
+                        FROM premiere_bridge_operations o, json_each(o.payload,'$.synced_takes') t
+                        WHERE o.operation_kind='snapshot' AND o.status NOT IN ('saved','cancelled')''')}
+                    desired['synced_takes'] = [t for t in takes if t['id'] == retry_take
+                                               or (t['id'] not in known and t['id'] not in failed
+                                                   and t['id'] not in scheduled)]
                 baseline = store.db.execute("SELECT revision, receipt FROM premiere_bridge_operations WHERE status='saved' AND operation_kind!='relink' ORDER BY revision DESC LIMIT 1").fetchone()
                 desired['base_readback'] = _baseline(baseline)
                 encoded = canonical(desired)
@@ -461,7 +532,7 @@ class PremiereBridge:
             if catalog.get('inventory_revision') != latest.get('inventory_revision'):
                 known = {(a['id'], a['relative_path']) for a in latest['assets']}
                 if (latest['project']['id'] != store.project_id
-                        or any((a['asset_id'], a['relative_path']) not in known for a in desired['assets'])):
+                        or any((a.get('original_asset_id',a['asset_id']), a['relative_path']) not in known for a in desired['assets'])):
                     raise ValueError('Clips changed during sync. Field Lab will retry automatically.')
             with store._transaction():
                 if (generation != store.db.execute("SELECT value FROM premiere_bridge_meta WHERE key='generation'").fetchone()[0]
@@ -471,7 +542,7 @@ class PremiereBridge:
                             "SELECT max(revision) FROM premiere_bridge_operations WHERE status='saved' AND operation_kind!='relink'").fetchone()[0]):
                     raise ValueError('Clips changed during sync. Field Lab will retry automatically.')
                 row = store.db.execute("SELECT * FROM premiere_bridge_operations WHERE operation_kind='snapshot' ORDER BY revision DESC LIMIT 1").fetchone()
-                if not row or row['desired_hash'] != desired_hash:
+                if retry_take is not None or not row or row['desired_hash'] != desired_hash:
                     operation_id = 'op_' + uuid.uuid4().hex
                     now = time.time()
                     _record_sources(store.db,desired['assets'])
@@ -517,7 +588,7 @@ class PremiereBridge:
                 known = {asset['asset_id']: asset for asset in desired['assets']}
                 by_content = {asset['content_id']:asset['asset_id'] for asset in desired['assets']}
                 redirects = {a['id']:by_content[a['content_id']] for a in catalog['assets']
-                             if a.get('copy_rank') and a.get('content_id') in by_content}
+                             if (a.get('copy_rank') or a.get('projection')=='dji-dual-fisheye') and a.get('content_id') in by_content}
                 redirects.update({alias['asset_id']:a['asset_id'] for a in desired['assets']
                                   for alias in a.get('native_aliases', [])})
                 validated = []
@@ -653,7 +724,16 @@ class PremiereBridge:
                     if any(asset.get('path') != expected[asset['asset_id']] for asset in actual):
                         raise ValueError('Native readback source path differs from the projected asset')
                     if row['operation_kind'] == 'snapshot' and projected.get('synced_takes'):
-                        _verify_takes(projected['synced_takes'], readback.get('synced_takes'))
+                        # An alpha.15 receipt can arrive after the upgrade. It proves
+                        # the save but lacks channel routing and source out points.
+                        if 'take_labels' not in projected and any(
+                                isinstance(t, dict) and 'camera_tracks' not in t
+                                for t in readback.get('synced_takes', []) or []):
+                            deferred = {t['id']:'review' for t in projected['synced_takes']}
+                            paths = {a['asset_id']:a['relative_path'] for a in projected['assets']}
+                            projected['take_labels'] = {t['id']:paths[t['camera_id']] for t in projected['synced_takes']}
+                        else:
+                            deferred = _take_results(projected['synced_takes'], readback)
                     if projected.get('projection_version', 0) >= 3 and not projected.get('command'):
                         for asset in actual:
                             transcript = projected_assets[asset['asset_id']].get('transcript_json')
@@ -680,12 +760,22 @@ class PremiereBridge:
                                  (receipt_hash, receipt['operation_id'], time.time(), encoded_receipt))
                 saved_at = time.time()
                 if row['operation_kind']=='snapshot' and receipt['status']=='saved':
+                    # Commit the save and each outcome in the same transaction. Keep the
+                    # delivery ledger across temporary disconnections and catalog changes.
                     if projected.get('synced_takes'):
-                        previous = store.db.execute("SELECT value FROM premiere_bridge_meta WHERE key='delivered_takes'").fetchone()
-                        known = set(json.loads(previous[0])) if previous else set()
-                        known.update(t['id'] for t in projected['synced_takes'])
-                        store.db.execute("INSERT OR REPLACE INTO premiere_bridge_meta VALUES('delivered_takes',?)",
-                                         (canonical(sorted(known)),))
+                        known, failed, _ = _take_history(store.db)
+                        for take in projected['synced_takes']:
+                            key = take['id']
+                            if key in deferred:
+                                failed[key] = deferred[key]
+                            else:
+                                known.add(key)
+                                failed.pop(key, None)
+                        store.db.executemany("INSERT OR REPLACE INTO premiere_bridge_meta VALUES(?,?)",
+                                             [('delivered_takes',canonical(sorted(known))),
+                                              ('deferred_takes',canonical(failed))])
+                    store.db.execute("INSERT OR REPLACE INTO premiere_bridge_meta VALUES('take_labels',?)",
+                                     (canonical(projected.get('take_labels', {})),))
                     summary = _summary(projected['assets'],row['revision'],saved_at)
                     store.db.execute("INSERT OR REPLACE INTO premiere_bridge_meta VALUES('summary',?)",
                                      (canonical(summary),))
@@ -780,7 +870,11 @@ class PremiereBridge:
         diagnostic = {key: latest_receipt[key] for key in ('operation_id', 'status', 'message', 'readback', 'plugin_build') if key in latest_receipt} if latest_receipt else None
         cancellation = store.db.execute("SELECT payload FROM premiere_bridge_events WHERE event_type='cancelled' ORDER BY id DESC LIMIT 1").fetchone()
         cancel_event = json.loads(cancellation['payload']) if cancellation else None
-        return {'protocol': PROTOCOL, 'project_id': store.project_id, 'paired': bool(config), 'last_receipt': diagnostic, 'snapshot_summary': summary, 'cancel_event': cancel_event,
+        known, failed, labels = _take_history(store.db)
+        deferred = [dict(id=k,name=v,reason=failed[k]) for k,v in labels.items() if k in failed]
+        delivered = [dict(id=k,name=v) for k,v in labels.items() if k in known and k not in failed]
+        return {'deferred_takes': deferred, 'delivered_takes': delivered,
+                'protocol': PROTOCOL, 'project_id': store.project_id, 'paired': bool(config), 'last_receipt': diagnostic, 'snapshot_summary': summary, 'cancel_event': cancel_event,
                 'native_project_path': config['native_project_path'] if config else None,
                 'exchange_directory': str(store.path.parent / 'editorial' / 'bridge') if config else None,
                 'desired_revision': max((r['revision'] for r in rows), default=0),
@@ -858,6 +952,8 @@ class PremiereJournalWorker:
         self.next_check_at = None
         self._source_signature = None
         self._receipt_signature = object()
+        from .osmo import EditingPreviews
+        self.osmo_previews = EditingPreviews(self.bridge.project, self.stop)
 
     @staticmethod
     def _file_signature(path):
@@ -873,6 +969,9 @@ class PremiereJournalWorker:
             revision = store.edit_revision
         files = []
         for asset in catalog.get('assets', []):
+            if asset.get('projection') == 'dji-dual-fisheye':
+                from .osmo import editing_proxy
+                files.append(bool(editing_proxy(self.bridge.project, asset)))
             content = str(asset.get('content_id') or asset.get('id'))
             url = asset.get('result_url')
             if isinstance(url, str) and url.startswith('/notes/.objects/') and '..' not in Path(url).parts:
@@ -909,6 +1008,12 @@ class PremiereJournalWorker:
             self._receipt_signature = receipt_signature
         if self.stop.is_set():
             return
+        assets = self.bridge.catalog().get('assets', [])
+        self.osmo_previews.tick(assets)
+        if assets and all(a.get('projection')=='dji-dual-fisheye' for a in assets):
+            from .osmo import editing_proxy
+            if not any(editing_proxy(self.bridge.project,a) for a in assets):
+                return
         # While Premiere is closed, keep one immutable pending snapshot.
         # The first tick after acknowledgement collects all later arrivals.
         if self.bridge.catalog().get('inventory_revision'):
@@ -951,5 +1056,6 @@ class PremiereJournalWorker:
 
     def status(self):
         return {'running': bool(self.thread and self.thread.is_alive() and not self.stop.is_set()),
+                'osmo': self.osmo_previews.status,
                 'error': self.error, 'last_checked_at': self.last_checked_at,
                 'next_check_at': self.next_check_at if not self.stop.is_set() else None, 'interval_seconds': self.interval}

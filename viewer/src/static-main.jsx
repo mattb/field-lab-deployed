@@ -1,4 +1,5 @@
 import React,{useEffect,useMemo,useRef,useState} from 'react';
+import {LibraryTitle} from './LibraryTitle.jsx';
 import {createRoot} from 'react-dom/client';
 import {GlobalNav} from './GlobalNav.jsx';
 import {normalizeCatalog,buildDocuments,safeLocalUrl,stamp} from './data.js';
@@ -6,9 +7,11 @@ import {compareEntries,matchesBrowse} from './browse.js';
 import {watchWorker,workerErrorMessage} from './worker-lifecycle.js';
 import './static-style.css';
 import {SyncedFiles,TranscriptSources} from './synced-audio.jsx';
-import {relatedAudio,transcriptRows,transcriptMessage} from './synced-audio.js';
+import {MicPlayer} from './synced-player.jsx';
+import {relatedAudio,sourceRows,emptyTranscript,hasCleanAudio} from './synced-audio.js';
 
 function playbackUrl(asset){
+ if(!hasCleanAudio(asset)&&asset?.kind==='audio')return '';
  return safeLocalUrl(asset?.timecode_audio?.ltc_channels?.length?asset.preview_url:asset?.preview_url||asset?.media_url);
 }
 
@@ -36,7 +39,8 @@ function AssetDetail({asset,assets,documents,browse,jump,onSeek,onOpen}){
  const links=useMemo(()=>relatedAudio(asset,assets,{resolve:id=>id}),[asset,assets]);
  const hasMics=asset?.kind==='video'&&links.length>0;
  const source=hasMics&&(sourceId===asset.id?asset:links.find(link=>link.target.id===sourceId)?.target);
- const rows=useMemo(()=>transcriptRows(asset,links).filter(s=>!source||s.sourceId===source.id),[asset,links,source]);
+ const mic=hasMics&&links.find(l=>l.target.id===sourceId);
+ const rows=useMemo(()=>sourceRows(asset,links,source),[asset,links,source]);
  useEffect(()=>{setError('');setSourceId('');},[asset?.id]);
  useEffect(()=>{const element=media.current;return()=>element?.pause();},[asset?.id]);
  useEffect(()=>{if(media.current?.readyState>=1)media.current.currentTime=Math.min(jump?.seconds||0,asset?.duration||Infinity);},[jump,asset?.id]);
@@ -44,13 +48,15 @@ function AssetDetail({asset,assets,documents,browse,jump,onSeek,onOpen}){
  const notes=documents.filter(d=>d.assetId===asset.id&&d.kind==='operator'),tags=(browse.tags||[]).filter(t=>(t.contents||[]).includes(asset.content_id||asset.id));
  const url=playbackUrl(asset),Media=asset.kind==='audio'?'audio':'video';
  return <article className="static-detail"><h2>{asset.name}</h2><p className="static-path">{asset.relative_path}</p>{tags.length>0&&<div className="static-tags" aria-label="Tags">{tags.map(t=><span key={t.id}>{t.name}</span>)}</div>}
- {url?<Media key={asset.id} ref={media} src={url} controls preload="metadata" onLoadedMetadata={()=>{if(media.current)media.current.currentTime=Math.min(jump?.seconds||0,asset.duration||Infinity);}} onError={()=>setError('This media cannot be played in this browser.')}/>:<p>Media unavailable.</p>}{error&&<p role="alert">{error}</p>}
+ {url?<Media key={asset.id} ref={media} src={url} controls preload="metadata" onLoadedMetadata={()=>{if(media.current)media.current.currentTime=Math.min(jump?.seconds||0,asset.duration||Infinity);}} onError={()=>setError('This media cannot be played in this browser.')}/>:<p>{!hasCleanAudio(asset)?'Timecode only. No microphone track.':'Media unavailable.'}</p>}{error&&<p role="alert">{error}</p>}
+ {hasMics&&<TranscriptSources asset={asset} links={links} source={source?.id} onChange={id=>{setSourceId(id);setTab('transcript');}}/>}
+ {url&&mic&&<MicPlayer key={asset.id+':'+mic.key} link={mic} mediaRef={media} standalone/>}
  <SyncedFiles links={links} asset={asset} mediaRef={media} onOpen={(target,time)=>{setTab('transcript');onOpen(target,time);}}/>
  <div className="static-stills">{asset.highlights.map(h=><button key={h.id} onClick={()=>onSeek(h.seconds)} title={`${stamp(h.seconds)} · ${h.note}`}><Thumbnail url={h.image_url}/><small>{stamp(h.seconds)}</small></button>)}</div>
  <div className="static-tabs" role="tablist" aria-label="File information">{['transcript','notes','stills'].map(name=><button key={name} role="tab" aria-selected={tab===name} onClick={()=>setTab(name)}>{name[0].toUpperCase()+name.slice(1)}{name==='notes'?` (${notes.length})`:''}</button>)}</div>
  {tab==='transcript'&&<>
- {hasMics&&<TranscriptSources asset={asset} links={links} source={source?.id} onChange={setSourceId}/>}
- <div className="static-transcript">{rows.length?rows.map(sentence=><button key={sentence.id} onClick={()=>onSeek(sentence.start)}><time>{stamp(sentence.start)}</time><span>{sentence.source&&<strong>{sentence.source} · </strong>}{sentence.text}</span></button>):<p>{source?.transcript.length?'No speech in this part of the recording':hasMics&&!source?'No transcript for this take yet':transcriptMessage(source||asset)}</p>}</div></>}
+
+ <div className="static-transcript">{rows.length?rows.map(sentence=><button key={sentence.id} onClick={()=>onSeek(sentence.start)}><time>{stamp(sentence.start)}</time><span>{sentence.source&&<strong>{sentence.source} · </strong>}{sentence.text}</span></button>):<p>{emptyTranscript(asset,source,hasMics)}</p>}</div></>}
  {tab==='notes'&&<div className="static-notes">{notes.length?notes.map(note=><article key={note.id}>{Number(note.seconds)>0&&<button onClick={()=>onSeek(note.seconds)}>{stamp(note.seconds)}</button>}<p className="static-prose">{note.text}</p></article>):<p>No notes.</p>}</div>}
  {tab==='stills'&&<div className="static-still-grid">{asset.highlights.map(h=><button key={h.id} onClick={()=>onSeek(h.seconds)}><Thumbnail url={h.image_url}/><small>{stamp(h.seconds)}</small><p>{h.note}</p></button>)}</div>}
  </article>;
@@ -70,7 +76,7 @@ function App(){
  function navigate(value){setQuery('');setKind('all');setSelection(value);if(value.type==='people'){setPerson(value.id);setView('people');}else{setView('files');if(value.type==='asset')open(value.id);else{const first=assets.find(a=>value.type==='tags'&&!value.id?browse.tags.some(t=>(t.contents||[]).includes(a.content_id||a.id)):matchesBrowse(a,value,browse));if(first)open(first.id);}}}
  if(error)return <main className="static-loading"><h1>Media library</h1><p role="alert">{error}</p><button onClick={()=>window.location.reload()}>Retry</button></main>;
  if(!bundle)return <main className="static-loading" role="status">Loading library…</main>;
- return <><header><h1>{catalog.project.name}</h1></header><div className="global-layout"><GlobalNav assets={assets} data={browse} selection={selection} onSelect={navigate} onFaces={()=>{setQuery('');setView('people');setPerson('');}} onChat={null} sort={sort} setSort={setSort} collapsed={collapsed} setCollapsed={setCollapsed}/><main><div className="static-search"><input ref={searchRef} type="search" aria-label="Search project" placeholder="Search files, transcripts, notes, images and people" value={query} onChange={e=>{setQuery(e.target.value);setView('files');setSelection({type:'files',id:'',name:'Files'});}}/><div className="static-search-status" role="status">{busy?'Searching…':status}</div>{warning&&<p role="alert">{warning}</p>}</div>
+ return <><header><LibraryTitle catalog={catalog}/></header><div className="global-layout"><GlobalNav assets={assets} data={browse} selection={selection} onSelect={navigate} onFaces={()=>{setQuery('');setView('people');setPerson('');}} onChat={null} sort={sort} setSort={setSort} collapsed={collapsed} setCollapsed={setCollapsed}/><main><div className="static-search"><input ref={searchRef} type="search" aria-label="Search project" placeholder="Search files, transcripts, notes, images and people" value={query} onChange={e=>{setQuery(e.target.value);setView('files');setSelection({type:'files',id:'',name:'Files'});}}/><div className="static-search-status" role="status">{busy?'Searching…':status}</div>{warning&&<p role="alert">{warning}</p>}</div>
  {view==='people'&&!query.trim()?<ReadOnlyPeople people={bundle.people} selectedId={person} onSelect={setPerson} assets={assets} onOpen={open} sort={sort}/>:<><div className="static-filters" aria-label="Media type">{['all','video','audio'].map(v=><button key={v} aria-pressed={kind===v} onClick={()=>setKind(v)}>{v[0].toUpperCase()+v.slice(1)}</button>)}</div><div className="static-workspace"><aside className="static-result-list"><h2>{query.trim()?'Results':selection.name||'Files'} ({query.trim()?results.length:sorted.length})</h2>{query.trim()?results.map(result=><button className="static-result" key={`${result.id}:${result.kind}`} onClick={()=>open(result.assetId,result.seconds)}>{result.image&&<Thumbnail url={result.image}/>}<small>{kindLabel(result.kind)} · {stamp(result.seconds)}</small><p>{result.text}</p><small>{result.path||result.title}</small></button>):sorted.map(asset=><button className={'static-result '+(active?.id===asset.id?'selected':'')} key={asset.id} onClick={()=>open(asset.id)}><Thumbnail url={asset.poster_url||asset.highlights[0]?.image_url}/><strong>{asset.name}</strong><small>{asset.relative_path}</small><small>{stamp(asset.duration)}</small></button>)}{query.trim()&&!busy&&!results.length&&<p>No matches.</p>}</aside><AssetDetail assets={assets} onOpen={(target,time)=>{setKind('all');setSelection({type:'asset',id:target.id,name:target.name});open(target.id,time);}} asset={active} documents={documents} browse={browse} jump={jump} onSeek={seconds=>open(active.id,seconds)}/></div></>}
  </main></div></>;
 }

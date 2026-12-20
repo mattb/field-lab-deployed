@@ -2,6 +2,8 @@
 from collections import Counter, deque
 from datetime import datetime, timezone
 import json
+import stat
+from .atomic import atomic_json
 import os
 import re
 import resource
@@ -16,7 +18,13 @@ def problem(message):
     if not message:
         return None
     text = str(message).lower()
-    for fragment, code in (
+    for fragment, code in PROBLEMS:
+        if fragment in text:
+            return code
+    return 'other'
+
+
+PROBLEMS = (
         ('requires locked access', 'premiere_requires_locked_access'),
         ('unable to open database file', 'database_open_failed'),
         ('database is locked', 'database_busy'), ('database table is locked', 'database_busy'),
@@ -24,10 +32,7 @@ def problem(message):
         ('disk i/o error', 'disk_io'), ('database disk image is malformed', 'database_integrity'),
         ('no space left', 'disk_full'), ('database or disk is full', 'disk_full'),
         ('permission denied', 'permission_denied'), ('operation not permitted', 'permission_denied'),
-        ('asset duration is not ready', 'duration_pending'), ('timed out', 'timeout')):
-        if fragment in text:
-            return code
-    return 'other'
+        ('asset duration is not ready', 'duration_pending'), ('timed out', 'timeout'))
 
 
 def resources():
@@ -37,6 +42,13 @@ def resources():
         count = None
     return dict(open_files_estimate=count, file_limit=resource.getrlimit(resource.RLIMIT_NOFILE)[0],
                 threads=threading.active_count())
+
+
+def osmo_summary(values):
+    if not isinstance(values,dict):
+        return {}
+    return {k:values[k] for k,t in (('pending',int),('failed',int),('low_space',bool),('rendering',bool))
+            if type(values.get(k)) is t}
 
 
 def premiere_summary(status):
@@ -54,10 +66,99 @@ def premiere_summary(status):
         ('failure_step', 'create_bin' if 'at ensureBin' in str(failure) else None, ('create_bin',))):
         if value in allowed:
             result[key] = value
+    journal = status.get('journal')
+    if isinstance(journal,dict) and 'osmo' in journal:
+        result['osmo'] = osmo_summary(journal.get('osmo'))
     build = receipt.get('plugin_build')
     if isinstance(build,dict):
         result['plugin_build'] = {k:v for k,v in build.items() if k in ('native','main','commands','plugin_version')
                                   and isinstance(v,str) and re.fullmatch(r'(?:(?:native|main|commands)-[a-f0-9]{6,32}|[0-9]+[.][0-9]+[.][0-9]+)',v)}
+    return result
+
+
+MATCH_REASONS = ('pending', 'no_clock', 'clock_conflict', 'manual', 'linked', 'excluded',
+                 'no_same_day', 'rate_mismatch', 'no_overlap', 'duration_pending', 'unmatched')
+ISSUES = tuple(code for _,code in PROBLEMS) + ('drive_offline','revision_conflict','connection_dropped','other')
+
+
+def audio_summary(assets):
+    """Bound sample size regardless of project size. Prefer conflicts and unmatched clocks."""
+    reasons = Counter()
+    samples = [[], [], []]
+    summary = dict(videos_with_ltc=0, embedded=0, wav_clocks=0, linked_videos=0, links=0,
+                   transcripts=0, no_speech=0, pending=0)
+    for asset in assets:
+        if not isinstance(asset,dict):
+            continue
+        tc = asset.get('timecode_audio')
+        tc = tc if isinstance(tc,dict) else {}
+        kind = tc.get('kind')
+        links = asset.get('synced_audio')
+        count = len(links) if isinstance(links,list) else 0
+        pending = bool(asset.get('audio_check_pending'))
+        summary['videos_with_ltc'] += kind == 'ltc'
+        summary['embedded'] += kind == 'embedded'
+        summary['wav_clocks'] += kind == 'wave'
+        summary['linked_videos'] += count > 0
+        summary['links'] += count
+        summary['transcripts'] += bool(asset.get('transcript'))
+        summary['no_speech'] += asset.get('transcript_state') == 'no_speech'
+        summary['pending'] += pending
+        reason = asset.get('audio_match_reason')
+        if pending:
+            reason = 'pending'
+        elif reason not in MATCH_REASONS:
+            if tc.get('clock_conflict'):
+                reason = 'clock_conflict'
+            elif count:
+                reason = 'linked'
+            elif not tc:
+                if not str(asset.get('relative_path','')).lower().endswith(('.mp4','.mov','.wave','.wav')):
+                    continue
+                reason = 'no_clock'
+            elif kind == 'wave':
+                continue  # A recorder can serve several videos. No outgoing links are expected.
+            else:
+                reason = 'unmatched' if asset.get('duration') else 'duration_pending'
+        reasons[reason] += 1
+        priority = 2 if reason in ('linked','manual') else 1 if reason in ('pending','no_clock') else 0
+        identity = asset.get('original_asset_id') or asset.get('id')
+        if len(samples[priority]) < 32 and isinstance(identity,str) and re.fullmatch('[a-f0-9]{32}',identity):
+            samples[priority].append(dict(asset=identity[:12],
+                reason=reason, clock=kind if kind in ('ltc','embedded','wave') else 'none', links=count))
+    rows = (samples[0]+samples[1]+samples[2])[:32]
+    return dict(summary, reasons=dict(reasons), examples=rows, omitted=sum(reasons.values())-len(rows))
+
+
+def prior_session(data):
+    # Rebuild from allowed fields even on reload. Never forward arbitrary disk content.
+    def clean(row, numbers, options):
+        result = {k:row[k] for k in numbers if type(row.get(k)) in (int,bool)}
+        for key, values in options.items():
+            if row.get(key) in values:
+                result[key] = row[key]
+        return result
+    result = clean(data, ('started','at'), {})
+    result['failures'] = [clean(f, ('at','sqlite_code','line','open_files_estimate','file_limit','threads'),
+        {'issue':ISSUES,'component':('metadata','indexer','premiere','http')}) for f in data['failures'][-8:]]
+    result['edits'] = [clean(e, ('at','status','milliseconds'), {'issue':ISSUES,
+        'category':('people','people/name','people/note','people/combine','people/combine-many','people/detach',
+                    'people/undo','metadata','asset-tags','annotation')}) for e in data['edits'][-8:]]
+    result['premiere'] = clean(data['premiere'], ('at','desired_revision','applied_revision','saved_revision','paired'),
+                               {'issue':ISSUES,'failure_step':('create_bin',)})
+    if 'osmo' in data['premiere']:
+        result['premiere']['osmo'] = osmo_summary(data['premiere']['osmo'])
+    result['progress'] = clean(data['progress'], ('at','pending','errors','library_total','library_ready',
+                               'library_failed','queue_unavailable'), {'issue':ISSUES})
+    result['audio'] = clean(data['audio'], ('at','videos_with_ltc','embedded','wav_clocks','linked_videos','pending'), {})
+    result['audio']['reasons'] = clean(data['audio'].get('reasons',{}), MATCH_REASONS, {})
+    examples = []
+    for row in data['audio'].get('examples',[])[:32]:
+        identifier = row.get('asset')
+        if isinstance(identifier,str) and re.fullmatch('[a-f0-9]{12}', identifier):
+            examples.append(dict(asset=identifier, **clean(row, ('links',),
+                {'reason':MATCH_REASONS,'clock':('ltc','embedded','wave','none')})))
+    result['audio']['examples'] = examples
     return result
 
 
@@ -76,6 +177,58 @@ class Diagnostics:
         self.last_change = None
         self.previous = None
         self.started = time.monotonic()
+
+        self.started_at = int(time.time())
+        self.sessions = []
+        self.writer = None
+        self.dirty = threading.Event()
+        self.stop = threading.Event()
+        self.write_failed = False
+
+    def start_history(self, runtime):
+        # Only deployed services have a runtime folder. Never create one on the media volume.
+        try:
+            if not runtime.is_dir():
+                return
+        except OSError:
+            self.write_failed = True
+            return
+        self.path = runtime/'diagnostics-history.json'
+        try:
+            info = self.path.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_size <= 65536:
+                self.sessions = [prior_session(row) for row in json.loads(self.path.read_bytes())[-3:]]
+        except (OSError,ValueError,IndexError,KeyError,AttributeError,TypeError,RecursionError):
+            pass
+        self.writer = threading.Thread(target=self._write_history, name='support-history', daemon=True)
+        try:
+            self.writer.start()
+        except RuntimeError:
+            self.write_failed = True
+            self.writer = None
+
+    def _write_history(self):
+        while self.dirty.wait():
+            final = self.stop.is_set()
+            self.dirty.clear()
+            with self.lock:
+                summary = dict(started=self.started_at, at=int(time.time()), failures=list(self.failures),
+                               edits=list(self.edits), premiere=self.premiere or {}, audio=self.audio or {},
+                               progress=self.progress[-1] if self.progress else {})
+            try:
+                atomic_json(self.path, self.sessions + [prior_session(summary)])
+                self.write_failed = False
+            except (OSError, ValueError):
+                self.write_failed = True
+            if final:
+                return
+            self.stop.wait(5)
+
+    def close(self):
+        if self.writer:
+            self.stop.set()
+            self.dirty.set()
+            self.writer.join(timeout=2)
 
     def begin(self, request):
         parts = urlsplit(request.path).path.split('/')
@@ -97,19 +250,17 @@ class Diagnostics:
             return
         path = urlsplit(request.path).path
         if path in ('/api/inventory','/api/catalog','/api/shoot/catalog') and code == 200 and 'assets' in value:
-            assets = value['assets']
-            cameras = [a for a in assets if (a.get('timecode_audio') or {}).get('kind') == 'ltc']
+            summary = audio_summary(value['assets'] or [])
             with self.lock:
-                self.audio = dict(at=int(time.time()), videos_with_ltc=len(cameras),
-                    wav_clocks=sum((a.get('timecode_audio') or {}).get('kind') == 'wave' for a in assets),
-                    linked_videos=sum(bool(a.get('synced_audio')) for a in cameras),
-                    links=sum(len(a.get('synced_audio', [])) for a in cameras),
-                    transcripts=sum(bool(a.get('transcript')) for a in assets),
-                    no_speech=sum(a.get('transcript_state') == 'no_speech' for a in assets),
-                    pending=sum(bool(a.get('audio_check_pending')) for a in assets))
+                if not self.audio or any(self.audio.get(k) != v for k,v in summary.items()):
+                    self.dirty.set()
+                self.audio = dict(summary, at=int(time.time()))
         if path == '/api/premiere/status' and code == 200:
             with self.lock:
-                self.premiere = premiere_summary(value)
+                summary = premiere_summary(value)
+                if not self.premiere or any(self.premiere.get(k) != v for k,v in summary.items() if k != 'at'):
+                    self.dirty.set()
+                self.premiere = summary
         if path == '/api/duplicates' and code == 200 and 'groups' in value:
             targets = [group for group in value['groups'] for copy in group['copies'] if copy['delete']]
             with self.lock:
@@ -135,6 +286,7 @@ class Diagnostics:
             tb = tb.tb_next
         with self.lock:
             self.failures.append(event)
+            self.dirty.set()
 
     def end(self, request):
         with self.lock:
@@ -149,6 +301,7 @@ class Diagnostics:
                                         status=code, milliseconds=ms, issue=getattr(request,'support_issue',None)))
                 if method == 'POST' and category.split('/')[0] in ('people','asset-tags','annotation','metadata'):
                     self.edits.append(self.events[-1])
+                    self.dirty.set()
 
     def observe(self, status):
         values = {key: status[key] for key in (
@@ -172,6 +325,8 @@ class Diagnostics:
             signature = tuple(values.get(k) for k in ('phase','stage','pending','errors','completed','bytes_read','library_ready','issue'))
             if signature != self.previous:
                 self.last_change = int(time.time())
+                if self.previous is None or self.previous[:3] != signature[:3] or self.previous[-1] != signature[-1]:
+                    self.dirty.set()
                 self.previous = signature
             self.progress.append(dict(values, at=int(time.time())))
 
@@ -204,7 +359,7 @@ class Diagnostics:
             except OSError:
                 report[key+'_free_bytes'] = None
         worker = getattr(server,'premiere_worker',None)
-        report.update(schema=2, resources=resources(), recent_edits=edits, failures=failures,
+        report.update(schema=2, previous_sessions=self.sessions, history_write_failed=self.write_failed, resources=resources(), recent_edits=edits, failures=failures,
                       duplicates=duplicates, audio=audio, events=events, last_observed_change_at=changed,
                       workers={key:thread.is_alive() for key,thread in getattr(server,'support_threads',{}).items()})
         published = getattr(getattr(worker,'bridge',None),'support_snapshot',None)
@@ -213,6 +368,9 @@ class Diagnostics:
                                      'error_present': bool(worker and worker.error),
                                      'issue': problem(worker.error if worker else None),
                                      'last_checked_at': getattr(worker,'last_checked_at',None)}
+        previews = getattr(worker,'osmo_previews',None)
+        if previews:
+            report['premiere_worker']['osmo'] = osmo_summary(getattr(previews,'status',None))
         if getattr(server.metadata,'thread',None):
             report['workers']['metadata'] = server.metadata.thread.is_alive()
         report['metadata_issue'] = problem(getattr(server.metadata,'error',None))

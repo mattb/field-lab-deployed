@@ -1,0 +1,100 @@
+"""Local, synthetic history and privacy checks."""
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from ditnotes.diagnostics import Diagnostics, audio_summary
+
+
+class SupportHistory(unittest.TestCase):
+    def test_osmo_wait_counts_survive_restart_without_paths(self):
+        from ditnotes.diagnostics import premiere_summary,prior_session
+        safe = dict(pending=7,failed=2,low_space=True,rendering=False)
+        packet = premiere_summary(dict(journal=dict(osmo=dict(safe, path='PRIVATE'))))
+        self.assertEqual(packet['osmo'], safe)
+        with TemporaryDirectory() as temp:
+            worker=SimpleNamespace(thread=None,error=None,osmo_previews=SimpleNamespace(status=dict(safe,path='PRIVATE')))
+            server=SimpleNamespace(project=Path(temp),tool_root=Path(temp),metadata=None,shoot_library=None,premiere_worker=worker)
+            self.assertEqual(Diagnostics().export(server)['premiere_worker']['osmo'],safe)
+        packet['osmo'].update(rendering='PRIVATE', file='PRIVATE')
+        previous = prior_session(dict(premiere=packet,progress={},audio={},edits=[],failures=[]))
+        self.assertEqual(previous['premiere']['osmo'],dict(pending=7,failed=2,low_space=True))
+        self.assertNotIn('PRIVATE',json.dumps(previous))
+
+    def test_prior_sessions_preserve_only_safe_evidence(self):
+        with TemporaryDirectory() as temp:
+            runtime = Path(temp)
+            for i in range(5):
+                d = Diagnostics()
+                d.start_history(runtime)
+                try:
+                    d.observe(dict(library_ready=i, last_error='unable to open database file PRIVATE'))
+                    d.failure('metadata', ValueError('too many open files PRIVATE'))
+                    request = SimpleNamespace(path='/primaries/PRIVATE/api/people/name', command='POST', response_code=409)
+                    d.begin(request)
+                    d.response(request, dict(error='PRIVATE',current={'name':'PRIVATE'}),409)
+                    d.end(request)
+                    request.path='/api/catalog'
+                    d.response(request,dict(assets=[dict(id='a'*32, audio_match_reason='no_same_day',
+                        relative_path='PRIVATE.mov', name='PRIVATE', transcript='PRIVATE',
+                        timecode_audio=dict(kind='embedded',clock=1234))]),200)
+                finally:
+                    d.close()
+            path=runtime/'diagnostics-history.json'
+            self.assertNotIn('PRIVATE',path.read_text())
+            data=json.loads(path.read_text())
+            data[-1]['edits'][0]['category']='PRIVATE'
+            data[-1]['audio']['examples'][0]['asset']='PRIVATE'
+            data[-1]['extra']='PRIVATE'
+            path.write_text(json.dumps(data))
+            d=Diagnostics()
+            d.start_history(runtime)
+            d.close()
+            self.assertEqual([s['progress']['library_ready'] for s in d.sessions],[2,3,4])
+            self.assertNotIn('PRIVATE',json.dumps(d.sessions))
+            self.assertEqual(d.sessions[0]['edits'][0]['issue'],'revision_conflict')
+            self.assertEqual(d.sessions[0]['failures'][0]['issue'],'file_limit')
+            self.assertEqual(d.sessions[0]['audio']['examples'][0]['reason'],'no_same_day')
+            self.assertEqual(d.sessions[-1]['audio']['examples'],[])
+
+    def test_timecode_bounded_prioritized_examples(self):
+        assets = [dict(id=f'{i:032x}',relative_path='PRIVATE.mov',audio_match_reason='PRIVATE')
+                  for i in range(10000)]
+        assets += [dict(id='PRIVATE',original_asset_id='b'*32, audio_match_reason='clock_conflict',
+                        timecode_audio=dict(kind='ltc',clock=1234,day='PRIVATE'))]
+        report=audio_summary(assets)
+        self.assertEqual(report['reasons'],dict(no_clock=10000,clock_conflict=1))
+        self.assertEqual(report['examples'][0]['asset'],'b'*12)
+        self.assertEqual(len(report['examples']),32)
+        self.assertEqual(report['omitted'],9969)
+        self.assertNotIn('PRIVATE',json.dumps(report))
+
+    def test_corrupt_history_and_disk_full_do_not_block_live_requests(self):
+        with TemporaryDirectory() as temp:
+            runtime = Path(temp)
+            path = runtime/'diagnostics-history.json'
+            path.write_text('{"PRIVATE"')
+            d = Diagnostics()
+            event = threading.Event()
+            release = threading.Event()
+            def blocked(*args):
+                event.set()
+                release.wait(3)
+                raise OSError('disk full')
+            with patch('ditnotes.diagnostics.atomic_json',blocked):
+                d.start_history(runtime)
+                try:
+                    d.observe(dict(pending=17))
+                    self.assertTrue(event.wait(2))
+                    self.assertTrue(d.lock.acquire(timeout=.1))
+                    d.lock.release()
+                    self.assertEqual(d.sessions,[])
+                finally:
+                    release.set()
+                    d.close()
+                self.assertTrue(d.write_failed)
+                self.assertFalse(d.writer.is_alive())

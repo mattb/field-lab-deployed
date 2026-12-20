@@ -11,31 +11,47 @@ def _probe_timecode(source):
 
 
 class Engine(BaseEngine):
+    def analyze_routed(self, source, output, routing):
+        # The persistent engine processes one clip at a time. Use the same
+        # evidence that selected its content profile, even after cache eviction.
+        self._analysis_route = routing or {}
+        try:
+            return self.analyze(source, output)
+        finally:
+            del self._analysis_route
+
+
     def _audio(self, source, probe, work):
         # Keep the ordinary extraction recipe for unmarked streams. ASR and
         # speaker analysis share the same temporary WAV for each stream.
-        if Path(source).suffix.lower() not in ('.mov', '.mp4'):
+        if Path(source).suffix.lower() not in ('.mov', '.mp4', '.wave', '.wav'):
             return super()._audio(source, probe, work)
-        routing = _probe_timecode(source)
-        if not routing or not routing.get('ltc_channels'):
+        routing = getattr(self, '_analysis_route', None)
+        if routing is None:
+            routing = _probe_timecode(source) or {}
+        routed = [r for r in routing.get('audio_streams') or [routing] if r.get('ltc_channels')]
+        if not routed:
             return super()._audio(source, probe, work)
 
-        index = routing['stream']
-        audio = [s for s in probe['streams'] if s['codec_type'] == 'audio']
-        stream = next((s for s in audio if s['index'] == index), None)
-        ltc = routing['ltc_channels']
-        listen = routing['listen_channels']
-        channels = ltc + listen
-        if (stream is None or any(type(c) is not int or not 0 <= c < stream['channels'] for c in channels)
-                or len(set(channels)) != len(channels)):
-            raise AnalysisError('extraction', 'Audio channels changed. Check the original recording.')
-
-        tracks = super()._audio(source, dict(probe, streams=[s for s in audio if s != stream]), work)
-        if listen:
+        audio = {s['index']:s for s in probe['streams'] if s['codec_type'] == 'audio'}
+        tracks = []
+        for route in routed:
+            index = route['stream']
+            stream = audio.pop(index, None)
+            ltc, listen = route['ltc_channels'], route['listen_channels']
+            channels = ltc + listen
+            if (stream is None or any(type(c) is not int or not 0 <= c < stream['channels'] for c in channels)
+                    or len(set(channels)) != len(channels)):
+                raise AnalysisError('extraction', 'Audio channels changed. Check the original recording.')
+            if not listen:
+                stream['analysis_audio'] = 'timecode_only'
+                continue
             wav = work / f'audio-{index}.wav'
-            # '<' normalizes multiple selected inputs, matching unity gain for
-            # one channel. Never downmix the timecode signal into the voice.
-            pan = 'pan=mono|c0<' + '+'.join(f'c{c}' for c in listen)
+            # Silent recorder channels may become active later. Sum without
+            # attenuating the mic, with latency-compensated limiting on peaks.
+            pan = 'pan=mono|c0=' + '+'.join(f'c{c}' for c in listen)
+            if len(listen) > 1:
+                pan = 'aformat=sample_fmts=fltp,' + pan + ',alimiter=level=0:latency=1'
             _run(['ffmpeg','-hide_banner','-loglevel','error','-y','-i',str(source),
                   '-map',f'0:{index}','-vn','-af',pan,'-ar','16000','-c:a','pcm_s16le',str(wav)],
                  self._remaining())
@@ -47,17 +63,16 @@ class Engine(BaseEngine):
                                sample_rate=stream.get('sample_rate'), codec=stream.get('codec_name'),
                                tags=stream.get('tags', {}), ltc_channels=ltc, listen_channels=listen,
                                analysis_channel_policy='Timecode excluded from speech analysis'))
+        tracks.extend(super()._audio(source, dict(probe, streams=list(audio.values())), work))
         return sorted(tracks, key=lambda t: t['stream_index'])
-
 
     def _frame(self, source, time_s, index, width, directory, origin, video_index=0):
         if Path(source).suffix.lower() != '.osv':
             return super()._frame(source, time_s, index, width, directory, origin, video_index)
         # Use the two original streams for repeatable AI results, even without LRF.
         image = directory / f'{index:04}.jpg'
-        side = width // 2
-        filters = (f'[0:v:0]scale={side}:{side}[a];[0:v:1]scale={side}:{side}[b];'
-                   f'[a][b]hstack,v360=dfisheye:equirect:ih_fov=190:iv_fov=190:w={width}:h={side},showinfo[v]')
+        from .osmo import cube_filter
+        filters = cube_filter(width)
         result = _run(['ffmpeg','-hide_banner','-y','-threads','1','-skip_frame','nokey',
                        '-copyts','-ss',str(time_s),'-noaccurate_seek','-i',str(source),
                        '-filter_complex_threads','1','-filter_complex',filters,'-map','[v]',

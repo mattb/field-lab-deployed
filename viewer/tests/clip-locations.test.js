@@ -22,3 +22,18 @@ test('prefer playable footage and preserve distinct speech hits',()=>{
  const results=clipMatches([hit,{...hit,assetId:second.id},{...hit,stream:1},{...hit,seconds:2}],index);
  assert.deepEqual(results.map(r=>[r.assetId,r.seconds,r.stream]),[['second',1,0],['second',1,1],['second',2,0]]);
 });
+
+import {footageTotal} from '../src/clip-locations.js';
+test('library footage counts verified copies once across volumes and includes known offline durations',()=>{
+ const video={...first,kind:'video',duration:0};
+ const annex={...video,primary_id:'annex',original_content_id:video.content_id,id:'annex::second',duration:7200,available:false};
+ const extra={kind:'video',id:'extra',duration:3901,available:false};
+ const speech={kind:'audio',id:'speech',duration:8000};
+ assert.deepEqual(footageTotal([video,annex,extra,speech]),{count:2,seconds:11101,pending:0,label:'3h 5m of video'});
+});
+test('provisional clips remain distinct and incomplete lengths are clearly identified',()=>{
+ const clip={...first,kind:'video',provisional:true,duration:NaN};
+ assert.equal(footageTotal([clip]).label,'Counting video time…');
+ assert.deepEqual(footageTotal([clip,{...clip,id:'next',duration:29.9}]),{count:2,seconds:29.9,pending:1,label:'29s of video · 1 pending'});
+ assert.equal(footageTotal([{kind:'audio',duration:3600}]).count,0);
+});

@@ -1,6 +1,6 @@
 import React,{useEffect,useState} from 'react';
 import {apiPath} from './multivolume.js';
-import {premiereStatus} from './premiere-status.js';
+import {premiereStatus,osmoStatus} from './premiere-status.js';
 
 function guidance(message){
  if(/Requires locked access/i.test(message))return 'Premiere paused while creating a bin. Open the updated Field Lab panel in Premiere, then choose Retry sync here.';
@@ -13,6 +13,24 @@ function conflictValue(value){
  if(typeof value==='string')return value;
  if(value.comments!==undefined)return value.comments;
  return JSON.stringify(value);
+}
+
+function TakeAction({takes,retry,busy,restore=false}) {
+ const [id,setId]=useState('');
+ if(!takes?.length)return null;
+ const take=takes.find(t=>t.id===id)||takes[0];
+ const label=restore?'Restore a deleted synced take':'Retry a synced take';
+ const controls=<>
+  <select aria-label={label} style={{maxWidth:'100%'}} value={take.id} onChange={e=>setId(e.target.value)}>
+   {takes.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}
+  </select>
+  {restore?<p>Choose the camera clip. Field Lab recreates a missing sequence and keeps existing edits.</p>:
+   take.reason==='review'?<p>Check this sequence in Synced Takes. Your edits are preserved. Retry when ready.</p>:
+   <p>Open the project and the Field Lab panel in Premiere, then retry this take.</p>}
+  <button disabled={busy} onClick={()=>retry(take.id)}>{restore?'Restore missing sequence':'Retry take'}</button>
+ </>;
+ return restore?<details><summary>{label}</summary>{controls}</details>:
+  <div><p>{takes.length===1?'One synced take needs attention':takes.length+' synced takes need attention'}. Other clips can still sync.</p>{controls}</div>;
 }
 
 export function PremiereBridge({apiBase=''}){
@@ -32,7 +50,9 @@ export function PremiereBridge({apiBase=''}){
   const result=await response.json();if(!response.ok)throw Error(result.error||'Premiere request failed');
   if(name==='prepare')setPair(result);await refresh();
  }catch(e){setError(e.message);}finally{setBusy(false);}}
+ const retryTake=id=>action('retry-take',{id,base_revision:state.desired_revision});
  const display=premiereStatus(state,pollError);
+ const osmo=osmoStatus(state?.journal?.osmo);
  const pending=state?.pending?.[0],receipt=state?.last_receipt;
  return <section className="premiere-bridge" aria-label="Premiere synchronization">
   <button className="premiere-status-button" aria-expanded={open} onClick={()=>setOpen(v=>!v)}>
@@ -43,11 +63,14 @@ export function PremiereBridge({apiBase=''}){
   {open&&<div className="premiere-controls">
    {state?.paired?<><p>{state.native_project_path}</p><p>Saved revision {state.saved_revision} · requested revision {state.desired_revision}</p>
     {state.snapshot_summary&&<p>{state.snapshot_summary.clips} clips · {state.snapshot_summary.tag_bins} tag bins · saved {new Date(state.snapshot_summary.saved_at*1000).toLocaleTimeString()}</p>}
+    {osmo&&<p role="status">{osmo.detail}</p>}
+    {!pending&&<TakeAction takes={state.deferred_takes} busy={busy} retry={retryTake}/>}
     {!pending&&<button disabled={busy} onClick={()=>action('queue')}>Update Premiere</button>}
     {pending&&['error','conflict'].includes(pending.status)&&<><p>{guidance(pending.message)}</p>{pending.status==='conflict'&&<p>Both versions are retained. Reconcile the note in Premiere before retrying. Retry does not merge or choose a version.</p>}<button disabled={busy} onClick={()=>action('retry',{operation_id:pending.operation_id})}>{pending.status==='conflict'?'Retry after review':'Retry sync'}</button></>}
     {pending?.operation_kind==='command'&&['queued','error','conflict'].includes(pending.status)&&<><p>Cancelling keeps any partial output already created in Premiere.</p><button disabled={busy} onClick={()=>action('cancel',{operation_id:pending.operation_id,reason:'Operator cancelled the request and kept Premiere changes'})}>Cancel request; keep Premiere changes</button></>}
     {receipt?.readback?.conflicts?.map((c,i)=><div className="premiere-conflict" key={i}><strong>{c.native?.name||c.requested?.name||c.field||'Premiere edit'}</strong><p>{c.message}</p><p>Premiere: {conflictValue(c.native)}</p><p>Field Lab: {conflictValue(c.requested)}</p></div>)}
     {pending?.status==='queued'&&<p>Open the Field Lab panel in Premiere and leave automatic sync on.</p>}
+    {!pending&&<TakeAction takes={state.delivered_takes} busy={busy} retry={retryTake} restore/>}
     {state.exchange_directory&&<details><summary>Connection details</summary><p>{state.exchange_directory}</p></details>}
    </>:<><label>Premiere project path<input value={path} onChange={e=>setPath(e.target.value)} placeholder="/…/Shoot.prproj"/></label><button disabled={busy||!path.trim()} onClick={()=>action('prepare',{native_project_path:path.trim()})}>Pair Premiere project</button></>}
    {pair&&<p>In Premiere, choose this Field Lab project folder once.</p>}

@@ -1,11 +1,39 @@
+function verifiedDigest(asset) {
+  const digest = asset.original_content_id || asset.content_id;
+  return !asset.provisional && /^[0-9a-f]{64}$/.test(digest) &&
+    digest !== (asset.original_asset_id || asset.id) ? digest : null;
+}
+
+// Count a verified recording only once, even when another primary holds a copy.
+// An offline or later copy may be the only one with a known duration.
+export function footageTotal(assets) {
+  const videos = new Map();
+  for (const asset of assets) {
+    if (asset.kind !== 'video') continue;
+    const key = verifiedDigest(asset) || asset;
+    const seconds = asset.duration;
+    if (!videos.get(key)) videos.set(key, Number.isFinite(seconds) && seconds > 0 ? seconds : 0);
+  }
+  let seconds = 0, pending = 0;
+  for (const duration of videos.values()) {
+    if (duration) seconds += duration;
+    else pending++;
+  }
+  const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds % 3600 / 60);
+  const elapsed = hours ? hours+'h '+minutes+'m' : minutes ? minutes+'m' :
+    seconds > 0 && seconds < 1 ? '<1s' : Math.floor(seconds)+'s';
+  const label = !seconds && pending ? 'Counting video time…' :
+    elapsed+' of video'+(pending?' · '+pending+' pending':'');
+  return {seconds,pending,count:videos.size,label};
+}
+
 // Content identity and annotations belong to one primary. Never let a cached
 // copy on a disconnected disk replace an editable clip on another project.
 export function clipLocations(assets) {
   const groups = new Map(), canonical = new Map(), locations = new Map();
   for (const asset of assets) {
-    const digest = asset.original_content_id || asset.content_id;
-    if (asset.provisional || !/^[0-9a-f]{64}$/.test(digest) ||
-        digest === (asset.original_asset_id || asset.id)) continue;
+    const digest = verifiedDigest(asset);
+    if (!digest) continue;
     const key = JSON.stringify([asset.primary_id || '', digest]);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(asset);

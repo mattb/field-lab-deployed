@@ -19,12 +19,13 @@ struct ProgressStatus: Decodable {
     let pending: Int?
     let phase: String?
     let lastError: String?
+    let databaseAction: String?
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version", stage, current, total, completed, failed, elapsed
         case libraryTotal = "library_total", libraryReady = "library_ready", libraryFailed = "library_failed"
         case bytesRead = "bytes_read", bytesTotal = "bytes_total", bytesPerSecond = "bytes_per_second"
         case etaSeconds = "eta_seconds", pending
-        case startedAt = "started_at", updatedAt = "updated_at", phase, lastError = "last_error"
+        case startedAt = "started_at", updatedAt = "updated_at", phase, lastError = "last_error", databaseAction = "database_action"
     }
     var remaining: Int? {
         guard let total, let completed, let failed else { return nil }

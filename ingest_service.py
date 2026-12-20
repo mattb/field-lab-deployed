@@ -2,12 +2,14 @@
 """Persistent OffShoot post-processing coordinator. No card or media mutations."""
 from __future__ import annotations
 from contextlib import contextmanager
-import argparse,fcntl,hashlib,json,os,signal,sqlite3,subprocess,sys,threading,time,uuid
+import argparse,fcntl,hashlib,json,os,signal,sqlite3,subprocess,sys,threading,time
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
-os.environ.update(PATH=str(ROOT/'bin')+':/usr/bin:/bin:/usr/sbin:/sbin',HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',HF_DATASETS_OFFLINE='1',TOKENIZERS_PARALLELISM='false',PYTHONNOUSERSITE='1')
+if __name__ == '__main__':
+    os.environ.update(PATH=str(ROOT/'bin')+':/usr/bin:/bin:/usr/sbin:/sbin',HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',HF_DATASETS_OFFLINE='1',TOKENIZERS_PARALLELISM='false',PYTHONNOUSERSITE='1')
 from ditnotes.atomic import atomic_json,fsync_dir
 from ditnotes.project_retry import retry_project,is_project_busy
+from ditnotes.sqlite_safety import IntegrityFailure, damaged, retryable, recovery_action
 from ditnotes.native_progress import ProgressState,open_progress
 from ditnotes.ingest_events import enqueue,validate_event,mac_volume_info,RejectedEvent,IngestDriveUnavailable,check_ingest_folder
 
@@ -27,11 +29,6 @@ def verify_volume(c, *, check_identity=False):
     if str(info.get('VolumeUUID','')).upper()!=c['volume_uuid'].upper() or Path(info.get('MountPoint','')).resolve()!=mount.resolve():raise RuntimeError('Configured ingest volume is not mounted')
     return info
 
-def _database_unavailable(error):
-    return isinstance(error,sqlite3.OperationalError) and (
-        (getattr(error,'sqlite_errorcode',0)&255) in (sqlite3.SQLITE_CANTOPEN,sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED)
-        or str(error) in ('unable to open database file','database is locked'))
-
 class _QueueConnection(sqlite3.Connection):
     """Each daemon request owns its connection for exactly one transaction."""
     def __exit__(self, *args):
@@ -41,10 +38,10 @@ class _QueueConnection(sqlite3.Connection):
             self.close()
 
 
-def connect(c):
+def connect(c, *, timeout=15):
     from ditnotes.sqlite_safety import require_safe_sqlite
     require_safe_sqlite()
-    db=sqlite3.connect(c['queue_db'],timeout=15,factory=_QueueConnection)
+    db=sqlite3.connect(c['queue_db'],timeout=timeout,factory=_QueueConnection)
     try:
         db.row_factory=sqlite3.Row
         db.execute('PRAGMA journal_mode=WAL');db.execute('PRAGMA synchronous=FULL')
@@ -99,6 +96,8 @@ from ditnotes.catalog_index import Snapshots
 class Controller:
     def __init__(self,c,server,stop):
         self.c=c;self.server=server;self.stop=stop;self.project=Path(c['ingest_root']);self.lock=threading.RLock();self.phase='starting';self.active=None;self.error=None;self.unverified=[];self.engine=None;self.native_progress=ProgressState()
+        self.database_action=None
+        self.database_attempts=0
         self.inventory_ready = threading.Event()
         self.audio_recheck = threading.Event()
         self.discovered_jobs = set()
@@ -106,23 +105,31 @@ class Controller:
     def status(self):
         try:
             return self._queue_status()
-        except sqlite3.OperationalError as error:
+        except sqlite3.DatabaseError as error:
             with self.lock:
-                return {**self.native_progress.snapshot(),'phase':'error','pending':None,'errors':None,
+                return {**self.native_progress.snapshot(),'phase':'waiting_for_database','pending':None,'errors':None,
+                        'database_action':self.database_action or recovery_action(error,self.database_attempts),
                         'active':self.active,'last_error':str(error),'queue_unavailable':True}
     def _queue_status(self):
-        with connect(self.c) as db:
+        # A status poll should return quickly even while another writer holds the queue.
+        with connect(self.c,timeout=.2) as db:
             pending=db.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('pending','processing')").fetchone()[0]
             errors=db.execute("SELECT COUNT(*) FROM jobs WHERE state='error'").fetchone()[0]
             latest=db.execute("SELECT last_error FROM jobs WHERE state='error' ORDER BY claimed_at DESC LIMIT 1").fetchone()
-        with self.lock:return {**self.native_progress.snapshot(),'phase':self.phase,'pending':pending,'active':self.active,'last_error':self.error or (latest[0] if latest else None),'errors':errors,'needs_verification':self.unverified,'deferred_primary_jobs':getattr(self,'deferred_primary_jobs',0)}
+        with self.lock:return {**self.native_progress.snapshot(),'phase':self.phase,'database_action':self.database_action,'pending':pending,'active':self.active,'last_error':self.error or (latest[0] if latest else None),'errors':errors,'needs_verification':self.unverified,'deferred_primary_jobs':getattr(self,'deferred_primary_jobs',0)}
     def publish(self,phase=None,active=None,error=None):
         with self.lock:
-            if phase:self.phase=phase
+            if phase:
+                self.phase=phase
+                if phase!='waiting_for_database':self.database_action=None
             self.active=active;self.error=error
             status=self.status()
             if hasattr(self.server,'diagnostics'):self.server.diagnostics.observe(status)
-            atomic_json(ROOT/'runtime/status.json',dict(status,updated_at=time.time()))
+            try:
+                atomic_json(ROOT/'runtime/status.json',dict(status,updated_at=time.time()))
+            except OSError:
+                # The HTTP status and retry loop still work if the local disk is full.
+                if self.phase!='waiting_for_database':raise
     def snapshot(self):
         from ditnotes.enrichment import publish_index
         path=self.project/'_DIT_NOTES/catalog.json'
@@ -137,7 +144,9 @@ class Controller:
         from ditnotes.library import reconcile, publish_durations, probe_duration, _read, _safe_source
         from ditnotes.primary_routing import (profile_configs, available, event_for_payload, read_registry,
                                              for_payload, OfflinePrimary, UnknownPrimary)
-        from ditnotes.audio_timecode import VERSION, EXTENSIONS, probe_evidence
+        from ditnotes.audio_timecode import clock_current, EXTENSIONS, probe_evidence
+        from ditnotes.audio_alignment import AlignmentPass
+        comparisons = {}
         repairs = set()
         retry_probes = {}
         cursors = {}
@@ -196,11 +205,14 @@ class Controller:
                         todo = []
                         for rel,r in paths.items():
                             duration_missing = r['asset_id'] not in timed and not r.get('duration')
-                            check_audio = Path(rel).suffix.lower() in EXTENSIONS and r.get('clock_version') != VERSION
+                            check_audio = Path(rel).suffix.lower() in EXTENSIONS and not clock_current(r)
                             if duration_missing or check_audio:
                                 todo.append((rel,r.get('stat'),duration_missing,check_audio))
                         cursors[project] = iter(sorted(todo,key=lambda item:not item[2]))
                     if cursors[project] is None:
+                        if not self.stop.is_set():
+                            comparison = comparisons.setdefault(project, AlignmentPass())
+                            comparison.step(project, self.stop, lambda: verify_volume(candidate))
                         continue
                     measured = {}
                     deadline = time.monotonic() + 1
@@ -415,19 +427,23 @@ class Controller:
             raise
 
     def loop(self):
-        delay=5
         while not self.stop.is_set():
             if not self._session():return
             self.engine=None
+            delay=(5,10,20,40,60)[min(self.database_attempts-1,4)]
             if self.stop.wait(delay):return
             with self.lock:self.error=None
-            delay=min(60,delay*2)
     def _session(self):
         from ditnotes.library import process,_failure_text
         from concurrent.futures import ThreadPoolExecutor
         warmer=ThreadPoolExecutor(max_workers=1,thread_name_prefix='analysis-startup')
         warming = None
         try:
+            # Validate inside the worker so diagnostics and progress stay available
+            # while the local queue is unavailable. Never replace an existing queue.
+            with connect(self.c) as db:
+                if db.execute('PRAGMA quick_check').fetchone()[0]!='ok':
+                    raise IntegrityFailure('Queue integrity check failed')
             self.native_progress.begin();self.native_progress.update(stage='reconciling')
             self.reconcile_until_ready();self.inventory_ready.set();self.native_progress.update(stage='idle',current=None);self.publish('ready',error=self.error)
             last_receipt_scan=0.0
@@ -508,6 +524,7 @@ class Controller:
                     self.native_progress.update(stage='complete',current=None)
                     with connect(self.c) as db:db.execute("UPDATE jobs SET state='done',last_error=NULL,finished_at=? WHERE job_id=?",(time.time(),row['job_id']))
                     self.unverified=[p for p in self.unverified if p!=str(Path(job['destination']).relative_to(self.project))]
+                    self.database_attempts=0
                     self.publish('ready')
                 except KeyboardInterrupt:
                     self.requeue(row['job_id'])
@@ -525,7 +542,7 @@ class Controller:
                             self.native_progress.update(stage='idle',current=None)
                             self.publish('ready')
                         continue
-                    if _database_unavailable(e):raise
+                    if retryable(e) or damaged(e):raise
                     if is_project_busy(e):
                         self.requeue(row['job_id']);self.waiting_for_project();self.stop.wait(1)
                         continue
@@ -540,8 +557,13 @@ class Controller:
             if not self.stop.is_set():
                 if hasattr(self.server,'diagnostics'):self.server.diagnostics.failure('indexer',e)
                 print(f'AI Indexer stopped: {e!r}',file=sys.stderr,flush=True)
-                retry=_database_unavailable(e)
-                self.publish('waiting_for_database' if retry else 'error',error=str(e))
+                retry=retryable(e)
+                if isinstance(e,sqlite3.DatabaseError):
+                    self.database_attempts+=1
+                    self.database_action=recovery_action(e,self.database_attempts)
+                    self.publish('waiting_for_database',error=str(e))
+                else:
+                    self.publish('error',error=str(e))
                 return retry
         finally:
             warmer.shutdown(wait=True,cancel_futures=True)
@@ -551,7 +573,6 @@ class Controller:
                 warming.result()[0].close()
 
 def run(cutover_intent=None):
-    from ditnotes.sqlite_safety import IntegrityFailure, damaged
     from ditnotes.server import create_server
     c=config()
     from ditnotes.primary_routing import ensure_not_cutting_over
@@ -559,20 +580,10 @@ def run(cutover_intent=None):
     lock=(ROOT/'runtime/service.lock').open('a+')
     try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BlockingIOError:return
-    try:
-        with connect(c) as db:
-            if db.execute('PRAGMA quick_check').fetchone()[0]!='ok':raise IntegrityFailure('Queue integrity check failed')
-    except sqlite3.DatabaseError as error:
-        if not damaged(error):raise
-        quarantine=ROOT/'runtime/quarantine'/str(uuid.uuid4());quarantine.mkdir(parents=True)
-        for suffix in ('','-wal','-shm'):
-            path=Path(c['queue_db']+suffix)
-            if path.exists():path.replace(quarantine/path.name)
-        fsync_dir(quarantine);fsync_dir(ROOT/'runtime')
-        with connect(c):pass
     atomic_json(ROOT/'runtime/service.json',{'pid':os.getpid(),'root':str(ROOT),'port':c['port'],'started_at':time.time()})
     stop=threading.Event();server=create_server(project,c['port'],ROOT,check_project=lambda:verify_volume(c));snapshot=Snapshots(project);server.catalog=snapshot;server.search_vectors=snapshot.vectors
     ctl=Controller(c,server,stop);server.get_status=ctl.status
+    server.request_audio_recheck=ctl.audio_recheck.set
     def shutdown(*_):stop.set();threading.Thread(target=server.shutdown,daemon=True).start()
     signal.signal(signal.SIGTERM,shutdown);signal.signal(signal.SIGINT,shutdown)
     preview = threading.Thread(target=ctl.preview_loop, args=(c,), name='preview-inventory', daemon=True)
@@ -587,7 +598,8 @@ def run(cutover_intent=None):
         # The stop command bounds this wait and kills this process group if needed.
         try:
             worker.join();preview.join();server.server_close()
-            with connect(c) as db:db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+            if not getattr(ctl,'database_action',None):
+                with connect(c) as db:db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
             atomic_json(ROOT/'runtime/stopped.json',{'stopped_at':time.time()})
         finally:lock.close()
 

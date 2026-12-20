@@ -2,6 +2,20 @@
 
 Read the entries after the installed version through the selected target before updating. Version boundaries below were checked against Git commits, remote tag targets and published GitHub release metadata; dates for published releases use America/Los_Angeles. A withdrawn draft is not an install target. Detailed historical documents may describe development evidence rather than recipient-machine acceptance.
 
+## v0.1.0-alpha.16 — 2026-12-19
+
+[Release notes](docs/RELEASE-v0.1.0-alpha.16.md) · [Operator guide](docs/OPERATIONS.md) · [Changes since alpha.15](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.15...v0.1.0-alpha.16)
+
+- The Library shows total video time across the shoot, counting confirmed duplicates once. People saves recover from lost replies. Duplicate cleanup explains what is waiting and resumes availability after Premiere saves.
+- Camera and recorder matching covers additional timecode formats, split files, midnight and separate ingest drives. Consistent waveform measurements refine timing automatically. Hear a mic while following the picture, adjust or unlink it and search the combined transcript. Clean previews and speech analysis keep useful audio channels.
+- Premiere links WAVs in place. A synced sequence plays all microphones and camera sound, silencing only clearly isolated timecode. Later mics follow supported cuts on new tracks. Changed timing or ambiguous cuts produce a separate sequence. Retry or restore one take without blocking other imports.
+- Osmo 360 gains motion smoothing in the viewer, six viewing directions for analysis and automatic panoramic editing copies for paired Premiere projects. Allow about 1.5 GB per hour for these copies. Use DJI Studio for the final calibrated stitch.
+- Diagnostics retain short summaries of previous sessions. Temporary database access failures retry without discarding queued work.
+
+**Update and recovery.** From alpha.15, update the service, viewer and Premiere panel 0.1.7 together and reopen Premiere. From older installations, also follow the intervening entries below. Keep both drives connected for linked recordings. Background checks reuse existing results and revisit affected audio, missing transcripts and Osmo analysis. No additional model download or manual database conversion is required. Existing saves and original media stay in place. Keep the new software for revised audio choices and take history. Older builds cannot interpret all of them. Follow the deployment rollback guard and preserve current project data.
+
+**Validation.** Local Premiere saved and reopened a real camera take, four DJI recordings and a 360 editing copy. A separate live test added two mics to a trimmed cut. Cross-drive paths used two local folders. Physical drive disconnects and the installed field package still need field acceptance.
+
 ## v0.1.0-alpha.15 — 2026-12-19
 
 [Release notes](docs/RELEASE-v0.1.0-alpha.15.md) · [Changes since alpha.14](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.14...v0.1.0-alpha.15)

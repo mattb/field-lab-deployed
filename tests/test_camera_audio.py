@@ -1,4 +1,5 @@
 """Camera speech routing without model downloads or operator media."""
+import os
 import shutil
 import subprocess
 import tempfile
@@ -31,6 +32,23 @@ class CameraAudio(unittest.TestCase):
         with patch("ditnotes.camera_engine._probe_timecode", return_value=self.routing):
             return self.engine._audio(self.work / "test.MP4", self.probe, self.work)
 
+    def test_multiple_timecode_streams_and_clean_stream_use_selected_profile(self):
+        self.probe["streams"].extend([dict(codec_type='audio', index=i,channels=2) for i in (2,3)])
+        routing = dict(audio_streams=[
+            self.routing,
+            dict(stream=2,ltc_channels=[], listen_channels=[0,1]),
+            dict(stream=3,ltc_channels=[1],listen_channels=[0]),
+        ])
+        def analyze(source, work):
+            return self.engine._audio(source, self.probe, work)
+        with patch.object(self.engine,'analyze',analyze), patch('ditnotes.camera_engine._probe_timecode') as probe, \
+                patch('ditnotes.engine._run'), patch('ditnotes.camera_engine._run'):
+            rows = self.engine.analyze_routed(self.work/'test.WAV',self.work,routing)
+            probe.assert_not_called()
+        self.assertEqual([r['stream_index'] for r in rows], [1,2,3])
+        self.assertEqual([r.get('listen_channels') for r in rows], [[1],None,[0]])
+        self.assertFalse(hasattr(self.engine, '_analysis_route'))
+
     def test_ordinary_audio_preserves_downmix(self):
         self.routing = {}
         with patch("ditnotes.engine._run") as run:
@@ -52,6 +70,7 @@ class CameraAudio(unittest.TestCase):
             self.assertIn("0:2", run.call_args.args[0])
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg required to encode the test MP4")
+    @patch.dict(os.environ, PATH=os.environ["PATH"])
     def test_aac_selects_only_clean_channel_in_either_direction(self):
         for tone in (0, 1):
             self.routing.update(ltc_channels=[tone], listen_channels=[1 - tone])

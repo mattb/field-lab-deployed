@@ -61,6 +61,61 @@ class ControllerContention(unittest.TestCase):
             self.assertEqual(reconcile.call_count,2)
         self.assertEqual(self.state()['state'],'pending')
 
+    def test_startup_queue_unavailable_then_restored_without_losing_jobs(self):
+        # A real CANTOPEN from a directory at the disposable queue path.
+        path=Path(self.c['queue_db'])
+        with service.connect(self.c) as db:
+            db.executemany("INSERT INTO jobs(job_id,payload,enqueued_at) VALUES(?,?,?)",
+                           ((f'job{i}','{}',i) for i in range(2000)))
+        original=path.rename(path.with_suffix('.offline'))
+        path.mkdir()
+        waits=[]
+        def wait(delay):
+            waits.append(delay)
+            status=self.ctl.status()
+            self.assertEqual(status['phase'],'waiting_for_database')
+            self.assertIsNone(status['pending'])
+            self.assertEqual('Export diagnostics' in status['database_action'],len(waits)>=3)
+            self.assertNotIn(str(self.root),status['database_action'])
+            if len(waits)==4:
+                path.rmdir()
+                original.rename(path)
+            return False
+        def stop_after_recovery():
+            self.stop.set()
+            raise KeyboardInterrupt()
+        with patch.object(self.stop,'wait',side_effect=wait), patch.object(self.ctl,'claim_pending',side_effect=stop_after_recovery):
+            self.ctl.loop()
+        self.assertEqual(waits,[5,10,20,40])
+        self.assertEqual(self.ctl.status()['phase'],'ready')
+        self.assertEqual(self.ctl.status()['pending'],2001)
+        self.assertFalse(self.ctl.status()['database_action'])
+        self.assertFalse((self.root/'runtime/quarantine').exists())
+
+    def test_corrupt_queue_at_startup_preserves_preexisting_database(self):
+        path=Path(self.c['queue_db'])
+        path.write_bytes(b'not a queue' * 512)
+        before=path.read_bytes()
+        with patch.object(self.stop,'wait',side_effect=AssertionError('Do not retry malformed data')):
+            self.ctl.loop()
+        self.assertIn('Export diagnostics',self.ctl.status()['database_action'])
+        self.assertEqual(path.read_bytes(),before)
+        self.assertFalse((self.root/'runtime/quarantine').exists())
+
+    def test_queue_access_wait_can_be_interrupted(self):
+        import sqlite3
+        blocked=threading.Event()
+        def unavailable(*args,**kwargs):
+            blocked.set()
+            raise sqlite3.OperationalError('unable to open database file')
+        with patch.object(service,'connect',side_effect=unavailable):
+            thread=self.worker()
+            self.assertTrue(blocked.wait(3))
+            self.stop.set()
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(self.state()['state'],'pending')
+
     def test_legacy_audio_backfill_requeues_once_after_whole_scan(self):
         from ditnotes import library
         for i in range(33):

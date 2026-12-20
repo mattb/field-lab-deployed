@@ -5,6 +5,9 @@ from .premiere_bridge import PremiereBridge, MAX_RECEIPT_BYTES
 
 
 def bridge(server):
+    worker = getattr(server, 'premiere_worker', None)
+    if worker and getattr(worker.bridge, 'catalog_provider', None):
+        return worker.bridge
     return PremiereBridge(server.project, catalog_provider=server.catalog.inventory)
 
 
@@ -74,6 +77,11 @@ def handle(handler, head=False):
                 raise ValueError('Expected a JSON object')
             if path == 'prepare':
                 result = api.prepare(value['native_project_path'])
+            elif path == 'retry-take':
+                if not isinstance(value.get('id'),str):
+                    raise ValueError('Choose a synced take.')
+                operation = api.queue_snapshot(retry_take=value['id'], base_revision=value.get('base_revision'))
+                result = api.status() | {'operation_id': operation['operation_id']}
             elif path == 'queue':
                 operation = api.queue_snapshot()
                 result = api.status() | {'operation_id': operation['operation_id']}

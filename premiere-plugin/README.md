@@ -1,11 +1,11 @@
 # Field Lab for Premiere
 
-Development prototype for Premiere 25.6 or later. The installed-host proof is maintained in the repository's Premiere demo report; fake-host tests are not evidence that a particular Premiere build supports an operation.
+Field Lab supports Premiere 25.6 or later. The installed-host proof is maintained in the repository's Premiere demo report; fake-host tests are not evidence that a particular Premiere build supports an operation.
 
-The panel projects a paired Field Lab project's assets into native editable objects:
+The panel creates editable Premiere objects for a paired Field Lab project.
 
-- `Field Lab / Synced Takes` holds one sequence per camera and set of overlapping WAV recordings. The adapter disables embedded timecode clip instances, retains identified discrete camera mic channels and leaves a packed stereo pair containing LTC enabled for the editor. Each WAV is trimmed and moved on its own track. The bridge checks source offsets, timeline bounds and separate track numbers before recording delivery in the same transaction as the saved receipt. Subsequent metadata updates skip delivered takes. A changed recording set produces a new sequence. Leave the original masters untouched when mixing the sequence.
-- `Field Lab / Media` retains the relative ingest folder hierarchy.
+- `Field Lab / Synced Takes` holds camera sequences with a separate track for each overlapping WAV. Field Lab refines timecode offsets when waveform measurements agree. All mics and usable camera sound start enabled. Only isolated tone is silenced. A packed stereo pair with both tone and mic remains enabled so the editor can isolate the mic. Solo or mute tracks in the sequence to adjust the mix.
+- `Field Lab / Media` mirrors ingest folders. Osmo 360 clips use automatically generated panoramic editing copies. Keep `_DIT_NOTES/osmo-proxies` with the project. For a WAV on another connected ingest drive, Premiere references the recording directly. Reconnect that drive if the WAV goes offline.
 - `Field Lab / Tags` holds native Search Bins using exact stable tag identity tokens, independently of readable tag spelling. Bin membership is read back before synchronization can be acknowledged as saved.
 - Human timed notes and concise visual-outline ranges become source clip comment markers. AI marker names start with `AI:`; comments distinguish AI visual notes from human notes.
 - Whole-asset notes, tags and approved visible people and separately approved speakers become project-private metadata fields. **Details → Show metadata columns** appends Tags, Notes, Visible people and Speakers to the existing column layout without replacing its other entries.
@@ -25,9 +25,11 @@ All code and UI assets are local. The plugin does not invoke an agent, a model o
 
 The optional HTTP controls are an experimental transport. Adobe documents macOS restrictions on insecure HTTP; an allow-listed port alone does not establish that it works. Do not disable system protections or certificate checking to make it work. The journal is the fallback. Its atomic replacement receipts are consumed into the same durable Field Lab SQLite queue; it is not a second independent metadata store.
 
-This is a developer-loaded prototype, not a signed/notarized production installer or a published release.
+For field installation use the [verified CCX workflow](../docs/PREMIERE-INSTALL.md).
 
 ## Ownership and recovery
+
+After a confirmed save, metadata updates preserve the existing sequence and mix. A changed recording set can produce another sequence. If one take fails, the others can still sync. In the Library open **Premiere**, choose the take and click **Retry take**. To recreate a deleted sequence, use **Restore a deleted synced take → Restore missing sequence**. Check timing and track assignments after reopening the project.
 
 Pairing checks the expected native path, Field Lab project identity, source path containment, and the native project GUID from previous saved readback. It never executes code found in metadata. Asset IDs and last applied values are stored in native project metadata on the imported clips. These survive a saved project and allow a new plugin session to recover ownership without browser storage.
 

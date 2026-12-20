@@ -64,7 +64,7 @@ def _documents(catalog):
         for i,h in enumerate(highlights):
             text=h.get('note') or h.get('text') or ''
             if text.strip():yield {'id':f'{aid}:visual:{i}','content':content,'text':text,'image':h.get('image_url') or h.get('image') or ''}
-        transcript=asset.get('transcript') or asset.get('sentences') or []
+        transcript=asset.get('combined_transcript', asset.get('transcript')) or asset.get('sentences') or []
         if isinstance(transcript,dict):transcript=transcript.get('sentences',[])
         if not transcript:
             transcript=[{**s,'stream':t.get('stream',t.get('index'))} for t in asset.get('transcripts',[]) for s in (t.get('sentences') or t.get('segments') or [])]
@@ -277,7 +277,7 @@ def _fallback_documents(catalog):
         for number,highlight in enumerate(sorted(asset.get('highlights',[]),key=lambda h:float(h.get('seconds',h.get('start',0)) or 0))):
             text=highlight.get('note') or highlight.get('text') or ''
             if text.strip():documents.append({**base,'id':aid+':visual:'+str(number),'kind':'visual','text':text,'seconds':highlight.get('seconds',highlight.get('start',0)),'image':highlight.get('image_url',highlight.get('image','')),'embed':True})
-        transcript=asset.get('transcript') or asset.get('sentences') or []
+        transcript=asset.get('combined_transcript', asset.get('transcript')) or asset.get('sentences') or []
         if isinstance(transcript,dict):transcript=transcript.get('sentences',[])
         if not transcript:transcript=[{**sentence,'stream':track.get('stream',track.get('index'))} for track in asset.get('transcripts',[]) for sentence in track.get('sentences',track.get('segments',[]))]
         for number,sentence in enumerate(sorted((row for row in transcript if row.get('text','').strip()),key=lambda row:float(row.get('start',row.get('seconds',0)) or 0))):
@@ -362,7 +362,7 @@ def _overlay_inventory(inventory, pair):
     for asset in inventory['assets']:
         previous = old.get(asset['id'])
         if previous and all(previous.get(k) == asset.get(k) for k in
-                            ('content_id', 'relative_path', 'status', 'result_url', 'duration')):
+                            ('content_id', 'relative_path', 'status', 'result_url', 'duration', 'combined_transcript')):
             retained.add(asset['id'])
         else:
             new.append(asset)
