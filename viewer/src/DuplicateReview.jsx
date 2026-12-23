@@ -26,10 +26,10 @@ function CopyPlayer({media}) {
   </>;
 }
 
-function CopyCell({file}) {
-  return <td><span className="duplicate-path">{file.path}</span>
+function CopyCell({file,children}) {
+  return <td><div className="duplicate-file">{children}<div><span className="duplicate-path">{file.path}</span>
     {file.size != null && <strong>{size(file.size)}</strong>}
-  </td>;
+  </div></div></td>;
 }
 
 function ComparePair({catalog,apiBase,copy,original}) {
@@ -46,31 +46,47 @@ function ComparePair({catalog,apiBase,copy,original}) {
   </td></tr>;
 }
 
+function pairs(data) {
+  // Each row corresponds to one physical copy, even in groups of three or more.
+  const candidates = [];
+  for (const group of data?.groups || []) {
+    const original = group.copies.find(copy => copy.asset === group.keep);
+    for (const copy of group.copies) {
+      if (copy.delete) candidates.push({copy, original, bytes:group.size,
+        key:JSON.stringify([data.project, group.digest, group.keep, copy.asset, copy.path])});
+    }
+  }
+  return candidates;
+}
+
 export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}) {
   const [expanded,setExpanded] = useState(null);
   const [data, setData] = useState(null);
   const [deleting,setDeleting] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  // Each row corresponds to one physical copy, even in groups of three or more.
-  const candidates = [];
-  for (const group of data?.groups || []) {
-    const original = group.copies.find(copy => copy.asset === group.keep);
-    for (const copy of group.copies) {
-      if (copy.delete) candidates.push({copy, original, bytes:group.size});
-    }
+  const [selection,setSelection] = useState(new Set());
+  const candidates = pairs(data);
+  const selected = candidates.filter(row => selection.has(row.key));
+  function toggle(key) {
+    setSelection(previous => {
+      const next = new Set(previous);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
   }
   const count = candidates.length;
   const waiting = count > 0 && data?.waiting_for_sync;
   const blocked = (data?.groups || []).flatMap(group =>
     group.copies.filter(c => c.asset !== group.keep && !c.delete && c.premiere && c.available));
-  const total = candidates.reduce((sum,row) => sum + row.bytes, 0);
+  const total = selected.reduce((sum,row) => sum + row.bytes, 0);
   const endpoint = apiPath(apiBase, '/api/duplicates');
   const fetched = useRef(null);
   async function load(action, signal, silent=false) {
     fetched.current = catalog;
     if (action) setExpanded(null);
-    setDeleting(action?.action==='delete');
+    setDeleting(action?.action==='delete_selected');
     if(!silent)setBusy(true);
     setError('');
     try {
@@ -79,6 +95,10 @@ export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}
       const response = await fetch(endpoint, options);
       const result = await response.json();
       if (!response.ok) throw Error(result.error || 'Refresh Duplicates.');
+      if (signal?.aborted) return;
+      // Select the first list by default. Refreshes can only narrow that list.
+      const keys = pairs(result).map(row => row.key);
+      setSelection(previous => new Set(data ? keys.filter(key => previous.has(key)) : keys));
       setData(result);
       if (action) onChanged();
     } catch (e) {
@@ -119,16 +139,26 @@ export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}
         {waiting && <p role="status">{['error','conflict'].includes(waiting)
           ? 'Sync is paused. Choose Premiere at the top of the Library to resume it.'
           : 'Open the paired project and Field Lab panel in Premiere with automatic sync on. You can delete these copies once sync finishes.'}</p>}
-        <button disabled={busy || !!error || !!waiting} onClick={() => load({action:'delete', plan:data.plan})}>
-          Delete {count} {count === 1 ? 'duplicate' : 'duplicates'} permanently · {size(total)}
-        </button>
+        <div className="duplicate-row">
+          <button disabled={busy || selected.length===count} onClick={()=>setSelection(new Set(candidates.map(row=>row.key)))}>Select all</button>
+          <button disabled={busy || !selected.length} onClick={()=>setSelection(new Set())}>Deselect all</button>
+          <span aria-live="polite">{selected.length} of {count} selected</span>
+          <button disabled={!selected.length || busy || !!error || !!waiting}
+            onClick={() => load({action:'delete_selected', plan:data.plan, selected:selected.map(row=>row.copy.asset)})}>
+            Delete {selected.length} {selected.length === 1 ? 'duplicate' : 'duplicates'} permanently · Free {size(total)}
+          </button>
+        </div>
         <table className="duplicate-plan">
-          <thead><tr><th>Delete ({count})</th><th>Keep · earliest ingest</th><th>Compare</th></tr></thead>
-          <tbody>{candidates.map(({copy,original}) => {
+          <thead><tr><th>Delete ({selected.length})</th><th>Keep · earliest ingest</th><th>Compare</th></tr></thead>
+          <tbody>{candidates.map(({copy,original,key}) => {
             const open=expanded===copy.asset;
             return <React.Fragment key={copy.asset}>
               <tr>
-                <CopyCell file={copy}/><CopyCell file={original}/>
+                <CopyCell file={copy}>
+                  <input type="checkbox" aria-label={`Delete later copy ${copy.path}`}
+                    checked={selection.has(key)} disabled={busy} onChange={()=>toggle(key)}/>
+                </CopyCell>
+                <CopyCell file={original}/>
                 <td><button disabled={busy && deleting} aria-expanded={open}
                   aria-label={`${open?'Close':'Compare'} ${copy.path}`}
                   onClick={()=>setExpanded(open?null:copy.asset)}>{open?'Close':'Preview'}</button></td>

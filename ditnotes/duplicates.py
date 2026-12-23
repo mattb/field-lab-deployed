@@ -256,6 +256,8 @@ def recover_locked(project):
 def change(project, request, check=lambda: None):
     notes = _notes(project)
     if request['action'] == 'delete':
+        raise ValueError('Reload the Library to choose which copies to delete.')
+    if request['action'] == 'delete_selected':
         return _delete(project, request, check)
     with _analysis_lock(notes), _lock(notes):
         check()
@@ -339,8 +341,9 @@ def handle(handler, head, post=False):
                 handler._json({'error':'Refresh the Library and retry.'}, head, 403)
                 return True
             size = int(handler.headers.get('Content-Length','0'))
-            if not 0 < size <= 4096:
-                raise ValueError('Invalid request size')
+            # A large shoot can have thousands of explicitly selected copy IDs.
+            if not 0 < size <= 1024 * 1024:
+                raise ValueError('Select fewer copies and try again.')
             request = json.loads(handler.rfile.read(size))
             def check():
                 if hasattr(server, 'library'):
@@ -407,6 +410,14 @@ def _settle_cleanup(project, db=None):
                 raise ValueError('Both copies were preserved. Check the interrupted cleanup in Finder.')
             _move(held, source)
         record = state['paths'].get(relative)
+        # Returning a held file changes ctime. Recovery can restart after the
+        # rename, so handle both an immediate rollback and a restored journal.
+        if (record and record['asset_id'] == item['asset'] and record.get('sha256') == item['digest']
+                and os.path.lexists(source) and _unchanged(source, item['stat'], moved=True)):
+            restored = _stat(source)
+            if restored != record['stat'] and _sha(source) == item['digest'] and _stat(source) == restored:
+                record['stat'] = restored
+                changed.add(relative)
         if not os.path.lexists(source):
             changed.add(relative)
             # A retry after state publication must also rebuild the survivor.
@@ -494,6 +505,12 @@ def _relink(project, items, records, check):
 
 
 def _delete(project, request, check):
+    selection = request.get('selected')
+    if not isinstance(selection, list) or not selection or not all(isinstance(x, str) and x for x in selection):
+        raise ValueError('Choose at least one duplicate to delete.')
+    selected = set(selection)
+    if len(selected) != len(selection):
+        raise ValueError('The file list changed. Refresh Duplicates.')
     notes = _notes(project)
     check()
     # Fail quickly if AI owns the project, before reading gigabytes.
@@ -506,15 +523,21 @@ def _delete(project, request, check):
     identity = snapshot['project']
     if identity != request.get('project') or snapshot['plan'] != request.get('plan'):
         raise ValueError('The file list changed. Refresh Duplicates.')
+    # Resolve the entire selection before any media comparisons or Premiere work.
+    matches = [c for g in snapshot['groups'] for c in g['copies'] if c['asset'] in selected]
+    if (len(matches) != len(selected) or {c['asset'] for c in matches} != selected
+            or any(not c['delete'] for c in matches)):
+        raise ValueError('The file list changed. Refresh Duplicates.')
     records = _read(notes / 'state.json')['paths']
     items = []
     # Long reads never hold the inventory or operator-edit locks.
     for group in snapshot['groups']:
+        chosen = [c for c in group['copies'] if c['asset'] in selected]
+        if not chosen:
+            continue
         keep = group['copies'][0]['path']
         original = _source(project, keep)
-        for copy in group['copies']:
-            if not copy['delete']:
-                continue
+        for copy in chosen:
             relative = copy['path']
             source = _source(project, relative)
             digest = group['digest']

@@ -214,7 +214,7 @@ const assert = require("assert/strict");
     const fixture = r=>r.fulfill({json:{groups,paired:true,waiting_for_sync:waiting,checking:56,history:[],unresolved:0}});
     await page.route('**/api/duplicates',fixture);
     await click("Duplicates");
-    await txt("Delete 7 duplicates permanently · 50.21 GB").waitFor();
+    await txt("Delete 7 duplicates permanently · Free 50.21 GB").waitFor();
     const deleteButton=page.getByRole('button',{name:/Delete 7 duplicates/});
     assert.equal(await deleteButton.isDisabled(),true);
     await page.getByText(/You can delete these copies once sync finishes/).waitFor();

@@ -72,7 +72,7 @@ class PremiereRelinkTests(unittest.TestCase):
         self.verify_copies()
 
     def start_cleanup(self, pool, *, extra=None):
-        request = dict(action='delete', project='shoot', plan=dup.review(self.project)['plan'])
+        request = dict(action='delete_selected', selected=['second', *(extra or {})], project='shoot', plan=dup.review(self.project)['plan'])
         result = pool.submit(dup.change, self.project, request)
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
@@ -98,7 +98,7 @@ class PremiereRelinkTests(unittest.TestCase):
         self.assertEqual(plan['waiting_for_sync'], 'queued')
         with patch.object(dup, '_identical', side_effect=AssertionError('premature comparison')):
             with self.assertRaisesRegex(ValueError, 'Premiere'):
-                dup.change(self.project, dict(action='delete', project='shoot', plan=plan['plan']))
+                dup.change(self.project, dict(action='delete_selected', selected=['second'], project='shoot', plan=plan['plan']))
         self.assertTrue(self.copy.exists())
         self.bridge.acknowledge(self.receipt(initial))
         self.assertIsNone(dup.review(self.project)['waiting_for_sync'])
@@ -136,7 +136,7 @@ class PremiereRelinkTests(unittest.TestCase):
         self.assertEqual(_sha(self.keeper), self.digest)
         self.assertFalse(self.copy.exists())
 
-    def test_mixed_batch_requires_only_the_previously_imported_alias(self):
+    def add_third_copy(self):
         self.saved_before_verification()
         third = self.project / '20261211/Card C/shot.mp4'
         third.parent.mkdir()
@@ -144,6 +144,23 @@ class PremiereRelinkTests(unittest.TestCase):
         self.records[str(third.relative_to(self.project))] = dict(
             self.records[str(self.copy.relative_to(self.project))], asset_id='third', stat=_stat(third))
         self.publish()
+        return third
+
+    def test_unchecked_sibling_never_sent_for_relink_or_removal(self):
+        third = self.add_third_copy()
+        before = _stat(third)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result, op = self.start_cleanup(pool)
+            self.assertEqual([a['asset_id'] for a in op['assets']], ['second'])
+            self.bridge.acknowledge(self.receipt(op))
+            self.assertEqual(result.result(timeout=3), 1)
+        self.assertFalse(self.copy.exists())
+        self.assertEqual(_stat(third), before)
+        self.assertEqual(_sha(third), self.digest)
+        self.assertEqual(_sha(self.keeper), self.digest)
+
+    def test_mixed_batch_requires_only_the_previously_imported_alias(self):
+        third = self.add_third_copy()
         with ThreadPoolExecutor(max_workers=1) as pool:
             result, op = self.start_cleanup(pool, extra={'third': str(third)})
             receipt = self.receipt(op)

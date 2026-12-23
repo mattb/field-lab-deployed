@@ -103,7 +103,8 @@ class DuplicateSafety(unittest.TestCase):
                 (json.dumps({'assets':[{'asset_id':'another-id','path':str(self.src)}]}),))
             store.db.commit()
         self.assertEqual(dup.review(self.project)['groups'][0]['keep'],'keeper')
-        self.assertEqual(dup.change(self.project,self.deletion()),0)
+        with self.assertRaises(ValueError):
+            dup.change(self.project,self.deletion(['copy']))
         with self.assertRaisesRegex(ValueError, 'Premiere'):
             dup.change(self.project,self.move)
         self.verify()
@@ -130,7 +131,7 @@ class DuplicateSafety(unittest.TestCase):
             dup.change(self.project,self.move)
         self.assertTrue(self.src.is_symlink())
 
-    def test_browser_origin_token_quarantine_and_restore(self):
+    def http_client(self):
         import http.client
         import threading
         from ditnotes.server import create_server
@@ -144,7 +145,7 @@ class DuplicateSafety(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         def call(path='/api/duplicates', request=None, token=''):
-            client = http.client.HTTPConnection('127.0.0.1',server.server_port,timeout=8)
+            client = http.client.HTTPConnection('127.0.0.1',server.server_port,timeout=30)
             try:
                 headers = {'Origin':f'http://127.0.0.1:{server.server_port}',
                            'Content-Type':'application/json','X-Field-Lab-CSRF':token}
@@ -153,6 +154,27 @@ class DuplicateSafety(unittest.TestCase):
                 return response.status,response.read()
             finally:
                 client.close()
+        return call
+
+    def test_browser_large_noncontiguous_selection(self):
+        keys = [f'{i:032x}' for i in range(150)]
+        self.add_recopies(keys)
+        call = self.http_client()
+        code, body = call()
+        self.assertEqual(code, 200)
+        view = json.loads(body)
+        selected = [key for i, key in enumerate(keys) if i % 5]
+        request = dict(action='delete_selected', selected=selected, plan=view['plan'], project='project')
+        self.assertGreater(len(json.dumps(request)), 4096)
+        code, reply = call(request=request, token=view['token'])
+        self.assertEqual(code, 200, reply[:250])
+        self.assertEqual(json.loads(reply)['removed'], len(selected))
+        self.assert_removed_only(set(selected))
+        self.assertEqual(call(request=request, token=view['token'])[0], 409)
+        self.assert_removed_only(set(selected))
+
+    def test_browser_origin_token_quarantine_and_restore(self):
+        call = self.http_client()
         code, body = call()
         self.assertEqual(code,200)
         token = json.loads(body)['token']
@@ -216,8 +238,105 @@ class DuplicateSafety(unittest.TestCase):
             dup.change(self.project,self.move)
         self.assertEqual(_sha(self.src),self.digest)
 
-    def deletion(self):
-        return dict(action='delete', project='project', plan=dup.review(self.project)['plan'])
+    def deletion(self, selected=None):
+        view = dup.review(self.project)
+        if selected is None:
+            selected = [c['asset'] for g in view['groups'] for c in g['copies'] if c['delete']]
+        return dict(action='delete_selected', selected=selected, project='project', plan=view['plan'])
+
+    def add_recopies(self, keys):
+        for i, key in enumerate(keys, 1):
+            path = self.src.parents[2] / f'Card {i+2:04d}' / 'DCIM' / self.src.name
+            path.parent.mkdir(parents=True)
+            path.write_bytes(self.src.read_bytes())
+            self.paths[str(path.relative_to(self.project))] = dict(
+                next(iter(self.paths.values())), asset_id=key, stat=_stat(path))
+        atomic_json(self.notes/'state.json', dict(paths=self.paths, legacy_data='preserve'))
+        _catalog(self.notes, self.identity, self.paths)
+
+    def assert_removed_only(self, removed, restored=()):
+        remaining = json.loads((self.notes/'state.json').read_text())['paths']
+        self.assertEqual(set(remaining), {path for path, record in self.paths.items()
+                                        if record['asset_id'] not in removed})
+        for path, record in self.paths.items():
+            file = self.project/path
+            if record['asset_id'] in removed:
+                self.assertFalse(file.exists())
+            else:
+                actual = _stat(file)
+                expected = record['stat'].copy()
+                if record['asset_id'] in restored:
+                    # Restoring the same inode by rename advances ctime.
+                    expected['ctime_ns'] = actual['ctime_ns']
+                self.assertEqual(actual, expected)
+                self.assertEqual(_sha(file), record['sha256'])
+                self.assertEqual(remaining[path]['asset_id'], record['asset_id'])
+
+    def test_delete_subset_across_groups_and_keep_unchecked_identical_siblings(self):
+        self.audio_fixture({}, {})
+        self.add_recopies(['third', 'fourth'])
+        request = self.deletion(['mic-copy', 'third'])
+        with patch.object(dup, '_identical', wraps=dup._identical) as compare:
+            self.assertEqual(dup.change(self.project, request), 2)
+        self.assertEqual(compare.call_count, 2)
+        self.assert_removed_only({'third','mic-copy'})
+        self.assertEqual(set(self.deletion()['selected']), {'copy','fourth'})
+        with self.assertRaises(ValueError):
+            dup.change(self.project, request)
+        self.assert_removed_only({'third','mic-copy'})
+
+    def test_legacy_delete_and_malformed_selections_never_delete_anything(self):
+        valid = self.deletion()
+        base = {k:v for k,v in valid.items() if k != 'selected'}
+        cases = [base, dict(base, action='delete'), dict(valid, action='delete')]
+        cases += [dict(base, selected=bad) for bad in
+                  (None, [], 'copy', True, {'copy':True}, ['copy', 1], ['copy', []],
+                   ['keeper'], ['copy', 'keeper'], ['copy','unknown'], ['copy','copy'])]
+        for request in cases:
+            with self.subTest(request=request), self.assertRaises(ValueError):
+                dup.change(self.project, request)
+            self.assert_removed_only(set())
+
+    def test_duplicate_asset_id_never_expands_selection(self):
+        self.add_recopies(['copy'])
+        with self.assertRaises(ValueError):
+            dup.change(self.project, self.deletion(['copy']))
+        self.assert_removed_only(set())
+
+    def test_newly_discovered_copy_requires_fresh_plan(self):
+        request = self.deletion()
+        self.add_recopies(['third'])
+        with self.assertRaises(ValueError):
+            dup.change(self.project, request)
+        self.assert_removed_only(set())
+
+    def test_interruption_recovers_only_the_selected_paths(self):
+        self.add_recopies(['third','fourth','fifth'])
+        request = self.deletion(['third','fifth'])
+        real = Path.unlink
+        deleted = []
+        def interrupt(path, *args, **kwargs):
+            if path.suffix == '.bin':
+                journal = json.loads((self.folder/'cleanup.json').read_text())
+                self.assertEqual({item['asset'] for item in journal['items']}, {'third','fifth'})
+                if deleted:
+                    raise KeyboardInterrupt
+                deleted.append(next(item['asset'] for item in journal['items'] if item['id']==path.stem))
+            return real(path, *args, **kwargs)
+        with patch.object(Path, 'unlink', interrupt), self.assertRaises(KeyboardInterrupt):
+            dup.change(self.project, request)
+        with _lock(self.notes):
+            dup.recover_locked(self.project)
+            dup.recover_locked(self.project)
+        self.assertEqual(len(deleted), 1)
+        self.assertFalse(list(self.folder.glob('*.bin')))
+        with self.assertRaises(ValueError):
+            dup.change(self.project, request)
+        restored = {'third','fifth'} - set(deleted)
+        self.assert_removed_only(set(deleted), restored=restored)
+        self.assertEqual(set(self.deletion()['selected']), {'copy','fourth'} | restored)
+        self.assertEqual(dup.change(self.project, self.deletion(list(restored))), 1)
+        self.assert_removed_only({'third','fifth'})
 
     def audio_fixture(self, original, copied):
         for video,key,choices in ((self.src,'mic-copy',copied),(self.keep,'mic',original)):
@@ -352,13 +471,16 @@ class DuplicateSafety(unittest.TestCase):
         unlink = Path.unlink
         def interrupt(path, *args, **kwargs):
             if path.suffix == '.bin':
-                raise KeyboardInterrupt
+                raise failure
             return unlink(path,*args,**kwargs)
-        with patch.object(Path,'unlink',interrupt), self.assertRaises(KeyboardInterrupt):
-            dup.change(self.project, self.deletion())
-        with _lock(self.notes):
-            dup.recover_locked(self.project)
-        self.verify()
+        for failure in (KeyboardInterrupt, OSError):
+            with self.subTest(failure=failure):
+                with patch.object(Path,'unlink',interrupt), self.assertRaises(failure):
+                    dup.change(self.project, self.deletion())
+                with _lock(self.notes):
+                    dup.recover_locked(self.project)
+                self.verify()
+                self.assertEqual(self.deletion()['selected'], ['copy'])
 
     def test_crash_after_unlink_republishes_catalog(self):
         with patch.object(dup,'_catalog',side_effect=OSError), self.assertRaises(OSError):

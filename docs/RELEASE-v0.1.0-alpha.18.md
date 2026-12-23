@@ -8,7 +8,7 @@ Update this laptop’s Field Lab installation from https://github.com/mattb/fiel
 
 - Switch clips while a preview loads. If playback stalls, choose Retry.
 - Watch Osmo 360 footage in the Library. Keep the camera’s LRF files beside the originals for previews, stills and transcripts. New syncs skip 360 clips in Premiere and save space by skipping editing copies.
-- Preview both copies of a duplicate and compare their sizes before deleting. Field Lab checks every byte and keeps the earliest ingest.
+- Choose which duplicates to delete. Uncheck any you want to keep, or choose **Deselect all** and tick just a few. Preview either copy and see how much space your selection uses. Field Lab checks every byte and keeps the earliest ingest.
 - Hear the camera mic in both speakers on supported stereo recordings with timecode. Clean playback takes less processing power.
 - The offline Library reuses stills to save laptop space. Picking highlights from long takes uses less processing power.
 - Premiere imports clips in batches and does less work while idle. If playback or sync stalls, **Export diagnostics** includes more clues.
