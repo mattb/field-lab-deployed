@@ -14,6 +14,36 @@ from tests.test_metadata_api import Backend
 
 
 class CleanPlayback(unittest.TestCase):
+    def test_reuses_probe_only_while_file_unchanged(self):
+        from ditnotes import clean_playback as playback
+        with tempfile.TemporaryFile() as source, patch.object(playback, '_probes', {}), \
+                patch.object(playback, '_probe', return_value=(8, {})) as probe:
+            for _ in range(3):
+                self.assertEqual(playback._preview_info(source, "mov", None), (8, {}))
+            self.assertEqual(probe.call_count, 1)
+            source.write(b'changed')
+            source.flush()
+            playback._preview_info(source, "mov", None)
+            self.assertEqual(probe.call_count, 2)
+
+    def test_video_toolbox_path_and_fallback_keep_clean_channel(self):
+        from ditnotes import clean_playback as playback
+        audio = _audio(dict(stream=0, channels=2, ltc_channels=[1], listen_channels=[0]))
+        video = dict(codec_name='hevc', width=3840, height=2160)
+        with tempfile.TemporaryFile() as source, patch.object(playback.sys, 'platform', 'darwin'), \
+                patch.object(playback, '_run', side_effect=[
+                    subprocess.CalledProcessError(1, 'ffmpeg'), b'compatible', b'large']) as run:
+            self.assertEqual(playback._segment(source, 4, audio, video=video), b'compatible')
+            self.assertEqual(playback._segment(source, 8, audio, video=dict(video,width=7680)), b'large')
+            fast, retry, large = [c.args[1] for c in run.call_args_list]
+            self.assertIn('videotoolbox_vld', fast)
+            self.assertNotIn('-vf', fast)
+            for request in (retry, large):
+                self.assertIn('-vf', request)
+                self.assertNotIn('videotoolbox_vld', request)
+            for request in (fast, retry, large):
+                self.assertIn('pan=mono|c0<c0', request)
+
     def test_abandoned_request_stops_running_converter(self):
         import socket
         import sys

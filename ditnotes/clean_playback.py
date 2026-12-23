@@ -1,5 +1,6 @@
 """Short, seekable previews with the camera's timecode channels excluded."""
 from pathlib import Path
+import os
 import math
 import select
 import socket
@@ -137,16 +138,47 @@ def _probe(source, container, program="ffprobe", connection=None):
     return duration, next(iter(data.get("streams", [])), {})
 
 
-def _encode(video, hardware):
+# Reuse only small stream descriptors between playlist, range and sample
+# requests. Never retain audio or picture data across requests.
+_probes = {}
+_probe_lock = threading.Lock()
+
+
+def _preview_info(source, container, connection):
+    info = os.fstat(source.fileno())
+    key = (container, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    with _probe_lock:
+        cached = _probes.get(key)
+    if cached is not None:
+        return cached
+    result = _probe(source, container, connection=connection)
+    with _probe_lock:
+        if len(_probes) >= 64:
+            _probes.pop(next(iter(_probes)))
+        _probes[key] = result
+    return result
+
+
+def _hardware_frames(video):
+    # Skip the CPU scale and pixel format conversion for supported sizes.
+    width, height = video.get("width", 0), video.get("height", 0)
+    return (video.get("codec_name") in ("h264", "hevc")
+            and 0 < min(width, height) <= 2160 and max(width, height) <= 4096
+            and not (width % 2 or height % 2))
+
+
+def _encode(video, hardware, *, direct=False):
     # Keep source dimensions on standard camera footage up to UHD/DCI 4K.
     # Larger frames need a bounded browser decode size and segment budget.
     pixels = min(4096 * 2160, int(video.get("width", 1920)) * int(video.get("height", 1080)))
     bitrate = max(3, min(32, round(pixels / 300000)))
-    args = [
+    args = [] if direct else [
         "-vf",
         "scale=w='min(if(gte(iw,ih),4096,2160),iw)':h='min(if(gte(iw,ih),2160,4096),ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
         "-pix_fmt",
         "yuv420p",
+    ]
+    args += [
         "-b:v",
         f"{bitrate}M",
         "-maxrate",
@@ -183,9 +215,13 @@ def _segment(source, start, audio, container="mov", video=None, connection=None)
         return _run(source, args + inputs + ["-vn"] + output, 15, connection)
     inputs += ["-map", "0:v:0", "-bf", "0"]
     if sys.platform == "darwin":
-        for accelerate in (["-hwaccel", "videotoolbox"], []):
+        hardware = ["-hwaccel", "videotoolbox"]
+        options = [(hardware, False), ([], False)]
+        if _hardware_frames(video or {}):
+            options.insert(0, (hardware + ["-hwaccel_output_format", "videotoolbox_vld"], True))
+        for accelerate, direct in options:
             try:
-                return _run(source, args + accelerate + inputs + _encode(video or {}, True) + output, 30, connection)
+                return _run(source, args + accelerate + inputs + _encode(video or {}, True, direct=direct) + output, 30, connection)
             except subprocess.CalledProcessError:
                 source.seek(0)
     return _run(source, args + inputs + _encode(video or {}, False) + output, 30, connection)
@@ -245,7 +281,7 @@ def serve(handler, root, relative, catalog, query, head):
         audio = _audio(info)
         with _open_file(root, relative) as source:
             container = "wav" if Path(relative).suffix.lower() in (".wav", ".wave") else "mov"
-            duration, video = _probe(source, container, connection=handler.connection)
+            duration, video = _preview_info(source, container, handler.connection)
             if audio == ["-an"] and container == "wav":
                 handler.send_error(404)
                 return

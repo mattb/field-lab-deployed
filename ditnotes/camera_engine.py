@@ -73,6 +73,10 @@ class Engine(BaseEngine):
         tracks.extend(super()._audio(source, dict(probe, streams=list(audio.values())), work))
         return sorted(tracks, key=lambda t: t['stream_index'])
 
+    def _video(self, source, probe, work, output):
+        from .frame_sampling import sample_video
+        return sample_video(self, source, probe, work, output)
+
     def _frame(self, source, time_s, index, width, directory, origin, video_index=0):
         if Path(source).suffix.lower() == '.osv':
             raise AnalysisError('input', 'Use the matching .LRF for 360° frames.')
@@ -81,7 +85,7 @@ class Engine(BaseEngine):
         # Both fisheye images share a single side-by-side stream in the camera LRF.
         image = directory / f'{index:04}.jpg'
         from .osmo import cube_filter
-        filters = cube_filter(width)
+        filters = f"[0:v:0]{cube_filter(width)},showinfo[v]"
         result = _run(['ffmpeg','-hide_banner','-y','-threads','1','-skip_frame','nokey',
                        '-copyts','-ss',str(time_s),'-noaccurate_seek','-i',str(source),
                        '-filter_complex_threads','1','-filter_complex',filters,'-map','[v]',

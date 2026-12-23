@@ -13,5 +13,5 @@ export function duplicatePreview(catalog, copy, apiBase) {
   if (asset.projection === 'dji-dual-fisheye' || /\.osv$/i.test(copy.path)) return {src, kind:'osmo'};
   if (asset.kind === 'audio' && !hasCleanAudio(asset)) return {kind:'tone'};
   return {src, kind:asset.kind === 'audio' ? 'audio' : 'video',
-    clean:!!asset.timecode_audio?.ltc_channels?.length, muted:!!asset.audio_check_pending};
+    timecode:asset.timecode_audio,clean:!!asset.timecode_audio?.ltc_channels?.length, muted:!!asset.audio_check_pending};
 }

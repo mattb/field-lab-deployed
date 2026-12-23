@@ -1,6 +1,6 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {apiPath} from './multivolume';
-import {CleanVideo} from './CleanVideo.jsx';
+import {CleanVideo,useStereoPreview} from './CleanVideo.jsx';
 import {OsmoPlayer} from './OsmoPlayer.jsx';
 import {duplicatePreview} from './duplicate-preview.js';
 import './duplicates.css';
@@ -14,13 +14,14 @@ function CopyPlayer({media}) {
   const mediaRef = useRef(null);
   const [time,setTime] = useState(0);
   const [failed,setFailed] = useState(false);
+  const route=useStereoPreview(media?.kind==='video'?media.timecode:null,media?.src);
   if (!media || failed) return <p role="status">This copy can’t play here. Use the path above to find it in Finder.</p>;
   if (media.kind === 'tone') return <p>Timecode only. No microphone track.</p>;
   if (media.kind === 'osmo') return <OsmoPlayer src={media.src} mediaRef={mediaRef}
     onReady={()=>{}} playhead={time} onTime={setTime}/>;
   return <>
     {media.muted && <p>Checking audio. Preview starts muted.</p>}
-    <CleanVideo mediaRef={mediaRef} as={media.kind} src={media.src} clean={media.clean}
+    <CleanVideo mediaRef={mediaRef} as={media.kind} src={media.src} clean={media.clean} route={route}
       muted={media.muted} controls playsInline preload="metadata" onError={()=>setFailed(true)}/>
   </>;
 }

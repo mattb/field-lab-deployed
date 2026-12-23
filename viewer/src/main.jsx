@@ -6,7 +6,7 @@ import {createRoot} from 'react-dom/client';
 import {normalizeCatalog,buildDocuments,stamp,folderOf,safeLocalUrl} from './data.js';
 import './style.css';
 import {SyncEditor} from './synced-editor.jsx';
-import {CleanVideo} from './CleanVideo.jsx';
+import {CleanVideo,useStereoPreview} from './CleanVideo.jsx';
 import {SyncedFiles,TranscriptSources} from './synced-audio.jsx';
 import {MicPlayer} from './synced-player.jsx';
 import {relatedAudio,sourceRows,emptyTranscript,hasCleanAudio} from './synced-audio.js';
@@ -122,7 +122,8 @@ function App(){
  const clean=!!selected?.timecode_audio?.ltc_channels?.length;
  const previewSrc=safeLocalUrl(clean||selectedType==='osmo'?selected?.media_url:selected?.preview_url||selected?.media_url);
  const poster=safeLocalUrl(selected?.poster_url||selected?.highlights?.[0]?.image_url);
- const playerKey=JSON.stringify([catalog?.project.id,selected?.id,selectedType,clean,previewSrc,retry]);
+ const route=useStereoPreview(selectedType==='video'?selected?.timecode_audio:null,previewSrc);
+ const playerKey=JSON.stringify([catalog?.project.id,selected?.id,selectedType,clean,previewSrc,retry,route.channel]);
  const playable=selectedType!=='audio'||hasCleanAudio(selected);
  useLayoutEffect(()=>{
   setMediaError('');
@@ -222,7 +223,7 @@ function App(){
         {selectedType==='audio'?<Placeholder audio/>:selected.audio_check_pending&&<small role="status">Checking audio. Preview starts muted.</small>}
         {!playable?<p>Timecode only. No microphone track.</p>:
          <CleanVideo key={playerKey} as={selectedType==='audio'?'audio':'video'} mediaRef={mediaRef}
-          clean={clean} muted={!!selected.audio_check_pending} src={previewSrc} poster={selectedType==='video'?poster||undefined:undefined}
+          clean={clean} route={route} muted={!!selected.audio_check_pending} src={previewSrc} poster={selectedType==='video'?poster||undefined:undefined}
           controls preload="metadata" playsInline onLoadedMetadata={mediaReady} onTimeUpdate={e=>setPlayhead(e.currentTarget.currentTime)}
           onError={()=>setMediaError('Preview unavailable. Check that the drive is connected.')}/>}
        </div>}

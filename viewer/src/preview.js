@@ -7,7 +7,7 @@ export function previewDiagnostics(){
 }
 
 export function observePreview(selected,media,onDelay,timeout=10000){
-  const player=['lrf','clean','native'].includes(media?.dataset.preview)?media.dataset.preview:'none';
+  const player=['lrf','clean','native','stereo'].includes(media?.dataset.preview)?media.dataset.preview:'none';
   const current={selected,player,state:'idle',since:Date.now()};
   active=current;
   let timer;

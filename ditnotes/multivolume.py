@@ -6,6 +6,7 @@ volumes. Every live volume access revalidates its stable UUID; reconnecting neve
 changes the active-primary pointer.
 """
 from __future__ import annotations
+from contextlib import closing
 import copy
 import fcntl
 import hashlib
@@ -21,7 +22,7 @@ import types
 from urllib.parse import unquote, urlsplit
 import uuid
 
-from .atomic import atomic_json, fsync_dir, fsync_tree
+from .atomic import atomic_json, fsync_dir
 from .catalog_index import Snapshots, _fallback_documents
 
 ID=re.compile(r'^[A-Za-z0-9_-]{1,128}$')
@@ -43,6 +44,63 @@ def _safe(root,relative,*,exists=True):
         if path.is_symlink():raise ValueError('Symlink file refused')
     if exists and not path.is_file():raise FileNotFoundError(str(path))
     return path
+
+
+def _stamp(path):
+    stat = path.stat()
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
+def _library_revision(root, signature):
+    """Ignore writes to unrelated tables such as chat and Premiere's journal."""
+    current, inventory, database, wal = signature
+    revision = (database, wal)
+    if database:
+        db = root/'_DIT_NOTES/project.sqlite3'
+        with closing(sqlite3.connect(db.as_uri()+'?mode=ro', uri=True, timeout=1)) as conn:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='meta'").fetchone():
+                edits = dict(conn.execute("""SELECT key,value FROM meta WHERE key IN
+                    ('project_id','edit_revision','indexed_edit_revision','unified_people_version')"""))
+                if {'project_id','edit_revision','indexed_edit_revision'} <= edits.keys():
+                    revision = (database[:2], edits)
+    # Keep publication identity separate. A note can change without new
+    # thumbnails, catalog text or vectors. Both keys belong to the sealed cache.
+    return [
+        hashlib.sha256(json.dumps(part,sort_keys=True).encode()).hexdigest()
+        for part in ((current, inventory), revision)]
+
+
+def _reuse(previous, stage, name):
+    """Link immutable files between local generations, never to the primary."""
+    try:
+        prior = _safe(previous['root'], name)
+        # Adding and retiring local links changes ctime, not file content.
+        if _stamp(prior)[:4] == previous['stats'].get(name):
+            os.link(prior, stage/name, follow_symlinks=False)
+            return previous['checksums'][name]
+    except FileExistsError:
+        raise
+    except (OSError, ValueError, NotImplementedError):
+        # Recover an evicted file or use a filesystem without hard links.
+        pass
+    return None
+
+
+def _cache_image(source, stage, relative, previous):
+    stamp = _stamp(source)
+    if previous and previous['image_sources'].get(relative) == stamp:
+        digest = _reuse(previous, stage, 'images/'+relative)
+        if digest:
+            return digest, stamp
+    target = stage/'images'/relative
+    # Case-insensitive aliases must never overwrite a linked generation.
+    if target.exists():raise ValueError("Duplicate preview path")
+    shutil.copyfile(source, target)
+    if _stamp(source) != stamp:
+        raise ValueError('Preview changed during cache refresh')
+    with target.open('rb') as stream:
+        os.fsync(stream.fileno())
+    return _hash(target), stamp
 
 
 def _dump(path,value):atomic_json(path,value)
@@ -227,8 +285,8 @@ class MultiVolumeLibrary:
         for rel in ['_DIT_NOTES/current.json','_DIT_NOTES/catalog.json','_DIT_NOTES/project.sqlite3','_DIT_NOTES/project.sqlite3-wal']:
             path=root/rel
             if path.is_symlink():raise ValueError('Metadata symlink refused')
-            try:s=path.stat();values.append((rel,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns))
-            except FileNotFoundError:values.append((rel,None))
+            try:values.append(_stamp(path))
+            except FileNotFoundError:values.append(None)
         return tuple(values)
 
     def schedule_refresh(self):
@@ -248,8 +306,15 @@ class MultiVolumeLibrary:
                 started=time.monotonic()
                 try:
                     root=self.require_profile(pid);signature=self._signature(root)
-                    if self.signatures.get(pid)==signature and self._snapshot(pid) is not None:continue
-                    self._capture(pid,root);self.signatures[pid]=signature;self.errors.pop(pid,None)
+                    previous = self._snapshot(pid)
+                    healthy = previous and not previous.get('repair')
+                    if healthy and self.signatures.get(pid)==signature:
+                        self.errors.pop(pid,None)
+                        continue
+                    revision = _library_revision(root, signature)
+                    if not healthy or previous['library_revision'] != revision:
+                        self._capture(pid,root,revision)
+                    self.signatures[pid]=signature;self.errors.pop(pid,None)
                 except Exception as error:
                     self.errors[pid]=str(error)
                     if primary is not None:raise
@@ -338,7 +403,7 @@ class MultiVolumeLibrary:
         except (OSError,ValueError,KeyError,TypeError) as error:
             self.errors[primary]=str(error);return None
 
-    def _capture(self,primary,root):
+    def _capture(self,primary,root,revision):
         cache=self._root(primary)
         with (cache/'cache.lock').open('a+') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
@@ -354,23 +419,26 @@ class MultiVolumeLibrary:
             stage.mkdir()
             (stage/'.cache-work').write_bytes(b'field-lab-preview')
             try:
-                self._write_generation(primary, root, cache, stage)
+                self._write_generation(primary, root, cache, stage, revision)
             finally:
                 if stage.exists():
                     shutil.rmtree(stage)
 
-    def _write_generation(self, primary, root, cache, stage):
+    def _write_generation(self, primary, root, cache, stage, revision):
         project=stage/'project';notes=project/'_DIT_NOTES';notes.mkdir(parents=True)
         if (root/'_DIT_NOTES').is_symlink():raise ValueError('Notes root is a symlink')
-        source = Snapshots(root)
-        catalog, vectors = source.publication()
-        catalog = dict(catalog)
-        if not isinstance(catalog.get('search_projection',{}).get('documents'),list):catalog['search_projection']={'documents':_fallback_documents(catalog)}
-        _dump(notes/'catalog.json',catalog)
+        previous = self._snapshot(primary)
+        same_catalog = previous and previous['library_revision'][:1] == revision[:1]
+        if same_catalog:
+            catalog, vectors = previous['catalog'], previous['vectors']
+        else:
+            catalog, vectors = Snapshots(root).publication()
+            catalog = dict(catalog)
+            if not isinstance(catalog.get('search_projection',{}).get('documents'),list):
+                catalog['search_projection']={'documents':_fallback_documents(catalog)}
         db=root/'_DIT_NOTES/project.sqlite3'
         if db.exists():
             _safe(root,'_DIT_NOTES/project.sqlite3')
-            from contextlib import closing
             with closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as src,closing(sqlite3.connect(notes/'project.sqlite3')) as dst:
                 src.backup(dst)
                 if dst.execute('PRAGMA quick_check').fetchone()[0]!='ok':raise ValueError('Cached metadata database failed integrity check')
@@ -384,16 +452,36 @@ class MultiVolumeLibrary:
             api.people_migration_lock=threading.Lock();api.people_migration_ready=False;api.changed=threading.Event()
             api.ensure_people_ready();state=api.state();browse=api.browse();people=api.people_review()
         values={'catalog':catalog,'vectors':vectors,'state':state,'browse':browse,'people':people}
-        images=sorted(set(_image_refs(values)))
+        images=sorted(set(_image_refs([catalog, state, browse, people])))
+        checksums, sources = {}, {}
+        directories = set()
         for relative in images:
-            source_path=_safe(root/'_DIT_NOTES',relative)
-            target=stage/'images'/relative;target.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(source_path,target)
-        for name,value in values.items():_dump(stage/(name+'.json'),value)
+            source_path = _safe(root/'_DIT_NOTES',relative)
+            target = stage/'images'/relative
+            parent = target.parent
+            if parent not in directories:
+                parent.mkdir(parents=True,exist_ok=True)
+            while parent != stage and parent not in directories:
+                directories.add(parent)
+                parent = parent.parent
+            checksums['images/'+relative], sources[relative] = _cache_image(
+                source_path, stage, relative, previous)
+        for name,value in values.items():
+            file = stage/(name+'.json')
+            digest = None
+            if same_catalog and name in ('catalog','vectors'):
+                digest = _reuse(previous, stage, file.name)
+            if digest is None:
+                _dump(file,value)
+                digest = _hash(file)
+            checksums[file.name] = digest
         # SQLite scratch is not needed in the published cache; only derived JSON and previews survive.
         shutil.rmtree(project)
-        checksums={str(path.relative_to(stage)):_hash(path) for path in stage.rglob('*') if path.is_file() and path.name!='.cache-work'}
-        _dump(stage/'seal.json',{'schema':1,'primary_id':primary,'checksums':checksums})
-        fsync_tree(stage)
+        # atomic_json syncs each JSON file. Reused images are already durable.
+        for directory in sorted(directories,key=lambda d:len(d.parts),reverse=True):
+            fsync_dir(directory)
+        _dump(stage/'seal.json',{'schema':1,'primary_id':primary,'checksums':checksums,
+                                 'image_sources':sources, 'library_revision':revision})
         if self.require_profile(primary)!=root:raise ValueError('Primary path changed during cache capture')
         self.checkpoint('before_cache_publish')
         generation='generation-'+uuid.uuid4().hex
@@ -403,7 +491,8 @@ class MultiVolumeLibrary:
         fsync_dir(cache)
         seal_digest = _hash(cache/generation/'seal.json')
         result = dict(values, root=cache/generation, images=set(images),
-                      image_checksums={name:checksums['images/'+name] for name in images})
+                      image_sources=sources, library_revision=revision, checksums=checksums,
+                      stats={name:_stamp(cache/generation/name)[:4] for name in checksums})
         atomic_json(cache/'current.json',{'generation':generation,'seal_sha256':seal_digest})
         # The writer already owns these exact values. Avoid making the
         # first HTTP reader reparse vectors and hash every still again.
@@ -430,7 +519,10 @@ class MultiVolumeLibrary:
             if _hash(_safe(root,relative))!=expected:raise ValueError('Cached snapshot checksum mismatch')
         result={name:json.loads(_safe(root,name+'.json').read_text()) for name in ['catalog','vectors','state','browse','people']}
         result['root']=root;result['images']={name[len('images/'):] for name in seal['checksums'] if name.startswith('images/')}
-        result['image_checksums']={name[len('images/'):]:digest for name,digest in seal['checksums'].items() if name.startswith('images/')}
+        result['checksums']=seal['checksums']
+        result['library_revision']=seal.get('library_revision',[])
+        result['image_sources']=seal.get('image_sources',{})
+        result['stats']={name:_stamp(root/name)[:4] for name in seal['checksums']}
         self._cached[primary]={'signature':signature,'value':result};return result
 
     def catalog(self):
@@ -574,9 +666,17 @@ class MultiVolumeLibrary:
         if not match:raise ValueError('Not a cached primary image')
         pid,relative=match.groups();relative=unquote(relative);cached=self._snapshot(pid)
         if not cached or relative not in cached['images']:raise ValueError('Image was not referenced by this catalogue')
-        path=_safe(cached['root']/'images',relative)
-        if _hash(path)!=cached['image_checksums'][relative]:raise ValueError('Cached image checksum mismatch')
-        return path
+        name = 'images/'+relative
+        try:
+            path = _safe(cached['root'],name)
+            if _hash(path) != cached['checksums'][name]:
+                raise ValueError('Cached image checksum mismatch')
+            return path
+        except (OSError, ValueError):
+            # A damaged laptop copy must not be reused on the next refresh.
+            cached['stats'].pop(name,None)
+            cached['repair']=True
+            raise
 
     def close(self):
         with self.refresh_guard:

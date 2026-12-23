@@ -257,7 +257,8 @@ class MultiVolumeTests(unittest.TestCase):
                 entered.set()
                 resume.wait(10)
         self.library.checkpoint = hang
-        self.library.signatures.clear()
+        # The revision now survives restarts. Trigger an actual publication.
+        (self.project('old')/'_DIT_NOTES/current.json').touch()
         self.library.last_refresh.clear()
         self.library.schedule_refresh()
         try:
@@ -269,6 +270,39 @@ class MultiVolumeTests(unittest.TestCase):
         finally:
             resume.set()
             self.library.refresh_worker.join(5)
+
+    @patch('ditnotes.sqlite_safety.require_safe_sqlite')
+    def test_people_edit_reuses_catalog_until_new_ai_publication(self, _guard):
+        from ditnotes.project_store import ProjectStore
+        root = self.project('old')
+        with ProjectStore(root/'_DIT_NOTES/project.sqlite3', 'old-project') as store:
+            face = store.assign_face('same-content', 0, None, 'fixture', .4,
+                bbox=[.1,.1,.4,.4], crop_ref='/notes/frame.jpg')['face_id']
+            self.library.refresh('old')
+            before = self.library.cached('old')
+            with patch('ditnotes.multivolume.Snapshots.publication', side_effect=AssertionError):
+                store.name_face(face, 'Scientist')
+                self.library.refresh('old')
+                self.assertEqual(self.library.people()['people'][0]['name'], 'Scientist')
+                store.mark_indexed(store.edit_revision)
+                self.library.refresh('old')
+                after = self.library.cached('old')
+                self.assertEqual(after['state']['indexed_edit_revision'], store.edit_revision)
+                for name in ('catalog.json', 'vectors.json'):
+                    self.assertTrue((before['root']/name).samefile(after['root']/name))
+        restarted = MultiVolumeLibrary(self.shared, probe=self.probe)
+        self.addCleanup(restarted.close)
+        with patch.object(restarted, '_capture', side_effect=AssertionError):
+            restarted.refresh('old')
+        catalog = copy.deepcopy(after['catalog'])
+        catalog['assets'][0]['name'] = 'updated.mp4'
+        build(root, catalog, lambda action,values,query: {'vectors':[[.2]*384 for _ in values]},
+              {'text':'text-v1','clip':'clip-v1','reranker':'rerank-v1'})
+        restarted.refresh('old')
+        updated = restarted.cached('old')
+        self.assertEqual(updated['catalog']['assets'][0]['name'], 'updated.mp4')
+        for name in ('catalog.json', 'vectors.json'):
+            self.assertFalse((after['root']/name).samefile(updated['root']/name))
 
     def test_cache_crash_before_publish_retains_old_complete_generation(self):
         self.library.refresh();old=self.library.cached('old')['catalog'];pointer=(self.library._root('old')/'current.json').read_bytes()

@@ -27,8 +27,8 @@ def cube_filter(width):
     # Equatorial views followed by the reverse and both poles. No stretched
     # polar regions or subjects split across the edges of a single panorama.
     tile = max(2, width // 6 * 2)
-    return ('[0:v:0]v360=dfisheye:c3x2:ih_fov=194:iv_fov=194:out_forder=lfrbud:'
-            f'w={tile*3}:h={tile*2},showinfo[v]')
+    return ('v360=dfisheye:c3x2:ih_fov=194:iv_fov=194:out_forder=lfrbud:'
+            f'w={tile*3}:h={tile*2}')
 
 
 def serve_preview(handler, root, relative, query, head):
