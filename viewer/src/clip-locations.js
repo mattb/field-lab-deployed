@@ -7,23 +7,27 @@ function verifiedDigest(asset) {
 // Count a verified recording only once, even when another primary holds a copy.
 // An offline or later copy may be the only one with a known duration.
 export function footageTotal(assets) {
-  const videos = new Map();
+  const videos = new Map(), missingPreview = new Set();
   for (const asset of assets) {
     if (asset.kind !== 'video') continue;
     const key = verifiedDigest(asset) || asset;
+    if (asset.status === 'library_only') missingPreview.add(key);
     const seconds = asset.duration;
     if (!videos.get(key)) videos.set(key, Number.isFinite(seconds) && seconds > 0 ? seconds : 0);
   }
   let seconds = 0, pending = 0;
-  for (const duration of videos.values()) {
+  let unavailable = 0;
+  for (const [key,duration] of videos) {
     if (duration) seconds += duration;
+    else if (missingPreview.has(key)) unavailable++;
     else pending++;
   }
   const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds % 3600 / 60);
   const elapsed = hours ? hours+'h '+minutes+'m' : minutes ? minutes+'m' :
     seconds > 0 && seconds < 1 ? '<1s' : Math.floor(seconds)+'s';
-  const label = !seconds && pending ? 'Counting video time…' :
+  let label = !seconds && pending ? 'Counting video time…' :
     elapsed+' of video'+(pending?' · '+pending+' pending':'');
+  if (unavailable) label = (seconds || pending ? label+' · ' : '')+unavailable+' missing LRF';
   return {seconds,pending,count:videos.size,label};
 }
 

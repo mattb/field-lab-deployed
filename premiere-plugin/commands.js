@@ -1,9 +1,9 @@
 'use strict';
-const BUILD_ID='commands-2e8d45d287d9';
+const BUILD_ID='commands-55b4cc98024f';
 // Bounded native navigation/selects. This path never refreshes source metadata.
 const {stable}=require('./native-values.js');
 function commandAdapter(ppro,helpers){
- const {metadata,metaAction,transact,ensureBin,castClip,castFolder,projectItem}=helpers;
+ const {metadata,metaAction,transact,ensureBin,castClip,castFolder,projectItem,checkpoint=async()=>{},progress=async()=>{}}=helpers;
  const tick=seconds=>ppro.TickTime.createWithSeconds(seconds);
  const close=(a,b)=>Math.abs(a-b)<0.05;
  async function walk(folder){const found=[];for(const item of await folder.getItems()){found.push(item);const child=castFolder(item);if(child)found.push(...await walk(child));}return found;}
@@ -11,7 +11,7 @@ function commandAdapter(ppro,helpers){
  function plain(rows){return rows.map(({item,...row})=>row).sort((a,b)=>a.kind.localeCompare(b.kind)||a.track-b.track||a.start-b.start);}
  function sameLayout(actual,expected){const a=plain(actual),b=plain(expected);return a.length===b.length&&a.every((r,i)=>r.kind===b[i].kind&&r.track===b[i].track&&r.path===b[i].path&&['start','end','source_start','source_end'].every(k=>close(r[k],b[i][k])));}
  async function execute(project,e){const command=e.command;if(!command||!['reveal','selects'].includes(command.kind)||!Array.isArray(command.ranges)||!command.ranges.length||command.ranges.length>200||(command.kind==='reveal'&&command.ranges.length!==1))throw Error('Invalid native command');const assets=new Map(e.assets.map(a=>[a.asset_id,a]));for(const r of command.ranges){const a=assets.get(r.asset_id);if(!a||!Number.isFinite(r.start)||!Number.isFinite(r.end)||r.start<0||r.end<=r.start||r.end>a.duration+0.001)throw Error('Invalid native source range');}
- const root=await project.getRootItem();const managedItem=(await root.getItems()).find(i=>i.name==='Field Lab'),managed=managedItem&&castFolder(managedItem);if(!managed)throw Error('Sync this project before opening results');const mediaItem=(await managed.getItems()).find(i=>i.name==='Media'),media=mediaItem&&castFolder(mediaItem);if(!media)throw Error('The native source library is missing');const nativeAssets=new Map();for(const item of await walk(media)){const clip=castClip(item);if(!clip)continue;const m=await metadata(clip);if(m.read('FieldLabProjectId')!==e.project_id)continue;const id=m.read('FieldLabAssetId');if(nativeAssets.has(id))throw Error('Ambiguous native asset identity');nativeAssets.set(id,clip);}for(const range of command.ranges){const clip=nativeAssets.get(range.asset_id);if(!clip||await clip.getMediaFilePath()!==assets.get(range.asset_id).path)throw Error('The native source item is missing or changed');}
+ const root=await project.getRootItem();const managedItem=(await root.getItems()).find(i=>i.name==='Field Lab'),managed=managedItem&&castFolder(managedItem);if(!managed)throw Error('Sync this project before opening results');const mediaItem=(await managed.getItems()).find(i=>i.name==='Media'),media=mediaItem&&castFolder(mediaItem);if(!media)throw Error('The native source library is missing');const nativeAssets=new Map();for(const item of await walk(media)){await checkpoint();const clip=castClip(item);if(!clip)continue;const m=await metadata(clip);if(m.read('FieldLabProjectId')!==e.project_id)continue;const id=m.read('FieldLabAssetId');if(nativeAssets.has(id))throw Error('Ambiguous native asset identity');nativeAssets.set(id,clip);}for(const range of command.ranges){const clip=nativeAssets.get(range.asset_id);if(!clip||await clip.getMediaFilePath()!==assets.get(range.asset_id).path)throw Error('The native source item is missing or changed');}
  const report={assets:e.assets.map(a=>({asset_id:a.asset_id,path:a.path})),native_project_guid:String(project.guid),command};
  if(command.kind==='reveal'&&helpers.sourceSeek!==false&&typeof ppro.SourceMonitor.setPosition==='function'){const range=command.ranges[0];if(!await ppro.SourceMonitor.openProjectItem(projectItem(nativeAssets.get(range.asset_id))))throw Error('Could not open source clip');if(!await ppro.SourceMonitor.setPosition(tick(range.start)))throw Error('Could not seek source clip');if(!close((await ppro.SourceMonitor.getPosition()).seconds,range.start))throw Error('Source seek readback failed');report.navigation={mode:'source',asset_id:range.asset_id,seconds:range.start};if(!await project.save())return {status:'applied',message:'Opened source; project save did not complete',readback:report};return {status:'saved',readback:report};}
  // Older hosts cannot seek the Source Monitor. A full-context preview sequence
@@ -125,7 +125,9 @@ function commandAdapter(ppro,helpers){
    }
    return {sequence,manifest,placements,extension:{cuts,added,base}};
   }
-  for(const take of e.synced_takes){
+  for(const [index,take] of e.synced_takes.entries()){
+   await checkpoint();
+   await progress('takes',index,e.synced_takes.length);
    let reason='assembly';
    try{
     const camera=assets.get(take.camera_id),operation='sync-'+take.id;

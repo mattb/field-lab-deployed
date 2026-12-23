@@ -14,6 +14,20 @@ from tests.test_metadata_api import Backend
 
 
 class CleanPlayback(unittest.TestCase):
+    def test_abandoned_request_stops_running_converter(self):
+        import socket
+        import sys
+        from ditnotes.clean_playback import _run
+        client, server = socket.socketpair()
+        with client, server, tempfile.TemporaryFile() as source:
+            timer = threading.Timer(.15, client.close)
+            timer.start()
+            try:
+                with self.assertRaises(ConnectionAbortedError):
+                    _run(source, [sys.executable, '-c', 'import time; time.sleep(10)'], 3, server)
+            finally:
+                timer.join()
+
     def test_routing_fails_closed(self):
         base = dict(stream=0, ltc_channels=[0], listen_channels=[1])
         self.assertIn("pan=mono|c0<c1", _audio(base))

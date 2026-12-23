@@ -132,7 +132,7 @@ def export(project,output,*,tool_root,ui_dist):
       keep[key]=[{k:r[k] for k in ('start','end','text','id','source','sourceId') if k in r}
                  for r in a[key] if r.get('sourceId',a['id']) in published]
    info=a.get('timecode_audio') or {}
-   if info.get('ltc_channels'):
+   if info.get('ltc_channels') and source.suffix.lower() != '.osv':
     has_audio=any(row.get('listen_channels') for row in info.get('audio_streams',[info]))
     if a['kind']=='video' or has_audio:
      preview=Path('media/previews')/(a['id']+('.mp4' if a['kind']=='video' else '.m4a'))

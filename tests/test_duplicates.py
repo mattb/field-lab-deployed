@@ -310,6 +310,20 @@ class DuplicateSafety(unittest.TestCase):
         self.assertFalse(self.keep.exists())
         self.assertEqual(_sha(self.src), self.digest)
 
+    def test_review_reports_each_size_and_rejects_mismatched_sizes(self):
+        group, = dup.review(self.project)['groups']
+        self.assertEqual([row['size'] for row in group['copies']],
+                         [self.keep.stat().st_size, self.src.stat().st_size])
+        # Same filename and stale matching fingerprints, but different sizes.
+        request = self.deletion()
+        self.src.write_bytes(b'original media plus one')
+        self.paths[str(self.src.relative_to(self.project))]['stat'] = _stat(self.src)
+        atomic_json(self.notes/'state.json',dict(paths=self.paths))
+        self.assertEqual(dup.review(self.project)['groups'], [])
+        with self.assertRaisesRegex(ValueError, 'file list changed'):
+            dup.change(self.project, request)
+        self.assertEqual(self.src.read_bytes(), b'original media plus one')
+
     def test_forged_digest_cannot_delete_different_content(self):
         self.src.write_bytes(b'different data')
         self.paths[str(self.src.relative_to(self.project))]['stat'] = _stat(self.src)

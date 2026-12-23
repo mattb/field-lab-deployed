@@ -37,3 +37,9 @@ test('provisional clips remain distinct and incomplete lengths are clearly ident
  assert.deepEqual(footageTotal([clip,{...clip,id:'next',duration:29.9}]),{count:2,seconds:29.9,pending:1,label:'29s of video · 1 pending'});
  assert.equal(footageTotal([{kind:'audio',duration:3600}]).count,0);
 });
+
+test('absent LRF does not leave a duration perpetually pending',()=>{
+ const unavailable={...first,kind:'video',duration:0,status:'library_only'};
+ assert.equal(footageTotal([unavailable]).label,'1 missing LRF');
+ assert.equal(footageTotal([unavailable,{...unavailable,duration:42}]).label,'42s of video');
+});

@@ -204,6 +204,8 @@ class Controller:
                                  if a.get('duration')}
                         todo = []
                         for rel,r in paths.items():
+                            if r.get('status') == 'library_only':
+                                continue  # Reconciliation schedules a restored camera LRF.
                             duration_missing = r['asset_id'] not in timed and not r.get('duration')
                             check_audio = Path(rel).suffix.lower() in EXTENSIONS and not clock_current(r)
                             if duration_missing or check_audio:

@@ -1,6 +1,6 @@
 import React,{useEffect,useState} from 'react';
 import {apiPath} from './multivolume.js';
-import {premiereStatus,osmoStatus} from './premiere-status.js';
+import {premiereStatus} from './premiere-status.js';
 
 function guidance(message){
  if(/Requires locked access/i.test(message))return 'Premiere paused while creating a bin. Open the updated Field Lab panel in Premiere, then choose Retry sync here.';
@@ -52,7 +52,6 @@ export function PremiereBridge({apiBase=''}){
  }catch(e){setError(e.message);}finally{setBusy(false);}}
  const retryTake=id=>action('retry-take',{id,base_revision:state.desired_revision});
  const display=premiereStatus(state,pollError);
- const osmo=osmoStatus(state?.journal?.osmo);
  const pending=state?.pending?.[0],receipt=state?.last_receipt;
  return <section className="premiere-bridge" aria-label="Premiere synchronization">
   <button className="premiere-status-button" aria-expanded={open} onClick={()=>setOpen(v=>!v)}>
@@ -63,7 +62,6 @@ export function PremiereBridge({apiBase=''}){
   {open&&<div className="premiere-controls">
    {state?.paired?<><p>{state.native_project_path}</p><p>Saved revision {state.saved_revision} · requested revision {state.desired_revision}</p>
     {state.snapshot_summary&&<p>{state.snapshot_summary.clips} clips · {state.snapshot_summary.tag_bins} tag bins · saved {new Date(state.snapshot_summary.saved_at*1000).toLocaleTimeString()}</p>}
-    {osmo&&<p role="status">{osmo.detail}</p>}
     {!pending&&<TakeAction takes={state.deferred_takes} busy={busy} retry={retryTake}/>}
     {!pending&&<button disabled={busy} onClick={()=>action('queue')}>Update Premiere</button>}
     {pending&&['error','conflict'].includes(pending.status)&&<><p>{guidance(pending.message)}</p>{pending.status==='conflict'&&<p>Both versions are retained. Reconcile the note in Premiere before retrying. Retry does not merge or choose a version.</p>}<button disabled={busy} onClick={()=>action('retry',{operation_id:pending.operation_id})}>{pending.status==='conflict'?'Retry after review':'Retry sync'}</button></>}

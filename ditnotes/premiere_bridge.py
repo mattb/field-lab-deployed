@@ -233,18 +233,12 @@ def build_snapshot(project, catalog, store):
         imported = {r[0] for r in store.db.execute('SELECT asset FROM premiere_sources')}
         linked = {r[0] for r in store.db.execute('SELECT asset FROM premiere_aliases')}
     for item in source_assets:
-        # Render outside the metadata transaction. A late proxy joins the
-        # next snapshot with the original's identity, markers and bin path.
-        proxy = None
         if item.get('projection') == 'dji-dual-fisheye':
-            from .osmo import editing_proxy
-            proxy = editing_proxy(project, item)
-            if not proxy or item.get('copy_rank'):
-                continue
+            continue
         if (item.get('copy_rank', 0) and item.get('content_id') in keepers
                 and (item['id'] not in imported or item['id'] in linked)):
             continue
-        asset_id = 'osmo_'+item['content_id'] if proxy else str(item['id'])
+        asset_id = str(item['id'])
         if asset_id in seen:
             raise ValueError('Duplicate asset identity')
         seen.add(asset_id)
@@ -254,7 +248,7 @@ def build_snapshot(project, catalog, store):
         duration = _seconds(item['duration'], float('inf'))
         linked_mic = getattr(catalog, 'microphones', {}).get(asset_id)
         source_root = linked_mic[0] if linked_mic else project
-        path = str(proxy) if proxy else _local_path(source_root, item['relative_path'])
+        path = _local_path(source_root, item['relative_path'])
         notes = []
         markers = []
         for note in store.annotations(content_id):
@@ -301,7 +295,6 @@ def build_snapshot(project, catalog, store):
                           result_url=(item.get('result_url') or '').removeprefix(item['metadata_base']))
         native_transcript, transcript_status = project_transcript(source_root, source, people=all_people, observations=observations)
         assets.append({'asset_id': asset_id, 'content_id': content_id, 'path': path,
-                       **({'original_asset_id':item['id']} if proxy else {}),
                        **({'microphone_root':str(source_root)} if linked_mic else {}),
                        'name': str(item.get('name') or Path(path).name), 'relative_path': item['relative_path'], 'duration': duration,
                        'kind': item.get('kind', 'video'), 'tags': tags.get(content_id, []),
@@ -491,7 +484,7 @@ class PremiereBridge:
                 desired = build_snapshot(self.project, catalog, store)
                 if not desired['assets'] and catalog.get('assets'):
                     if all(a.get('projection')=='dji-dual-fisheye' for a in catalog['assets']):
-                        raise ValueError('Preparing 360° editing copies. Sync will continue automatically.')
+                        raise ValueError('View Osmo 360 clips in the Library. Other footage syncs to Premiere.')
                     raise ValueError('Waiting for the first clip duration. Sync will retry automatically.')
                 desired['native_project_path'] = config['native_project_path']
                 desired_hash = digest(desired)
@@ -588,7 +581,7 @@ class PremiereBridge:
                 known = {asset['asset_id']: asset for asset in desired['assets']}
                 by_content = {asset['content_id']:asset['asset_id'] for asset in desired['assets']}
                 redirects = {a['id']:by_content[a['content_id']] for a in catalog['assets']
-                             if (a.get('copy_rank') or a.get('projection')=='dji-dual-fisheye') and a.get('content_id') in by_content}
+                             if a.get('copy_rank') and a.get('content_id') in by_content}
                 redirects.update({alias['asset_id']:a['asset_id'] for a in desired['assets']
                                   for alias in a.get('native_aliases', [])})
                 validated = []
@@ -952,8 +945,6 @@ class PremiereJournalWorker:
         self.next_check_at = None
         self._source_signature = None
         self._receipt_signature = object()
-        from .osmo import EditingPreviews
-        self.osmo_previews = EditingPreviews(self.bridge.project, self.stop)
 
     @staticmethod
     def _file_signature(path):
@@ -970,8 +961,7 @@ class PremiereJournalWorker:
         files = []
         for asset in catalog.get('assets', []):
             if asset.get('projection') == 'dji-dual-fisheye':
-                from .osmo import editing_proxy
-                files.append(bool(editing_proxy(self.bridge.project, asset)))
+                continue
             content = str(asset.get('content_id') or asset.get('id'))
             url = asset.get('result_url')
             if isinstance(url, str) and url.startswith('/notes/.objects/') and '..' not in Path(url).parts:
@@ -1009,11 +999,9 @@ class PremiereJournalWorker:
         if self.stop.is_set():
             return
         assets = self.bridge.catalog().get('assets', [])
-        self.osmo_previews.tick(assets)
         if assets and all(a.get('projection')=='dji-dual-fisheye' for a in assets):
-            from .osmo import editing_proxy
-            if not any(editing_proxy(self.bridge.project,a) for a in assets):
-                return
+            self.error = None
+            return
         # While Premiere is closed, keep one immutable pending snapshot.
         # The first tick after acknowledgement collects all later arrivals.
         if self.bridge.catalog().get('inventory_revision'):
@@ -1056,6 +1044,5 @@ class PremiereJournalWorker:
 
     def status(self):
         return {'running': bool(self.thread and self.thread.is_alive() and not self.stop.is_set()),
-                'osmo': self.osmo_previews.status,
                 'error': self.error, 'last_checked_at': self.last_checked_at,
                 'next_check_at': self.next_check_at if not self.stop.is_set() else None, 'interval_seconds': self.interval}

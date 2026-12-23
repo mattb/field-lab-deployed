@@ -11,6 +11,20 @@ from ditnotes.diagnostics import Diagnostics, audio_summary
 
 
 class SupportHistory(unittest.TestCase):
+    def test_panel_activity_is_optional_bounded_and_private(self):
+        from ditnotes.diagnostics import panel_activity
+        with TemporaryDirectory() as temp:
+            project = Path(temp)
+            path = project/'_DIT_NOTES/editorial/bridge/activity.json'
+            self.assertIsNone(panel_activity(project))
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(dict(stage='imports',completed=12,total=43,
+                                            build='PRIVATE',operation_id='PRIVATE',at_ms=-1)))
+            self.assertEqual(panel_activity(project),dict(stage='imports',completed=12,total=43))
+            for data in ('{', '{"stage":"PRIVATE"}', '[]', ' '*5000+'{"stage":"save"}'):
+                path.write_text(data)
+                self.assertIsNone(panel_activity(project))
+
     def test_osmo_wait_counts_survive_restart_without_paths(self):
         from ditnotes.diagnostics import premiere_summary,prior_session
         safe = dict(pending=7,failed=2,low_space=True,rendering=False)

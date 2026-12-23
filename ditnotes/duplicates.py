@@ -149,7 +149,13 @@ def review(project):
                     unchanged, linked = False, False
                 protected = record['asset_id'] in references or str(project / relative) in references
                 copies.append(dict(path=relative, asset=record['asset_id'], premiere=protected,
+                                   size=record['stat']['size'] if unchanged else None,
                                    available=unchanged and not linked))
+            # A stale digest must never advertise unequal sizes as a match.
+            # No additional media reads are needed for the list.
+            for copy in copies[1:]:
+                if copy['available'] and copy['size'] != copies[0]['size']:
+                    copy['available'] = False
             if not copies[0]['available'] or not any(c['available'] for c in copies[1:]):
                 checking += len(members)
                 continue
@@ -157,7 +163,7 @@ def review(project):
             for copy in copies:
                 copy['delete'] = copy is not keeper and copy['available'] and (bool(paired) or not copy['premiere'])
             count = db.execute('SELECT count(*) FROM annotations WHERE content_id=?', (digest,)).fetchone()[0]
-            groups.append(dict(digest=digest, size=members[0][1]['stat']['size'],
+            groups.append(dict(digest=digest, size=keeper['size'],
                                copies=copies, keep=keeper['asset'], notes=count))
     history = [{'id':e['id'], 'path':e['path'], 'status':e['status']} for e in _journal(notes)
                if e['status'] not in ('restored', 'cancelled')]

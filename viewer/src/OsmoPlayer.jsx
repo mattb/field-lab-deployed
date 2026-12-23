@@ -1,4 +1,4 @@
-import React, {useEffect,useRef,useState} from 'react';
+import React, {useLayoutEffect,useRef,useState} from 'react';
 import {stamp} from './data.js';
 import './osmo.css';
 import {smoother} from './osmo-motion.js';
@@ -90,46 +90,33 @@ function renderer(canvas,video,view) {
 }
 
 const initial=()=>({yaw:0,pitch:0,zoom:1.45});
-export function OsmoPlayer({src,mediaRef,onReady,onTime,playhead}){
-  const fallbackPreview=useRef(),canvas=useRef(),view=useRef(initial()),render=useRef(),drag=useRef();
+export function OsmoPlayer({src,poster,onRetry,mediaRef,onReady,onTime,playhead}){
+  const canvas=useRef(),view=useRef(initial()),render=useRef(),drag=useRef();
   const [playing,play]=useState(false),[muted,mute]=useState(false),[duration,setDuration]=useState(0);
   const [smooth,setSmooth]=useState(false);
+  const [hasFrame,setHasFrame]=useState(false);
+  const [issue,setIssue]=useState('');
   const [status,setStatus]=useState('Loading 360° preview…'),[flat,setFlat]=useState(false);
-  useEffect(()=>{
+  useLayoutEffect(()=>{
     const video=mediaRef.current;
-    let closed=false,hls,original=false;
+    let closed=false;
     try {render.current=renderer(canvas.current,video,view);}
     catch {setFlat(true);}
     const lost=()=>setFlat(true);
     canvas.current.addEventListener('webglcontextlost',lost);
     const surface=canvas.current;
-    const fail=()=>{if(!closed)setStatus('Preview unavailable. Open the original in DJI Studio.');};
-    async function fallback(){
+    function unavailable(){
       if(closed)return;
-      if(original){fail();return;}
-      original=true;
-      setStatus('Preparing 360° preview from the original…');
-      const url=src+'?osmo=playlist';
-      if(video.canPlayType('application/vnd.apple.mpegurl')){video.src=url;return;}
-      try {
-        const {default:Hls}=await import('hls.js');
-        if(closed)return;
-        if(!Hls.isSupported()){fail();return;}
-        hls=new Hls({maxBufferLength:8,maxMaxBufferLength:12,backBufferLength:8,enableWorker:false});
-        hls.on(Hls.Events.ERROR,(_,d)=>{if(d.fatal)fail();});
-        video.removeAttribute('src');video.load();
-        hls.loadSource(url);hls.attachMedia(video);
-      } catch {fail();}
+      video.pause();
+      setIssue('No playable LRF preview. Check for a matching .LRF beside the .OSV or open the original in DJI Studio.');
     }
-    fallbackPreview.current=fallback;
-    video.addEventListener('error',fallback);
-    // Only use the fast path for a companion with two side-by-side lenses.
-    if(src)video.src=src+'?osmo=proxy';else fail();
+    video.addEventListener('error',unavailable);
+    if(src)video.src=src+'?osmo=proxy';else unavailable();
     return ()=>{
-      closed=true;fallbackPreview.current=null;
-      video.removeEventListener('error',fallback);
+      closed=true;
+      video.removeEventListener('error',unavailable);
       surface.removeEventListener('webglcontextlost',lost);
-      render.current?.dispose();hls?.destroy();
+      render.current?.dispose();
       video.pause();video.removeAttribute('src');video.load();
     };
   },[src,mediaRef]);
@@ -150,13 +137,13 @@ export function OsmoPlayer({src,mediaRef,onReady,onTime,playhead}){
   }
   return <section className="osmo">
     <div className="osmo-view">
-      <video ref={mediaRef} disablePictureInPicture playsInline preload="auto" muted={muted}
+      <video ref={mediaRef} data-preview="lrf" disablePictureInPicture playsInline preload="auto" muted={muted}
         style={{display:flat?'block':'none'}} onLoadedMetadata={e=>{
-          if(Math.abs(e.target.videoWidth/e.target.videoHeight-2)>.02){fallbackPreview.current?.();return;}
+          if(Math.abs(e.target.videoWidth/e.target.videoHeight-2)>.02){e.target.pause();e.target.dispatchEvent(new Event('previewerror'));setIssue("This LRF has an unsupported layout. Open the original in DJI Studio.");return;}
           onReady();
         }}
         onDurationChange={e=>setDuration(Number.isFinite(e.target.duration)?e.target.duration:0)}
-        onTimeUpdate={e=>onTime(e.target.currentTime)} onLoadedData={()=>setStatus('')}
+        onTimeUpdate={e=>onTime(e.target.currentTime)} onLoadedData={()=>{setHasFrame(true);setStatus('');}}
         onWaiting={()=>setStatus('Loading 360° preview…')} onCanPlay={()=>setStatus('')}
         onPlaying={()=>setStatus('')} onPlay={()=>play(true)} onPause={()=>play(false)}/>
       <canvas hidden={flat} tabIndex={0} ref={canvas} aria-label="360° preview. Drag or use arrow keys to look around."
@@ -173,12 +160,14 @@ export function OsmoPlayer({src,mediaRef,onReady,onTime,playhead}){
           move((drag.current[0]-e.clientX)*k,(e.clientY-drag.current[1])*k);
           drag.current=[e.clientX,e.clientY];
         }}/>
-      {status&&<span role="status">{status}</span>}
+      {poster&&!hasFrame&&<img src={poster} alt="" style={{position:'absolute',inset:0,width:'100%',height:'100%',objectFit:'contain',pointerEvents:'none'}}/>}
+      {(issue||status)&&<span role="status">{issue||status}</span>}
     </div>
     <div className="osmo-bar">
-      <button onClick={toggle} disabled={!duration}>{playing?'Pause':'Play'}</button>
+      {issue&&onRetry&&<button onClick={onRetry}>Retry preview</button>}
+      <button onClick={toggle} disabled={!!issue||!duration}>{playing?'Pause':'Play'}</button>
       <span>{stamp(playhead)}</span>
-      <input type="range" aria-label="Seek" min="0" max={duration} step="0.01" value={playhead}
+      <input type="range" disabled={!!issue||!duration} aria-label="Seek" min="0" max={duration} step="0.01" value={playhead}
         onChange={e=>{mediaRef.current.currentTime=Number(e.target.value);onTime(Number(e.target.value));}}/>
       <span>{stamp(duration)}</span>
       <button onClick={()=>mute(!muted)}>{muted?'Unmute':'Mute'}</button>

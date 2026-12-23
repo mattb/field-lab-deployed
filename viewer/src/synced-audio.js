@@ -84,6 +84,7 @@ export function matchMessage(asset){
 }
 
 export function transcriptMessage(asset) {
+  if (asset.status==='library_only') return 'To get a transcript, put the matching .LRF beside the .OSV and restart Field Lab.';
   if (asset.status==='pending' || asset.transcript_state==='pending') return 'Waiting for transcription';
   if (asset.status==='error' || asset.status==='failed' || asset.transcript_state==='failed') return 'Transcription incomplete. Check AI Progress.';
   if (asset.transcript_state==='no_speech') return 'No speech detected';

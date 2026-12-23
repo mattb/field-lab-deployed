@@ -1,10 +1,57 @@
 """Short, seekable previews with the camera's timecode channels excluded."""
 from pathlib import Path
+import math
+import select
+import socket
+import time
 import re
 import subprocess
 import sys
+import threading
+from urllib.parse import quote
 
-from .osmo import _playlist, _run, _SEGMENT, _slots
+_SEGMENT = 4
+_slots = threading.BoundedSemaphore(2)
+
+
+def _run(source, args, timeout, connection=None):
+    fd = source.fileno()
+    command = [arg.replace('{source}', f'/dev/fd/{fd}') for arg in args]
+    deadline = time.monotonic() + timeout
+    disconnected = select.poll()
+    if connection:
+        disconnected.register(connection, select.POLLIN)
+    with subprocess.Popen(command, pass_fds=(fd,), stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as process:
+        try:
+            while True:
+                if connection and disconnected.poll(0):
+                    if not connection.recv(1, socket.MSG_PEEK):
+                        raise ConnectionAbortedError('Preview closed')
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                try:
+                    data, _ = process.communicate(timeout=min(.25, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, command)
+        return data
+
+
+def _playlist(relative, duration, route):
+    name = quote(Path(relative).name, safe='')
+    lines = ['#EXTM3U', '#EXT-X-VERSION:3', f'#EXT-X-TARGETDURATION:{_SEGMENT}',
+             '#EXT-X-PLAYLIST-TYPE:VOD', '#EXT-X-INDEPENDENT-SEGMENTS']
+    for start in range(0, math.ceil(duration), _SEGMENT):
+        lines += [f'#EXTINF:{min(_SEGMENT, duration-start):.6f},', f'{name}?{route}={start}.ts']
+    return ('\n'.join(lines) + '\n#EXT-X-ENDLIST\n').encode()
 
 
 def _audio(info):
@@ -62,7 +109,7 @@ def _audio(info):
     return ["-filter_complex", ";".join(filters), "-map", "[out]", "-ar", "48000"]
 
 
-def _probe(source, container, program="ffprobe"):
+def _probe(source, container, program="ffprobe", connection=None):
     import json
 
     result = _run(
@@ -81,7 +128,7 @@ def _probe(source, container, program="ffprobe"):
             "json",
             "{source}",
         ],
-        12,
+        12, connection,
     )
     data = json.loads(result)
     duration = float(data["format"]["duration"])
@@ -112,7 +159,7 @@ def _encode(video, hardware):
     return args + ["-c:v", "libx264", "-threads", "3", "-preset", "veryfast"]
 
 
-def _segment(source, start, audio, container="mov", video=None):
+def _segment(source, start, audio, container="mov", video=None, connection=None):
     # Each range must start at a keyframe to support precise arbitrary seeks.
     args = ["ffmpeg", "-nostdin", "-v", "error", "-ss", str(start)]
     inputs = ["-threads", "3", "-f", container, "-i", "{source}", "-t", str(_SEGMENT)]
@@ -133,18 +180,18 @@ def _segment(source, start, audio, container="mov", video=None):
         "pipe:1",
     ]
     if container == "wav":
-        return _run(source, args + inputs + ["-vn"] + output, 15)
+        return _run(source, args + inputs + ["-vn"] + output, 15, connection)
     inputs += ["-map", "0:v:0", "-bf", "0"]
     if sys.platform == "darwin":
         for accelerate in (["-hwaccel", "videotoolbox"], []):
             try:
-                return _run(source, args + accelerate + inputs + _encode(video or {}, True) + output, 30)
+                return _run(source, args + accelerate + inputs + _encode(video or {}, True) + output, 30, connection)
             except subprocess.CalledProcessError:
                 source.seek(0)
-    return _run(source, args + inputs + _encode(video or {}, False) + output, 30)
+    return _run(source, args + inputs + _encode(video or {}, False) + output, 30, connection)
 
 
-def _sample(source, start, length, audio, container="mov"):
+def _sample(source, start, length, audio, container="mov", connection=None):
     return _run(
         source,
         [
@@ -172,7 +219,7 @@ def _sample(source, start, length, audio, container="mov"):
             "mp4",
             "pipe:1",
         ],
-        15,
+        15, connection,
     )
 
 
@@ -198,7 +245,7 @@ def serve(handler, root, relative, catalog, query, head):
         audio = _audio(info)
         with _open_file(root, relative) as source:
             container = "wav" if Path(relative).suffix.lower() in (".wav", ".wave") else "mov"
-            duration, video = _probe(source, container)
+            duration, video = _probe(source, container, connection=handler.connection)
             if audio == ["-an"] and container == "wav":
                 handler.send_error(404)
                 return
@@ -208,15 +255,18 @@ def serve(handler, root, relative, catalog, query, head):
                 if start % _SEGMENT or start >= duration:
                     handler.send_error(404)
                     return
-                body, mime = _segment(source, start, audio, container, video), "video/mp2t"
+                body, mime = _segment(source, start, audio, container, video, handler.connection), "video/mp2t"
             elif sample:
                 start, length = int(sample[1]) / 1000, int(sample[2]) / 1000
                 if start >= duration or not 0 < length <= 60 or audio == ["-an"]:
                     handler.send_error(404)
                     return
-                body, mime = _sample(source, start, length, audio, container), "audio/mp4"
+                body, mime = _sample(source, start, length, audio, container, handler.connection), "audio/mp4"
             else:
                 body, mime = _playlist(relative, duration, "listen"), "application/vnd.apple.mpegurl"
+    except ConnectionError:
+        handler.close_connection = True
+        return
     except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError):
         handler.send_error(422)
         return

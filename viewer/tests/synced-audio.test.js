@@ -96,3 +96,7 @@ test('fallback search indexes the combined transcript on the corrected video tim
  const rows=buildDocuments({assets}).filter(row=>row.kind==='speech'&&row.assetId===camera.id);
  assert.deepEqual(rows.map(r=>[r.text,r.seconds]),[['mic and camera',1.07]]);
 });
+
+test('Osmo recordings without a camera preview explain how to start transcription',()=>{
+  assert.match(emptyTranscript({status:'library_only',transcript_state:'pending'},null,false),/matching .LRF.*restart Field Lab/);
+});

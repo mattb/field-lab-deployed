@@ -14,6 +14,27 @@ import time
 from urllib.parse import urlsplit
 
 
+def panel_activity(project):
+    """The last Premiere phase survives a host crash. Exclude project identifiers."""
+    from .server import _open_file
+    try:
+        with _open_file(project, '_DIT_NOTES/editorial/bridge/activity.json') as stream:
+            row = json.loads(stream.read(4096))
+    except (OSError, ValueError, RecursionError):
+        return None
+    stages = ('project', 'inventory', 'imports', 'metadata', 'tags', 'takes',
+              'save', 'relink', 'reveal', 'selects', 'receipt', 'finished')
+    if not isinstance(row, dict) or row.get('stage') not in stages:
+        return None
+    result = {'stage': row['stage']}
+    for key in ('completed', 'total', 'revision', 'at_ms'):
+        if type(row.get(key)) is int and 0 <= row[key] < 2**53:
+            result[key] = row[key]
+    if isinstance(row.get('build'), str) and re.fullmatch(r'main-[a-f0-9]{12}', row['build']):
+        result['build'] = row['build']
+    return result
+
+
 def problem(message):
     if not message:
         return None
@@ -232,7 +253,8 @@ class Diagnostics:
             self.writer.join(timeout=2)
 
     def begin(self, request):
-        parts = urlsplit(request.path).path.split('/')
+        url = urlsplit(request.path)
+        parts = url.path.split('/')
         if parts[1:2] == ['primaries']:
             parts = parts[2:]
         category = parts[1] if len(parts) > 1 else ''
@@ -241,6 +263,11 @@ class Diagnostics:
         if category not in ('media','notes','annotations-state','annotation','asset-tags',
                             'catalog','browse','shoot','people','premiere','status','search-vectors','duplicates','metadata'):
             category = 'other'
+        if category == 'media':
+            if url.query == 'osmo=proxy':
+                category = 'media/lrf'
+            elif url.query.startswith('listen='):
+                category = 'media/clean'
         with self.lock:
             if category == 'people' and parts[3:4] and parts[3] in ('name','combine','combine-many','detach','note','undo','review'):
                 category += '/' + parts[3]
@@ -369,6 +396,7 @@ class Diagnostics:
                                      'error_present': bool(worker and worker.error),
                                      'issue': problem(worker.error if worker else None),
                                      'last_checked_at': getattr(worker,'last_checked_at',None)}
+        report['premiere_panel_activity'] = panel_activity(server.project)
         previews = getattr(worker,'osmo_previews',None)
         if previews:
             report['premiere_worker']['osmo'] = osmo_summary(getattr(previews,'status',None))

@@ -1,4 +1,4 @@
-"""Camera originals are catalogued once. Companion files are playback-only."""
+"""Camera originals are catalogued once. Only camera companions supply decoded media."""
 import http.client
 import json
 import shutil
@@ -42,24 +42,66 @@ class OsmoTests(unittest.TestCase):
         self.assertNotIn('projection', b)
         self.assertEqual(b['name'],'B.MP4')
         self.assertIn('A%20%231.oSv',self.url)
-        playlist=osmo._playlist(str(self.clip),9.125)
-        self.assertIn(b'#EXTINF:1.125000,\nA%20%231.oSv?osmo=8.ts',playlist)
 
     @unittest.skipUnless(shutil.which('ffmpeg'), 'ffmpeg needed to exercise both lenses')
-    def test_analysis_extracts_both_original_tracks_without_proxy(self):
+    def test_analysis_extracts_both_lenses_and_audio_from_lrf_only(self):
         from ditnotes.camera_engine import Engine
         from PIL import Image
-        self.proxy.unlink()
         subprocess.run(['ffmpeg','-v','error','-y','-f','lavfi','-i','color=red:s=96x96:d=1',
-                        '-f','lavfi','-i','color=blue:s=96x96:d=1','-map','0:v','-map','1:v',
-                        '-c:v','mpeg4','-f','mp4',str(self.clip)],check=True)
-        with Engine(models_root=self.project) as engine:
-            frame=engine._frame(self.clip,0,0,320,self.project,0)
+                        '-f','lavfi','-i','color=blue:s=96x96:d=1','-f','lavfi','-i','sine=d=1',
+                        '-filter_complex','[0:v][1:v]hstack[v]','-map','[v]','-map','2:a',
+                        '-c:v','mpeg4','-c:a','aac','-f','mp4',str(self.proxy)],check=True)
+        import wave
+        with Engine(models_root=self.project) as engine, patch('subprocess.run', wraps=subprocess.run) as tools:
+            self.assertAlmostEqual(library.probe_duration(self.clip),1,delta=.1)
+            frame=engine._frame(self.proxy,0,0,320,self.project,0)
+            tracks=engine._audio(self.proxy,{'format':{},'streams':[{'index':1,'codec_type':'audio'}]},self.project)
+            with wave.open(tracks[0]['wav']) as speech:
+                self.assertEqual(speech.getframerate(),16000)
+                self.assertGreater(speech.getnframes(),15000)
+            for call in tools.call_args_list:
+                self.assertIn(str(self.proxy),call.args[0])
+                self.assertNotIn(str(self.clip),call.args[0])
         with Image.open(frame['image']) as image:
             self.assertEqual(image.size,(318,212))
             colors=[color for count,color in image.convert('RGB').getcolors(318*212)]
             self.assertTrue(any(r>200 and b<40 for r,g,b in colors))
             self.assertTrue(any(b>200 and r<40 for r,g,b in colors))
+
+    def test_missing_then_restored_lrf_and_cached_results(self):
+        self.proxy.unlink()
+        engine=unittest.mock.Mock(spec=['analyze'])
+        with patch('subprocess.run', side_effect=AssertionError('No original decoding')):
+            self.assertIsNone(library.probe_duration(self.clip))
+            result=library.process(self.clip,self.project,engine=engine)
+            self.assertEqual(result['counts']['failed'],0)
+            engine.analyze.assert_not_called()
+            self.assertNotIn('A #1.oSv', [Path(r).name for r in library.reconcile(self.project)['pending']])
+            self.proxy.symlink_to(self.clip)
+            self.assertIsNone(osmo.analysis_source(self.clip))
+            self.proxy.unlink()
+        lrf=self.clip.with_suffix('.lrf')
+        lrf.write_bytes(b'camera companion')
+        self.assertIn(self.clip.relative_to(self.project).as_posix(),library.reconcile(self.project)['pending'])
+        def analyze(media,folder):
+            self.assertTrue(media.samefile(lrf))
+            for name in ('voice.json','voice.srt','voice.txt'):
+                (folder/name).write_text('[]')
+            (folder/'result.json').write_text(json.dumps(dict(
+                status='complete',duration=7,probe=dict(streams=[dict(codec_type='video'),dict(codec_type='audio',index=1)]),
+                tracks=[dict(stream_index=1,json='voice.json',srt='voice.srt',text_file='voice.txt',
+                             sentences=[dict(start=1,end=2,text='Hello')])])))
+        engine.analyze.side_effect=analyze
+        result=library.process(self.clip,self.project,engine=engine)
+        self.assertFalse(result['failures'])
+        asset=json.loads(Path(result['catalog']).read_text())['assets'][0]
+        self.assertEqual(asset['content_id'],library._sha(self.clip))
+        self.assertEqual(asset['name'],self.clip.name)
+        self.assertEqual(asset['transcript'][0]['text'],'Hello')
+        lrf.unlink()
+        result=library.process(self.clip,self.project,engine=engine)
+        self.assertEqual(result['counts']['reused'],1)
+        engine.analyze.assert_called_once()
 
     def test_original_and_proxy_routes(self):
         with patch('ditnotes.server.SearchBackend',Backend),patch('ditnotes.metadata_api.MetadataAPI._loop',return_value=None):
@@ -79,6 +121,8 @@ class OsmoTests(unittest.TestCase):
         self.assertEqual(get(self.url)[:2],(206,b'orig'))
         self.assertEqual(get(self.url+'?osmo=proxy'),(206,b'prox','video/mp4'))
         self.assertEqual(get(self.url.replace('.oSv','.LRF'))[0],404)
+        for route in ('playlist', '0.ts'):
+            self.assertEqual(get(self.url+'?osmo='+route)[0],404)
         self.assertEqual(get(self.url+'?osmo=../bad')[0],404)
         self.proxy.unlink()
         self.assertEqual(get(self.url+'?osmo=proxy')[0],404)
@@ -95,115 +139,28 @@ class OsmoTests(unittest.TestCase):
         state_path.write_text(json.dumps(state))
         return asset
 
-    def test_proxy_interrupt_symlink_and_restart(self):
-        asset=self.prepare_asset()
-        path=osmo._proxy_path(self.project,asset)
-        stop=threading.Event()
-        with patch('ditnotes.osmo._encode',side_effect=InterruptedError),self.assertRaises(InterruptedError):
-            osmo.render_proxy(self.project,asset,stop)
-        self.assertIsNone(osmo.editing_proxy(self.project,asset))
-        self.assertFalse((path.parent/'.rendering.mp4').exists())
-        path.symlink_to(self.clip)
-        self.assertIsNone(osmo.editing_proxy(self.project,asset))
-        path.unlink()
-        self.assertIsNone(osmo._proxy_path(self.project,dict(asset,content_id='../invalid')))
-        (path.parent/'.rendering.mp4').symlink_to(self.clip)
-        def encode(source,output,*args):
-            output.write(b'preview')
-        with patch('ditnotes.osmo._duration',return_value=10),patch('ditnotes.osmo._encode',side_effect=encode) as render:
-            osmo.render_proxy(self.project,asset,stop)
-            osmo.render_proxy(self.project,asset,stop)
-            self.assertEqual(render.call_count,1)
-        self.assertEqual(path.read_bytes(),b'preview')
-        self.assertEqual(self.clip.read_bytes(),b'original')
-        path.write_bytes(b'x')
-        self.assertIsNone(osmo.editing_proxy(self.project,asset))
-        path.unlink()
-        self.clip.write_bytes(b'changed')
-        with self.assertRaises(ValueError):
-            osmo.render_proxy(self.project,asset,stop)
-
-    def test_delayed_render_does_not_block_premiere(self):
-        from ditnotes.premiere_bridge import PremiereJournalWorker,build_snapshot
-        from ditnotes.project_store import ProjectStore
-        asset=self.prepare_asset()
-        notes=self.project/'_DIT_NOTES'
-        with ProjectStore(notes/'project.sqlite3',project_id=self.catalog['project']['id']) as store:
-            store.add_annotation(asset['content_id'],'Hut',start=2,end=3)
-        worker=PremiereJournalWorker(self.project,lambda:self.catalog)
-        self.addCleanup(worker.close)
-        worker.bridge.prepare(str(self.project/'Test.prproj'))
-        ready=threading.Event()
-        def encode(source,output,*args):
-            ready.wait(5)
-            output.write(b'panorama')
-        before=worker._input_signature()
-        with patch('ditnotes.osmo._duration',return_value=10),patch('ditnotes.osmo._encode',side_effect=encode):
-            worker.tick()
-            self.assertTrue(worker.osmo_previews.thread.is_alive())
-            request=json.loads((worker.bridge.exchange/'request.json').read_text())
-            self.assertEqual([a['name'] for a in request['assets']],['B.MP4'])
-            ready.set()
-            worker.osmo_previews.thread.join(4)
-            self.assertNotEqual(worker._input_signature(),before)
-            worker.tick()
-            self.assertEqual(request,json.loads((worker.bridge.exchange/'request.json').read_text()))
-        with worker.bridge._store() as store:
-            assets=build_snapshot(self.project,self.catalog,store)['assets']
-        camera=next(a for a in assets if a.get('original_asset_id')==asset['id'])
-        self.assertEqual(camera['asset_id'],'osmo_'+asset['content_id'])
-        self.assertEqual(camera['path'],str(osmo.editing_proxy(self.project,asset)))
-        self.assertEqual(camera['relative_path'],asset['relative_path'])
-        self.assertEqual(camera['markers'][0]['comments'],'Hut')
-
-    def test_osmo_only_waits_for_ready_proxy_and_reports_space(self):
+    def test_library_only_then_mixed_with_existing_editing_copy(self):
         from ditnotes.premiere_bridge import PremiereJournalWorker
         from ditnotes.project_store import ProjectStore
-        asset=self.prepare_asset()
-        self.catalog['assets']=[asset]
-        notes=self.project/'_DIT_NOTES'
-        with ProjectStore(notes/'project.sqlite3',project_id=self.catalog['project']['id']):
+        asset = self.prepare_asset()
+        normal = self.catalog['assets'].pop()
+        notes = self.project / '_DIT_NOTES'
+        with ProjectStore(notes/'project.sqlite3', project_id=self.catalog['project']['id']):
             pass
-        worker=PremiereJournalWorker(self.project,lambda:self.catalog)
+        worker = PremiereJournalWorker(self.project, lambda: self.catalog)
         self.addCleanup(worker.close)
         worker.bridge.prepare(str(self.project/'Test.prproj'))
-        with patch('ditnotes.osmo.render_proxy',side_effect=osmo.LowSpace()):
+        folder = notes/'osmo-proxies'
+        with patch('subprocess.Popen', side_effect=AssertionError('Unexpected renderer')):
             worker.tick()
-            worker.osmo_previews.thread.join(2)
+            self.assertFalse(folder.exists())
+            self.assertIsNone(json.loads((worker.bridge.exchange/'request.json').read_text()))
+            self.assertEqual(worker.bridge.status()['desired_revision'], 0)
+            folder.mkdir()
+            old = folder/('Osmo 360 - '+asset['content_id']+'.mp4')
+            old.write_bytes(b'legacy')
+            self.catalog['assets'].append(normal)
             worker.tick()
-        self.assertEqual(worker.status()['osmo'],dict(pending=1,failed=1,low_space=True,rendering=False))
-        self.assertEqual(worker.bridge.status()['desired_revision'],0)
-        self.assertRaisesRegex(ValueError,'Preparing 360',worker.bridge.queue_snapshot)
-
-    @unittest.skipUnless(shutil.which('ffmpeg'),'requires FFmpeg')
-    def test_real_stitch(self):
-        subprocess.run(['ffmpeg','-v','error','-y','-f','lavfi','-i','color=red:s=96x96:d=1',
-                        '-f','lavfi','-i','color=blue:s=96x96:d=1','-map','0:v','-map','1:v',
-                        '-c:v','mpeg4','-f','mp4',str(self.clip)],check=True)
-        library.reconcile(self.project,input_paths=[self.clip.parent.parent])
-        self.catalog = json.loads((self.project/'_DIT_NOTES/catalog.json').read_text())
-        asset=self.prepare_asset()
-        asset['duration']=1
-        osmo.render_proxy(self.project,asset,threading.Event())
-        output=osmo.editing_proxy(self.project,asset)
-        stream=json.loads(subprocess.check_output(['ffprobe','-v','error','-show_streams','-of','json',str(output)]))['streams'][0]
-        self.assertEqual((stream['codec_name'],stream['width'],stream['height']),('h264',1920,960))
-
-    def test_macos_retry_changes_decoder_only(self):
-        from unittest.mock import MagicMock
-        asset=self.prepare_asset()
-        processes=[MagicMock(),MagicMock()]
-        for proc,code in zip(processes,[1,0]):
-            proc.__enter__.return_value=proc
-            proc.wait.return_value=code
-        with patch.object(osmo.sys,'platform','darwin'),patch.object(osmo,'_duration',return_value=10), \
-                patch.object(subprocess,'Popen',side_effect=processes) as launch:
-            osmo.render_proxy(self.project,asset,threading.Event())
-        first,second=[c.args[0] for c in launch.call_args_list]
-        self.assertIn('-hwaccel',first)
-        index=first.index('-hwaccel')
-        self.assertEqual(first[index+1],'videotoolbox')
-        self.assertEqual(first[:index]+first[index+2:],second)
-        self.assertEqual(second[second.index('-c:v')+1],'h264_videotoolbox')
-        self.assertEqual(second[second.index('-allow_sw')+1],'1')
-        self.assertNotIn('libx264',second)
+            request = json.loads((worker.bridge.exchange/'request.json').read_text())
+            self.assertEqual([a['name'] for a in request['assets']], ['B.MP4'])
+            self.assertEqual(old.read_bytes(), b'legacy')

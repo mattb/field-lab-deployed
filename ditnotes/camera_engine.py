@@ -11,6 +11,13 @@ def _probe_timecode(source):
 
 
 class Engine(BaseEngine):
+    def analyze(self, source, output):
+        from .osmo import analysis_source
+        source = analysis_source(Path(source).resolve())
+        if source is None:
+            raise AnalysisError('input', 'Keep the matching .LRF alongside this 360° recording.')
+        return super().analyze(source, output)
+
     def analyze_routed(self, source, output, routing):
         # The persistent engine processes one clip at a time. Use the same
         # evidence that selected its content profile, even after cache eviction.
@@ -67,9 +74,11 @@ class Engine(BaseEngine):
         return sorted(tracks, key=lambda t: t['stream_index'])
 
     def _frame(self, source, time_s, index, width, directory, origin, video_index=0):
-        if Path(source).suffix.lower() != '.osv':
+        if Path(source).suffix.lower() == '.osv':
+            raise AnalysisError('input', 'Use the matching .LRF for 360° frames.')
+        if Path(source).suffix.lower() != '.lrf':
             return super()._frame(source, time_s, index, width, directory, origin, video_index)
-        # Use the two original streams for repeatable AI results, even without LRF.
+        # Both fisheye images share a single side-by-side stream in the camera LRF.
         image = directory / f'{index:04}.jpg'
         from .osmo import cube_filter
         filters = cube_filter(width)

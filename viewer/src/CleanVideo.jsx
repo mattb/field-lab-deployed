@@ -1,7 +1,11 @@
-import React,{useEffect,useRef} from 'react';
+import React,{useLayoutEffect,useRef} from 'react';
 import {safeLocalUrl} from './data.js';
 
 export function voicePreview(asset,sample){
+  if(asset?.projection==='dji-dual-fisheye'){
+    const src=safeLocalUrl(asset.media_url);
+    return {src:src&&src+'?osmo=proxy',start:sample.start,end:sample.end};
+  }
   if(!asset?.timecode_audio?.ltc_channels?.length)
     return {src:safeLocalUrl(asset?.preview_url||asset?.media_url),start:sample.start,end:sample.end};
   const base=safeLocalUrl(asset.media_url);
@@ -14,13 +18,17 @@ export function voicePreview(asset,sample){
 export function CleanVideo({as:Element="video",mediaRef,clean,src,onError,...props}){
   const error=useRef(onError);
   error.current=onError;
-  useEffect(()=>{
-    if(!clean)return;
+  useLayoutEffect(()=>{
     const video=mediaRef.current;
     let closed=false,hls;
-    const fail=()=>{if(!closed)error.current?.();};
+    const fail=()=>{
+      if(closed)return;
+      video.dispatchEvent(new Event('previewerror'));
+      error.current?.();
+    };
     async function start(){
-      if(!src){fail();return;}
+      if(!src){queueMicrotask(fail);return;}
+      if(!clean){video.src=src;return;}
       const url=src+'?listen=playlist';
       const {default:Hls}=await import('hls.js');
       if(closed)return;
@@ -30,8 +38,9 @@ export function CleanVideo({as:Element="video",mediaRef,clean,src,onError,...pro
       hls.loadSource(url);
       hls.attachMedia(video);
     }
+    video.addEventListener('error',fail);
     start().catch(fail);
-    return ()=>{closed=true;hls?.destroy();video.removeAttribute('src');video.load();};
-  },[mediaRef,clean,src]);
-  return <Element key={clean?'clean':'original'} {...props} onError={onError} ref={mediaRef} src={clean?undefined:src}/>;
+    return ()=>{closed=true;video.removeEventListener('error',fail);hls?.destroy();video.pause();video.removeAttribute('src');video.load();};
+  },[mediaRef,clean,src,Element]);
+  return <Element key={clean?'clean':'original'} {...props} data-preview={clean?'clean':'native'} ref={mediaRef}/>;
 }

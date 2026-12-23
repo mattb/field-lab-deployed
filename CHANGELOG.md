@@ -2,6 +2,14 @@
 
 Read the entries after the installed version through the selected target before updating. Version boundaries below were checked against Git commits, remote tag targets and published GitHub release metadata; dates for published releases use America/Los_Angeles. A withdrawn draft is not an install target. Detailed historical documents may describe development evidence rather than recipient-machine acceptance.
 
+## Unreleased
+
+- Library 360° playback uses the camera’s matching .LRF file exclusively. If it’s missing or unplayable, the viewer explains how to open the original in DJI Studio. New AI stills and transcripts use that LRF. Missing previews leave the original listed. Existing analysis is preserved. New Premiere syncs skip Osmo 360 recordings and no longer generate editing copies. Keep existing editing copies for earlier projects.
+- Switching clips replaces the old viewer. Stalled previews offer a retry. Closing a timecode preview releases its conversion work.
+- Duplicates shows both file sizes and lets you preview each location before deletion. The final byte comparison stays in place.
+- The Premiere panel checks for queued work before querying the project, batches imports and records the last sync phase. Export diagnostics includes playback and panel activity when available. Live Adobe crash recovery still needs field validation.
+- [Disk and processing costs](docs/FIELD-RESOURCES.md) describes stored media, analysis, caches and temporary work.
+
 ## v0.1.0-alpha.17 — 2026-12-19
 
 [Release notes](docs/RELEASE-v0.1.0-alpha.17.md) · [Changes since alpha.16](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.16...v0.1.0-alpha.17)

@@ -23,12 +23,7 @@ test('an isolated take failure leaves other Premiere saves visible',()=>{
  assert.deepEqual(premiereStatus(s,''),{title:'Premiere',next:'1 synced take to retry',attention:true,savedAt:100});
  assert.equal(premiereStatus({...s,state:'queued',pending:[{}]},'').title,'1 pending for Premiere');
 });
-test('pending Osmo copies stay visible after a save, with one count including retries',()=>{
- const s={paired:true,state:'saved',pending:[],last_saved_at:10};
- const status=osmo=>premiereStatus({...s,journal:{osmo}},'');
- assert.equal(status({pending:0}).next,'');
- assert.equal(status({pending:1,rendering:true}).next,'1 Osmo editing copy left');
- assert.equal(status({pending:3,failed:1}).next,'Retrying Osmo previews');
- assert.equal(status({pending:3,failed:1,low_space:true}).next,'Osmo needs more space');
- assert.equal(premiereStatus({...s,state:'error',journal:{osmo:{pending:1}}},'').next,'Open for steps to retry');
+test('old rendering progress does not appear in Premiere status',()=>{
+ const state={paired:true,state:'saved',pending:[],last_saved_at:10,journal:{osmo:{pending:1}}};
+ assert.equal(premiereStatus(state,'').next,'');
 });

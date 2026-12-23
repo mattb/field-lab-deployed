@@ -16,7 +16,7 @@ import subprocess
 
 from .scratch import scratch_directory
 from .transcript_health import routing_key, valid_transcripts
-from .osmo import source_profile
+from .osmo import source_profile, analysis_source
 from . import audio_timecode
 from .audio_timecode import link_audio, probe_evidence, clock_current, set_clock, EXTENSIONS as CLOCK_MEDIA
 
@@ -269,6 +269,9 @@ def _inventory_record(path, project, history, profile, moved, project_id):
         record = dict(old, stat=stat)
         if path.suffix.lower() in CLOCK_MEDIA and not clock_current(old) and _needs_deep_scan(project/NOTES, old):
             record['deep_audio_retry'] = True
+        if (old.get('status') == 'library_only' and old.get('sha256')
+                and analysis_source(path) is None):
+            return dict(record, profile_id=profile)
         if old.get('profile_id') != profile or old.get('status') != 'ready':
             record.update(profile_id=profile, status='pending', error=None)
         return record
@@ -369,15 +372,17 @@ def _reconcile_locked(project, notes, identity, state, profile, scopes, *,
                     from .enrichment import register_result
                     register_result(project, identity, sha, _read(target/'result.json', {}), recipe)
             status = 'ready' if checked[key] else 'pending'
+            if status == 'pending' and analysis_source(project/relative) is None:
+                status = 'library_only'
             if status != record['status']:
                 record.update(status=status, error=None)
                 changed = True
         if changed:
             _save(notes/'state.json', state)
             _catalog(notes, identity, updated)
-    pending = [rel for rel, r in updated.items() if r['status'] != 'ready']
+    pending = [rel for rel, r in updated.items() if r['status'] not in ('ready', 'library_only')]
     return {'pending': pending, 'catalog': str(notes/'catalog.json'),
-            'counts': {'files': len(updated), 'ready': len(updated)-len(pending), 'pending': len(pending)}}
+            'counts': {'files': len(updated), 'ready': _counts(updated)['library_ready'], 'pending': len(pending)}}
 
 
 def reconcile(project, *, input_paths=None, models_root=None, options=None,
@@ -429,6 +434,9 @@ def reconcile(project, *, input_paths=None, models_root=None, options=None,
 def probe_duration(path):
     """Bound preview work independently of the slower analysis worker."""
     try:
+        path = analysis_source(path)
+        if path is None:
+            return None
         result = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration:stream=duration',
                                  '-of', 'json', str(path)], capture_output=True, timeout=12, check=True)
         data = json.loads(result.stdout)
@@ -635,17 +643,31 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
                         profile = source_profile(base_profile,record.get('timecode_audio'),path)
                         record['profile_id'] = profile
                     target=notes/'.objects'/sha/profile
+                    media = analysis_source(path)
                     if _valid_object(target,sha,profile):counts['reused']+=1
+                    elif media is None:
+                        # A recording without a camera preview is browsable and
+                        # deduplicable. Reconciliation picks up a later LRF.
+                        record.update(status='library_only', error=None)
+                        totals = retry_project(lambda: checkpoint(relative, record))
+                        if progress:
+                            progress(relative, 'Library only · matching LRF unavailable')
+                        emit('file_complete', current=relative, completed=completed_files,
+                             failed=counts['failed'], **totals)
+                        continue
                     else:
                         work_root=notes/'.work';work_root.mkdir(exist_ok=True)
                         with scratch_directory(prefix='analyze-',dir=work_root) as scratch:
                             temporary=Path(scratch)
                             emit('analysis',current=relative)
                             if hasattr(engine,'progress_callback'):engine.progress_callback=lambda stage:emit(stage,current=relative)
+                            preview_stat = _stat(media) if media != path else None
                             if hasattr(engine, 'analyze_routed'):
-                                engine.analyze_routed(path,temporary,record.get('timecode_audio'))
+                                engine.analyze_routed(media,temporary,record.get('timecode_audio'))
                             else:
-                                engine.analyze(path,temporary)
+                                engine.analyze(media,temporary)
+                            if preview_stat and (analysis_source(path) != media or _stat(media) != preview_stat):
+                                raise RuntimeError('LRF changed during analysis. Check the transfer and retry.')
                             if _stat(path)!=before:raise RuntimeError('Source changed during analysis; result was not published')
                             emit('publication',current=relative)
                             _seal(temporary,sha,profile,relative,record)

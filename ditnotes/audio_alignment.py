@@ -95,6 +95,8 @@ def compare_audio(camera_path, wav_path, link, camera_routing, wav_routing=None)
     out = dict(status="inconclusive", correction_seconds=None, drift_seconds=None,
                checks=0, matches=0, points=[])
     try:
+        if any(Path(path).suffix.lower() == ".osv" for path in (camera_path, wav_path)):
+            return out
         start, end, offset = (float(link[k]) for k in ("start", "end", "offset_seconds"))
         if not all(map(math.isfinite, (start, end, offset))) or start < max(0.0, offset):
             return out

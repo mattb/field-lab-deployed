@@ -32,10 +32,10 @@ def plan(project):
         content=old.get('sha256') if old.get('stat')==_stat(path) else None
         if not content:content=_sha(path)
         from ditnotes.audio_timecode import probe_audio
-        from ditnotes.osmo import source_profile
+        from ditnotes.osmo import source_profile,analysis_source
         recipe=source_profile(profile,probe_audio(path),path)
         complete=_valid_object(notes/'.objects'/content/recipe,content,recipe)
-        rows.append({'path':rel,'content_id':content,'previous_profile':old.get('profile_id'),'profile':recipe,'action':'reuse' if complete else 'analyze'})
+        rows.append({'path':rel,'content_id':content,'previous_profile':old.get('profile_id'),'profile':recipe,'action':'reuse' if complete else 'library_only' if analysis_source(path) is None else 'analyze'})
     return {'project':str(project),'scopes':[str(p.relative_to(project)) for p in paths],'profile':profile,'files':len(rows),'analyze':sum(r['action']=='analyze' for r in rows),'reuse':sum(r['action']=='reuse' for r in rows),'rows':rows}
 
 def backup_operator_db(project):

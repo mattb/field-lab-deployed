@@ -9,5 +9,10 @@
 .duplicate-plan { width:100%; table-layout:fixed; border-collapse:collapse; text-align:left; margin:1rem 0; }
 .duplicate-plan :is(th,td) { padding:.65rem; vertical-align:top; border-bottom:1px solid #ddd; }
 .duplicate-plan th { background:#f4f4f4; }
-.duplicate-plan :is(th,td):last-child { width:7rem; text-align:right; }
+.duplicate-plan :is(th,td):nth-child(3) { width:7rem; text-align:right; }
+.duplicate-plan strong { display:block; margin-top:.25rem; font-variant-numeric:tabular-nums; }
+.duplicate-comparison { background:#f6f7f8; }
+.duplicate-comparison .duplicate-row button[aria-pressed=true] { background:#222; color:white; }
+.duplicate-comparison > td > :is(video,audio) { display:block; width:100%; max-height:45vh; }
+.duplicate-comparison .osmo-bar button { background:#242627; color:white; }
 .duplicate-review summary { cursor:pointer; }

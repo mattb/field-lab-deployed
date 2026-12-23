@@ -1,5 +1,8 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {apiPath} from './multivolume';
+import {CleanVideo} from './CleanVideo.jsx';
+import {OsmoPlayer} from './OsmoPlayer.jsx';
+import {duplicatePreview} from './duplicate-preview.js';
 import './duplicates.css';
 
 function size(bytes) {
@@ -7,7 +10,43 @@ function size(bytes) {
   return (bytes / 1e6).toFixed(2) + ' MB';
 }
 
+function CopyPlayer({media}) {
+  const mediaRef = useRef(null);
+  const [time,setTime] = useState(0);
+  const [failed,setFailed] = useState(false);
+  if (!media || failed) return <p role="status">This copy can’t play here. Use the path above to find it in Finder.</p>;
+  if (media.kind === 'tone') return <p>Timecode only. No microphone track.</p>;
+  if (media.kind === 'osmo') return <OsmoPlayer src={media.src} mediaRef={mediaRef}
+    onReady={()=>{}} playhead={time} onTime={setTime}/>;
+  return <>
+    {media.muted && <p>Checking audio. Preview starts muted.</p>}
+    <CleanVideo mediaRef={mediaRef} as={media.kind} src={media.src} clean={media.clean}
+      muted={media.muted} controls playsInline preload="metadata" onError={()=>setFailed(true)}/>
+  </>;
+}
+
+function CopyCell({file}) {
+  return <td><span className="duplicate-path">{file.path}</span>
+    {file.size != null && <strong>{size(file.size)}</strong>}
+  </td>;
+}
+
+function ComparePair({catalog,apiBase,copy,original}) {
+  const [earlier,setEarlier]=useState(true);
+  const file=earlier?original:copy;
+  const media=duplicatePreview(catalog,file,apiBase);
+  return <tr className="duplicate-comparison"><td colSpan={3}>
+    <div className="duplicate-row">
+      <button aria-pressed={!earlier} onClick={()=>setEarlier(false)}>Later copy</button>
+      <button aria-pressed={earlier} onClick={()=>setEarlier(true)}>Earliest ingest</button>
+      <span>{file.path} · {file.size.toLocaleString()} bytes</span>
+    </div>
+    <CopyPlayer key={file.asset} media={media}/>
+  </td></tr>;
+}
+
 export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}) {
+  const [expanded,setExpanded] = useState(null);
   const [data, setData] = useState(null);
   const [deleting,setDeleting] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -29,6 +68,7 @@ export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}
   const fetched = useRef(null);
   async function load(action, signal, silent=false) {
     fetched.current = catalog;
+    if (action) setExpanded(null);
     setDeleting(action?.action==='delete');
     if(!silent)setBusy(true);
     setError('');
@@ -73,7 +113,8 @@ export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}
     {data && <>
       {data.removed != null && <p role="status">Deleted {data.removed} {data.removed === 1 ? 'duplicate' : 'duplicates'}.</p>}
       {count > 0 && <>
-        <p>Field Lab keeps the earliest copy and checks that the files are identical. There’s no Undo.</p>
+        <p>Both files in each pair have the same size and matching content fingerprints. Names alone never qualify.
+          Field Lab keeps the earliest ingest and compares every byte before deleting a later copy. There’s no Undo.</p>
         {waiting && <p role="status">{['error','conflict'].includes(waiting)
           ? 'Sync is paused. Choose Premiere at the top of the Library to resume it.'
           : 'Open the paired project and Field Lab panel in Premiere with automatic sync on. You can delete these copies once sync finishes.'}</p>}
@@ -81,9 +122,19 @@ export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}
           Delete {count} {count === 1 ? 'duplicate' : 'duplicates'} permanently · {size(total)}
         </button>
         <table className="duplicate-plan">
-          <thead><tr><th>Delete ({count})</th><th>Keep · earliest ingest</th><th>Size</th></tr></thead>
-          <tbody>{candidates.map(({copy,original,bytes}) =>
-            <tr key={copy.asset}><td>{copy.path}</td><td>{original.path}</td><td>{size(bytes)}</td></tr>)}</tbody>
+          <thead><tr><th>Delete ({count})</th><th>Keep · earliest ingest</th><th>Compare</th></tr></thead>
+          <tbody>{candidates.map(({copy,original}) => {
+            const open=expanded===copy.asset;
+            return <React.Fragment key={copy.asset}>
+              <tr>
+                <CopyCell file={copy}/><CopyCell file={original}/>
+                <td><button disabled={busy && deleting} aria-expanded={open}
+                  aria-label={`${open?'Close':'Compare'} ${copy.path}`}
+                  onClick={()=>setExpanded(open?null:copy.asset)}>{open?'Close':'Preview'}</button></td>
+              </tr>
+              {open && <ComparePair catalog={catalog} apiBase={apiBase} copy={copy} original={original}/>}
+            </React.Fragment>;
+          })}</tbody>
         </table>
       </>}
       {blocked.length>0 && <details><summary>{blocked.length} {blocked.length===1?'copy needs':'copies need'} the original Premiere project</summary>

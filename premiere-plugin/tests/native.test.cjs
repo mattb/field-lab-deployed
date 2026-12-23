@@ -478,3 +478,76 @@ test('Premiere can floor the raw WAV to a frame before trimming, while final off
   assert.equal((await adapter.apply(e)).readback.deferred_takes[0].reason,'review');
  }
 });
+
+function shoot(count){
+ const f=fixture(),asset=f.e.assets[0];
+ f.e.assets=Array.from({length:count},(_,i)=>({
+  ...asset,asset_id:'a_'+i,name:i+'.mp4',path:'/test/card/'+i+'.mp4',
+  relative_path:'card/'+i+'.mp4',tags:[],transcript_json:null
+ }));
+ return f;
+}
+
+test('959 clips in one bin use bounded batches, linear native reads and no unchanged XMP writes',async()=>{
+ const f=shoot(959),imports=[],stages=[];
+ const importer=f.project.importFiles;
+ f.project.importFiles=async(paths,...rest)=>{
+  imports.push(paths.length);
+  return importer(paths,...rest);
+ };
+ const result=await f.adapter.apply(f.e,async stage=>stages.push(stage));
+ assert.equal(result.status,'saved');
+ assert.equal(result.readback.assets.length,959);
+ assert.ok(imports.length>1&&Math.max(...imports)<=24);
+ assert.deepEqual([...new Set(stages)],['inventory','imports','metadata','tags','save']);
+ let reads=0,writes=0;
+ for(const clip of f.clips)clip.getMediaFilePath=async()=>{reads++;return clip.path;};
+ const transaction=f.project.executeTransaction;
+ f.project.executeTransaction=(...args)=>{writes++;return transaction(...args);};
+ const replay=await f.adapter.apply({...f.e,revision:2,operation_id:'replay'});
+ assert.equal(replay.status,'saved');
+ assert.equal(f.clips.length,959);
+ assert.ok(reads<=4*959,'media path lookups '+reads);
+ assert.equal(writes,0);
+ f.e.assets[75].notes=[{start:null,text:'Change'}];
+ assert.equal((await f.adapter.apply({...f.e,revision:3,operation_id:'changed'})).status,'saved');
+ assert.equal(writes,1);
+});
+test('partial import retry adopts each preexisting source once',async()=>{
+ const f=shoot(80),importer=f.project.importFiles;
+ let calls=0;
+ f.project.importFiles=async(paths,...rest)=>{
+  if(++calls===2){
+   await importer(paths.slice(0,7),...rest);
+   return false;
+  }
+  return importer(paths,...rest);
+ };
+ await assert.rejects(f.adapter.apply(f.e),/Import interrupted/);
+ assert.equal(f.clips.length,31);
+ assert.equal((await f.adapter.apply(f.e)).status,'saved');
+ assert.equal(f.clips.length,80);
+ assert.equal(new Set(f.clips.map(c=>c.path)).size,80);
+});
+test('edits between inventory and write are preserved',async()=>{
+ const f=shoot(56);
+ await f.adapter.apply(f.e);
+ let changed=false;
+ const result=await f.adapter.apply({...f.e,revision:2,operation_id:'next'},async(stage,completed)=>{
+  if(stage==='metadata'&&completed===24){
+   f.clips[37].markers[0].name='Editor notes';
+   changed=true;
+  }
+ });
+ assert.equal(changed,true);
+ assert.equal(result.status,'conflict');
+ assert.equal(f.clips[37].markers[0].name,'Editor notes');
+});
+test('switching projects interrupts before the next import batch',async()=>{
+ const f=shoot(65);
+ await assert.rejects(f.adapter.apply(f.e,async(stage,count)=>{
+  if(stage==='imports'&&count===24)f.setCurrent(null);
+ }),/paired project/);
+ assert.equal(f.clips.length,24);
+ assert.equal(f.project.saved,0);
+});

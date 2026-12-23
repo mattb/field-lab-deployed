@@ -207,8 +207,8 @@ const assert = require("assert/strict");
     // Seven eligible copies spread across what previously took three pages.
     const groups = Array.from({length:67}, (_,i) => ({
       digest:String(i), keep:'a'+i, size:7173000000,
-      copies:[{asset:'a'+i,path:'first/'+i,available:true,delete:false},
-              {asset:'b'+i,path:'repeat/'+i,delete:i%10===0,premiere:true,available:i%10===0}]
+      copies:[{asset:'a'+i,path:'first/'+i,size:7173000000,available:true,delete:false},
+              {asset:'b'+i,path:'repeat/'+i,size:7173000000,delete:i%10===0,premiere:true,available:i%10===0}]
     }));
     let waiting='queued';
     const fixture = r=>r.fulfill({json:{groups,paired:true,waiting_for_sync:waiting,checking:56,history:[],unresolved:0}});
@@ -221,14 +221,20 @@ const assert = require("assert/strict");
     waiting=null;
     await page.getByText(/You can delete these copies once sync finishes/).waitFor({state:'hidden',timeout:8000});
     assert.equal(await deleteButton.isEnabled(),true);
-    assert.deepEqual(await page.locator('.duplicate-plan tbody td:first-child').allTextContents(),
+    assert.deepEqual(await page.locator('.duplicate-plan tbody td:first-child .duplicate-path').allTextContents(),
       [0,10,20,30,40,50,60].map(i=>'repeat/'+i));
-    assert.deepEqual(await page.locator('.duplicate-plan tbody td:nth-child(2)').allTextContents(),
+    assert.deepEqual(await page.locator('.duplicate-plan tbody td:nth-child(2) .duplicate-path').allTextContents(),
       [0,10,20,30,40,50,60].map(i=>'first/'+i));
     assert.doesNotMatch(await page.locator('.duplicate-review').innerText(), /Premiere|repeat\/11\b/);
     await page.unroute('**/api/duplicates',fixture);
     await page.reload();
     await click("Duplicates");
+    await page.getByRole('button',{name:/^Compare /}).click();
+    const preview=page.locator('.duplicate-comparison video');
+    const keeperUrl=await preview.getAttribute('src');
+    await click('Later copy');
+    const copyUrl=await preview.getAttribute('src');
+    assert.ok(keeperUrl && copyUrl && keeperUrl!==copyUrl);
     await page.getByRole("button", {name: /Delete 1 duplicate permanently/}).click();
     await txt("Deleted 1 duplicate.").waitFor();
     await page.reload();
