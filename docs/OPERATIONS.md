@@ -171,6 +171,8 @@ The report covers the current session and brief summaries of up to three earlier
 
 If Premiere paused while creating a bin, open the paired project and updated Field Lab panel in Premiere. In the Library choose **Premiere → Retry sync** and look for **Last save confirmed**. Keep the existing project and card contents intact.
 
+For Premiere sync issues, export while the Field Lab panel is open. The report can include the expected and observed Premiere project IDs, whether the path matched, the number of matching clips, retry count and recovery decision. You can leave the project paired while support checks these details.
+
 ## Interrupted work and recovery
 
 After a power loss or interruption, reconnect the configured drive. If AI Progress is open and waiting for the drive, it retries automatically. Otherwise, open Field Lab AI Progress to start the service. Use a unique volume name for each ingest drive. It reconciles sealed AI outputs with work still required. Completed clips are reused; pending clips resume. Unknown ingest folders need valid OffShoot verification evidence. Do not fabricate a success receipt to bypass that requirement.

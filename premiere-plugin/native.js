@@ -1,5 +1,5 @@
 'use strict';
-const BUILD_ID='native-3fba25d5beea';
+const BUILD_ID='native-1cda5f04b078';
 // Deterministic native adapter. Source descriptions and transcripts are data.
 const NS='http://ns.adobe.com/premierePrivateProjectMetaData/1.0/';
 // Custom schema fields use their exact registered name; Column.* is for built-ins.
@@ -66,7 +66,145 @@ function nativeAdapter(ppro,xmp,ownershipStore){
  async function snapshotAsset(clip,asset,projectId){const m=await metadata(clip);const markerData=await readMarkers(clip,projectId);let baseline=null;const raw=m.read('FieldLabManifest');if(raw){try{baseline=JSON.parse(raw);}catch{throw Error('Unreadable saved Field Lab ownership data');}}let transcript=null,transcriptError=null;try{transcript=await ppro.Transcript.exportToJSON(clip);}catch(error){transcriptError=String(error.message||error);}return {clip,meta:m,markerData,baseline,transcript,transcriptError};}
  function fieldsFor(asset){return {FieldLabTags:(asset.tags||[]).map(t=>t.name).join(', '),FieldLabTagIds:(asset.tags||[]).map(t=>token(t.id)).join(' '),FieldLabNotes:(asset.notes||[]).filter(n=>n.start==null).map(n=>n.text).join('\n'),FieldLabVisiblePeople:(asset.visible_people||[]).map(p=>p.name).filter(Boolean).join(', '),FieldLabSpeakers:(asset.speakers||[]).map(p=>p.name).filter(Boolean).join(', ')};}
  function checkConflicts(state,asset){const conflicts=[],base=state.baseline;if(!base)return conflicts;if(base.transcript_pending&&!transcriptMatches(state.transcript,asset.transcript_json))conflicts.push({asset_id:asset.asset_id,field:'transcript',message:'An earlier transcript import was not verified. Review before restoring it.'});if(base.transcript_imported&&!transcriptInfo(state.transcript))conflicts.push({asset_id:asset.asset_id,field:'transcript',message:'Native transcript is missing or unreadable. Review before restoring it.',native:state.transcriptError||state.transcript||null});const desired=fieldsFor(asset);for(const key of Object.keys(desired)){const actual=state.meta.read(key),before=base.fields?.[key]??'';if(actual!==before&&actual!==desired[key])conflicts.push({asset_id:asset.asset_id,field:key,base:before,native:actual,requested:desired[key]});}const wanted=new Map((asset.markers||[]).map(m=>[m.id,cleanMarker(m)]));for(const old of base.markers||[]){const now=state.markerData.owned[old.id],next=wanted.get(old.id);if(!now){if(next)conflicts.push({asset_id:asset.asset_id,marker_id:old.id,message:'Marker was deleted in Premiere'});}else if(!markerEqual(now,old)&&!markerEqual(now,next))conflicts.push({asset_id:asset.asset_id,marker_id:old.id,message:'Marker was edited in Premiere',native:readMarker(old.id,now,old.source),requested:next||null});}const exportHash=base.transcript_export_hash||(base.transcript_export?transcriptFingerprint(base.transcript_export):null);if(!base.transcript_pending&&exportHash&&state.transcript&&transcriptFingerprint(state.transcript)!==exportHash&&asset.transcript_json)conflicts.push({asset_id:asset.asset_id,field:'transcript',message:'Transcript was edited in Premiere'});return conflicts;}
- async function rootOwnership(folder,projectId,checkpoint){let owned=0;for(const item of await folder.getItems()){await checkpoint();const clip=castClip(item);if(clip){const m=await metadata(clip);if(m.read('FieldLabProjectId')!==projectId)return false;if(await clip.isSequence()){let manifest;try{manifest=JSON.parse(m.read('FieldLabManifest'));}catch{return false;}if(!manifest||typeof manifest.operation_id!=='string'||!manifest.operation_id||!['building','complete'].includes(manifest.state)||!['reveal','selects','sync'].includes(manifest.command?.kind)||!Array.isArray(manifest.command.ranges)||!manifest.command.ranges.length)return false;}else if(!m.read('FieldLabAssetId'))return false;owned++;}else{const child=castFolder(item);if(child&&item.name!=='Tags'){const count=await rootOwnership(child,projectId,checkpoint);if(count===false)return false;owned+=count;}}}return owned;}
+ // GUIDs are UXP values. An empty bridge value is not evidence of replacement.
+ function guidOf(project){
+  try{const guid=project?.guid;return guid==null?null:String(guid);}catch{return null;}
+ }
+ function canonicalGuid(value){
+  if(typeof value!=='string')return null;
+  let id=value.trim().toLowerCase();
+  if(id.startsWith('{')&&id.endsWith('}'))id=id.slice(1,-1);
+  return /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id)&&!/^0{8}-(?:0{4}-){3}0{12}$/.test(id)?id:null;
+ }
+ function identityError(code,identity,message){
+  return Object.assign(Error(message),{code,identity});
+ }
+ // Inspect only the managed hierarchy. Tags are dynamic views of the same
+ // masters. Never treat a result from a Search Bin as another source.
+ async function rootOwnership(folder,projectId,checkpoint,inspect,depth=0,inMedia=false){
+  let owned=0,mediaBins=0;
+  for(const item of await folder.getItems()){
+   await checkpoint();
+   const clip=castClip(item);
+   if(clip){
+    const m=await metadata(clip),owner=m.read('FieldLabProjectId'),id=m.read('FieldLabAssetId');
+    if(await clip.isSequence()){
+     if(inMedia||owner!==projectId)return false;
+     let manifest;
+     try{manifest=JSON.parse(m.read('FieldLabManifest'));}catch{return false;}
+     if(!manifest||typeof manifest.operation_id!=='string'||!manifest.operation_id||
+        !['building','complete'].includes(manifest.state)||!['reveal','selects','sync'].includes(manifest.command?.kind)||
+        !Array.isArray(manifest.command.ranges)||!manifest.command.ranges.length)return false;
+    }else{
+     if(inspect&&inMedia){
+      if(!await inspect(clip,owner,id,m))return false;
+      if(!owner)continue; // A pending import never counts as identity evidence.
+     }
+     if(owner!==projectId||!id)return false;
+    }
+    owned++;
+   }else{
+    if(depth===0&&item.name==='Tags')continue;
+    const child=castFolder(item);
+    if(!child)return false;
+    const media=depth===0&&item.name==='Media';
+    if(media&&++mediaBins>1)return false;
+    const count=await rootOwnership(child,projectId,checkpoint,inspect,depth+1,inMedia||media);
+    if(count===false)return false;
+    owned+=count;
+   }
+  }
+  return owned;
+ }
+ // Imported clips can survive a crash before metadata is applied. Accept those
+ // only when the current request uniquely names that exact new path.
+ function evidence(e,identity={}){
+  const prior=new Map((e.base_readback?.assets||[]).map(a=>[a.asset_id,a.path]));
+  const queued=new Map(),seen=new Set(),paths=new Set(),matched=[],aliases=new Set();
+  const pending=new Set(),oldPaths=new Set(prior.values());
+  for(const a of e.assets){
+   queued.set(a.asset_id,a.path);
+   if(!prior.has(a.asset_id)&&!oldPaths.has(a.path))pending.add(a.path);
+   for(const alias of a.native_aliases||[]){
+    queued.set(alias.asset_id,a.path);
+    aliases.add(alias.asset_id);
+   }
+  }
+  async function inspect(clip,owner,id,m){
+   const path=await clip.getMediaFilePath();
+   if(!owner&&!id&&!m.read('FieldLabManifest'))return pending.delete(path);
+   if(owner!==e.project_id||!id||seen.has(id)||!path)return false;
+   seen.add(id);
+   if(queued.has(id)&&queued.get(id)!==path)return false;
+   // An authorized relink can move an old master to its keeper between
+   // snapshots. It has no independent evidence at its former location.
+   if(prior.has(id)&&!aliases.has(id)){
+    if(prior.get(id)!==path)return false;
+    matched.push(id);
+    paths.add(path);
+    identity.matched=matched.length;
+   }
+   return true;
+  }
+  identity.total=[...prior.keys()].filter(id=>!aliases.has(id)).length;
+  return {inspect,matched,paths};
+ }
+ const confirmations=new WeakMap();
+ async function checkIdentity(e,active,confirmation){
+  validate(e);
+  const project=active===undefined?await ppro.Project.getActiveProject():active;
+  const expected=e.base_readback?.native_project_guid??null,observed=guidOf(project);
+  const identity={expected,observed,path_matches:project?.path===e.native_project_path,
+   matched:0,total:e.base_readback?.assets?.length||0,operation_id:e.operation_id,confirmable:false,decision:'waiting'};
+  const wait=()=>identityError('PROJECT_WAIT',identity,'Waiting for Premiere to finish opening your project.');
+  const reject=()=>{
+   identity.decision='mismatch';
+   throw identityError('PROJECT_CONFIRM',identity,identity.confirmable?
+    'Check the open project before continuing sync.':'Open the paired Premiere project, then check again.');
+  };
+  if(!project||!project.path)throw wait();
+  if(!identity.path_matches)throw identityError('PROJECT_WAIT',identity,'This project is not paired. Open the paired project to sync.');
+  if(!canonicalGuid(observed))throw wait();
+  if(!expected&&!e.base_readback?.assets?.length){identity.decision='first';return identity;}
+  if(observed===expected){identity.decision='match';return identity;}
+  // Destructive cleanup also requires an exact GUID in the backend receipt.
+  if(e.relink)return reject();
+  if(canonicalGuid(observed)===canonicalGuid(expected)){identity.decision='format';return identity;}
+  if(e.command||!identity.total)return reject();
+  const {inspect,paths,matched}=evidence(e,identity);
+  let owned,steps=0;
+  try{
+   const root=await project.getRootItem();
+   const candidates=(await root.getItems()).filter(i=>i.name==='Field Lab');
+   if(candidates.length!==1)return reject();
+   const folder=castFolder(candidates[0]);
+   if(!folder)return reject();
+   owned=await rootOwnership(folder,e.project_id,async()=>{
+    if(++steps%BATCH===0)await yieldPanel();
+   },inspect);
+   const current=await ppro.Project.getActiveProject();
+   if(current?.path!==e.native_project_path||guidOf(current)!==observed)throw wait();
+  }catch(error){
+   if(error.identity)throw error;
+   throw wait();
+  }
+  if(owned===false||!matched.length)return reject();
+  if((paths.size>=2&&matched.length===identity.total)||
+     (paths.size>=5&&matched.length>=.95*identity.total)){
+   identity.decision='continuity';
+   return identity;
+  }
+  // Confirmation is local, single-use and scoped to the precise reviewed evidence.
+  const scope=stable([e.project_id,e.native_project_path,e.operation_id,e.revision,e.desired_hash,expected,observed,identity.total,matched.sort()]);
+  if(confirmation&&confirmations.get(confirmation)===scope){
+   confirmations.delete(confirmation);
+   identity.decision='confirmed';
+   return identity;
+  }
+  identity.confirmable=true;
+  confirmations.set(identity,scope);
+  return reject();
+ }
  async function relink(project,e,checkpoint){
   const root=e.project_root, byPath=new Map(), guid=String(project.guid);
   if(!root||!e.assets.length||!project.guid)throw Error('Check the paired project before cleanup');
@@ -110,10 +248,12 @@ function nativeAdapter(ppro,xmp,ownershipStore){
    return changes;
   }
   const changes=await scan(false);
+  await checkpoint(true);
   for(const {clip,a} of changes){
    if(await clip.getMediaFilePath()===a.old_path&&!await clip.changeMediaFilePath(a.path,false))
     throw Error('Premiere could not reconnect the clip. Both files are still on disk.');
   }
+  await checkpoint(true);
   if(!await project.save())throw Error('Save the paired Premiere project and try again.');
   await scan(true);
   for(const {clip,a} of changes)if(await clip.getMediaFilePath()!==a.path||await clip.isOffline())
@@ -121,26 +261,46 @@ function nativeAdapter(ppro,xmp,ownershipStore){
   if(e.assets.some(a=>a.imported&&!verified.has(a.asset_id)))throw Error('Check the original clips in the paired project. Both files are still on disk.');
   return {status:'saved',readback:{assets:e.assets.map(({asset_id,path})=>({asset_id,path})),aliases:[...verified.values()],project_guid:guid,remaining_paths:[],relinked:true}};
  }
- async function apply(e,progress=async()=>{},active){
-  validate(e);
+ async function apply(e,progress=async()=>{},active,confirmation){
   const project=active||await ppro.Project.getActiveProject();
+  const identity=await checkIdentity(e,project,confirmation);
+  await progress('identity',0,0,identity);
+  const result=await applyChecked(e,progress,project,identity);
+  return {...result,identity};
+ }
+ async function applyChecked(e,progress,project,identity){
   let work=0;
   async function checkpoint(force=false){
    if(!force&&++work%BATCH)return;
    await yieldPanel();
    const current=await ppro.Project.getActiveProject();
-   if(!current||current.path!==e.native_project_path||String(current.guid)!==String(project.guid))
-    throw Error('Return to the paired project and retry sync.');
+   const observed=guidOf(current),path_matches=current?.path===e.native_project_path;
+   if(!path_matches||observed!==identity.observed||project.path!==e.native_project_path||guidOf(project)!==identity.observed)
+    throw identityError('PROJECT_CHANGED',{...identity,observed,path_matches,decision:'changed'},'Return to the paired project and retry sync.');
   }
   const helpers={metadata,metaAction,transact,ensureBin,castClip,castFolder,projectItem,checkpoint,progress};
-  if(!project)throw Error('Open the paired Premiere project first');if(project.path!==e.native_project_path)throw Error('The active Premiere project is not paired with this Field Lab project');if(e.base_readback?.native_project_guid&&String(project.guid)!==e.base_readback.native_project_guid)throw Error('The paired project was replaced by a different Premiere project');
-  if(e.projection_version===4){await progress('relink');return relink(project,e,checkpoint);}
+  if(e.projection_version===4){await progress('relink');await checkpoint(true);return relink(project,e,checkpoint);}
   if(e.command){
    await progress(e.command.kind==='reveal'?'reveal':'selects');
+   await checkpoint(true);
    return commandAdapter(ppro,{...helpers,sourceSeek:claims.sourceSeek!==false}).execute(project,e);
   }
   await progress('inventory');
-  await ensureSchema();const root=await project.getRootItem();const claimKey=project.path+'|'+String(project.guid),claim=claims.get(claimKey);if(claim&&claim!==e.project_id)throw Error('This native project is paired to a different Field Lab project');const oldManaged=(await root.getItems()).find(i=>i.name==='Field Lab');if(oldManaged&&!claim){const recovered=await rootOwnership(castFolder(oldManaged),e.project_id,checkpoint);if(recovered===false||(!recovered&&((await castFolder(oldManaged).getItems()).length||e.base_readback)))throw Error('Existing Field Lab bin is unclaimed. Review it before pairing');claims.set(claimKey,e.project_id);}if(!oldManaged)claims.set(claimKey,e.project_id);const managed=await ensureBin(project,root,'Field Lab');
+  await checkpoint(true);
+  const root=await project.getRootItem(),claimKey=e.native_project_path+'|'+identity.observed,claim=claims.get(claimKey);
+  if(claim&&claim!==e.project_id)throw Error('This native project is paired to a different Field Lab project');
+  const oldManaged=(await root.getItems()).find(i=>i.name==='Field Lab');
+  if(oldManaged&&!claim&&!['continuity','confirmed'].includes(identity.decision)){
+   const folder=castFolder(oldManaged);
+   const inspect=identity.decision==='first'?undefined:evidence(e).inspect;
+   const recovered=folder&&await rootOwnership(folder,e.project_id,checkpoint,inspect);
+   if(!folder||recovered===false||(!recovered&&((await folder.getItems()).length||e.base_readback)))
+    throw Error('Existing Field Lab bin is unclaimed. Review it before pairing');
+  }
+  await checkpoint(true);
+  await ensureSchema();
+  claims.set(claimKey,e.project_id);
+  const managed=await ensureBin(project,root,'Field Lab');
  const media=await ensureBin(project,managed,'Media');const tagsBin=await ensureBin(project,managed,'Tags');
  // Inventory by asset and path once. A fresh UXP cast can yield a different
  // object for the same bin, so compare hierarchy by path, never object identity.
@@ -243,7 +403,7 @@ function nativeAdapter(ppro,xmp,ownershipStore){
    newMasters.add(asset.asset_id);
   }
  }
- const report={assets:[],bins:[],capabilities:{native_transcript:!!ppro.Transcript?.importFromJSON,smart_bins:typeof tagsBin.createSmartBinAction==='function'},native_project_guid:String(project.guid)};
+ const report={assets:[],bins:[],capabilities:{native_transcript:!!ppro.Transcript?.importFromJSON,smart_bins:typeof tagsBin.createSmartBinAction==='function'},native_project_guid:identity.observed};
  for(const [index,asset] of expanded.entries()){
   if(index%BATCH===0)await progress('metadata',index,expanded.length);
   await checkpoint();
@@ -275,7 +435,50 @@ function nativeAdapter(ppro,xmp,ownershipStore){
  }
  const markerAfter=unchanged?state.markerData:await readMarkers(state.clip,e.project_id);for(const marker of desiredMarkers)if(!markerEqual(markerAfter.owned[marker.id],marker))throw Error('Marker readback failed: '+marker.name);if(!asset.alias)report.assets.push({asset_id:asset.asset_id,path:await state.clip.getMediaFilePath(),tags:asset.tags,notes:asset.notes,markers:desiredMarkers,transcript_imported:baseline.transcript_imported,transcript_verified:!!transcriptInfo(state.transcript),transcript_summary:transcriptSummary(state.transcript),transcript_input_hash:baseline.transcript_input_hash,transcript_export_hash:baseline.transcript_export_hash,fields:values});}
  await progress('tags');
- const tags=new Map();for(const asset of e.assets)for(const tag of asset.tags||[])tags.set(tag.id,tag);for(const tag of tags.values()){await checkpoint();let bin;try{bin=await ensureBin(project,tagsBin,tag.name,token(tag.id));}catch(error){throw Error('Tag bin '+tag.name+': '+String(error.message||error));}const expected=e.assets.filter(a=>(a.tags||[]).some(t=>t.id===tag.id)).map(a=>a.path).sort();let paths=[];for(let attempt=0;attempt<31;attempt++){paths=[];for(const i of await bin.getItems()){await checkpoint();const c=castClip(i);if(c)paths.push(await c.getMediaFilePath());}if(same([...new Set(paths)].sort(),[...new Set(expected)].sort()))break;if(attempt<30)await new Promise(resolve=>setTimeout(resolve,100));}if(!same([...new Set(paths)].sort(),[...new Set(expected)].sort()))return {status:'conflict',message:'Native Search Bin membership needs validation: '+tag.name,readback:{...report,tag_bin:{name:tag.name,expected,actual:paths}}};report.bins.push({tag_id:tag.id,name:tag.name,paths});}
+ const tags=new Map();
+ for(const asset of e.assets)for(const tag of asset.tags||[]){
+  if(!tags.has(tag.id))tags.set(tag.id,{tag,members:[]});
+  tags.get(tag.id).members.push(asset);
+ }
+ const refreshed=new Set();
+ for(const {tag,members} of tags.values()){
+  await checkpoint();
+  let bin;
+  try{bin=await ensureBin(project,tagsBin,tag.name,token(tag.id));}
+  catch(error){throw Error('Tag bin '+tag.name+': '+String(error.message||error));}
+  const expected=new Set(members.map(a=>a.path));
+  let paths=[],complete=false;
+  for(let attempt=0;attempt<=30;attempt++){
+   paths=[];
+   for(const item of await bin.getItems()){
+    await checkpoint();
+    const clip=castClip(item);
+    if(clip)paths.push(await clip.getMediaFilePath());
+   }
+   const actual=new Set(paths);
+   const extra=paths.some(path=>!expected.has(path));
+   if(!extra&&actual.size===expected.size){complete=true;break;}
+   // Premiere can miss an initial tag write in its search index even when
+   // the clip reads back correctly. Re-notify only that field, once per clip.
+   if(attempt===5&&!extra){
+    for(const asset of members){
+     if(actual.has(asset.path)||refreshed.has(asset.asset_id))continue;
+     const {clip}=mapped.get(asset.asset_id);
+     await checkpoint(true);
+     if(await clip.getMediaFilePath()!==asset.path)continue;
+     const meta=await metadata(clip),ids=fieldsFor(asset).FieldLabTagIds;
+     if(meta.read('FieldLabProjectId')!==e.project_id||meta.read('FieldLabAssetId')!==asset.asset_id||
+        meta.read('FieldLabTagIds')!==ids)continue;
+     transact(project,[metaAction(clip,meta.doc,{FieldLabTagIds:ids})],'Field Lab: refresh tag search');
+     refreshed.add(asset.asset_id);
+    }
+   }
+   if(attempt<30)await new Promise(resolve=>setTimeout(resolve,100));
+  }
+  if(!complete)return {status:'conflict',message:'Native Search Bin membership needs validation: '+tag.name,
+   readback:{...report,tag_bin:{name:tag.name,expected:[...expected].sort(),actual:paths}}};
+  report.bins.push({tag_id:tag.id,name:tag.name,paths});
+ }
  if(e.synced_takes?.length){
   await progress('takes',0,e.synced_takes.length);
   const editor=commandAdapter(ppro,helpers);
@@ -289,6 +492,6 @@ function nativeAdapter(ppro,xmp,ownershipStore){
  }
  async function showColumns(){const current=await ppro.Metadata.getProjectPanelMetadata();if(typeof current!=='string'||!current.includes('</md.paths>'))throw Error('Unsupported native column layout');let updated=current;for(const key of ['FieldLabTags','FieldLabNotes','FieldLabVisiblePeople','FieldLabSpeakers']){if(updated.includes('<entry_name>'+key+'</entry_name>'))continue;const entry='<metadata_path><internal>true</internal><namespace>'+NS+'</namespace><description>'+LABELS[key]+'</description><entry_name>'+key+'</entry_name><parent_id>'+NS+'</parent_id></metadata_path>';updated=updated.replace('</md.paths>',entry+'</md.paths>');}if(updated!==current&&!await ppro.Metadata.setProjectPanelMetadata(updated))throw Error('Premiere did not accept the column layout');return {previous:current,current:await ppro.Metadata.getProjectPanelMetadata()};}
  async function audit(){const project=await ppro.Project.getActiveProject();if(!project)throw Error('Open a Premiere project to audit');const reader=commandAdapter(ppro,{metadata,metaAction,transact,ensureBin,castClip,castFolder,projectItem});const sequences=[];for(const sequence of await project.getSequences()){const rows=await reader.layout(sequence);sequences.push({name:sequence.name,guid:String(sequence.guid),layout:rows.map(({item,...row})=>row)});}const sources=[],visited=new Set();async function visit(folder){const id=projectItem(folder).getId?.();if(id&&visited.has(id))return;if(id)visited.add(id);for(const item of await folder.getItems()){const clip=castClip(item);if(clip){if(await clip.isSequence())continue;const values=await metadata(clip);const master={};for(const [kind,type]of [['video',ppro.Constants.MediaType?.VIDEO],['audio',ppro.Constants.MediaType?.AUDIO]]){try{if(type==null||typeof clip.getInPoint!=='function'||typeof clip.getOutPoint!=='function')throw Error('API unavailable');master[kind]={in:(await clip.getInPoint(type)).seconds,out:(await clip.getOutPoint(type)).seconds};}catch(error){master[kind]={unavailable:String(error.message||error)};}}let exported=null,exportError=null;try{exported=await ppro.Transcript.exportToJSON(clip);}catch(error){exportError=String(error.message||error);}sources.push({name:clip.name,native_item_id:projectItem(clip).getId?.()||null,transcript_summary:transcriptSummary(exported),transcript_error:exportError,asset_id:values.read('FieldLabAssetId')||null,path:await clip.getMediaFilePath(),master_in_out:master});}else{const child=castFolder(item);if(child&&item.name!=='Tags')await visit(child);}}}await visit(await project.getRootItem());const uniqueSources=[...new Map(sources.map(s=>[(s.asset_id||'')+'|'+s.path,s])).values()];let sourceMonitor={available:!!ppro.SourceMonitor?.getProjectItem};if(sourceMonitor.available){try{const item=await ppro.SourceMonitor.getProjectItem();if(!item)sourceMonitor.empty=true;else{const clip=castClip(item);sourceMonitor={available:true,empty:false,name:item.name,native_item_id:item.getId?.()||null,is_clip:!!clip};if(clip){sourceMonitor.path=await clip.getMediaFilePath();sourceMonitor.is_sequence=await clip.isSequence();try{sourceMonitor.transcript_export=await ppro.Transcript.exportToJSON(clip);sourceMonitor.transcript_summary=transcriptSummary(sourceMonitor.transcript_export);}catch(error){sourceMonitor.transcript_error=String(error.message||error);}const meta=await metadata(clip);sourceMonitor.asset_id=meta.read('FieldLabAssetId')||null;}}}catch(error){sourceMonitor.error=String(error.message||error);}}return {protocol:1,source_monitor:sourceMonitor,audited_at:new Date().toISOString(),native_project:{name:project.name,path:project.path,guid:String(project.guid)},sequences,sources:uniqueSources};}
- return {apply,ensureSchema,metadata,transact,showColumns,audit};
+ return {apply,checkIdentity,ensureSchema,metadata,transact,showColumns,audit};
 }
 module.exports={BUILD_ID,transcriptInfo,transcriptMatches,nativeAdapter,validate,stable,same,token,ownership};

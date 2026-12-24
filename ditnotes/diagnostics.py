@@ -14,15 +14,43 @@ import time
 from urllib.parse import urlsplit
 
 
+def identity_summary(values):
+    """Keep the two Premiere GUIDs, never project paths, operation IDs or media names."""
+    if not isinstance(values, dict):
+        return {}
+    result = {}
+    for key in ('expected', 'observed'):
+        value = values.get(key)
+        if key in values and value is None:
+            result[key] = None
+        elif isinstance(value, str):
+            guid = value[1:-1] if value.startswith('{') and value.endswith('}') else value
+            if re.fullmatch(r'[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}', guid):
+                result[key] = value
+    for key in ('path_matches', 'confirmable'):
+        if type(values.get(key)) is bool:
+            result[key] = values[key]
+    for key in ('matched', 'total', 'retries'):
+        if type(values.get(key)) is int and 0 <= values[key] < 2**53:
+            result[key] = values[key]
+    if values.get('decision') in ('first', 'match', 'format', 'continuity', 'waiting',
+                                  'mismatch', 'ambiguous', 'confirmed', 'changed'):
+        result['decision'] = values['decision']
+    version = values.get('host_version')
+    if isinstance(version, str) and re.fullmatch(r'[0-9]{1,5}(?:[.][0-9]{1,5}){1,3}', version):
+        result['host_version'] = version
+    return result
+
+
 def panel_activity(project):
-    """The last Premiere phase survives a host crash. Exclude project identifiers."""
+    """The last Premiere phase survives a host crash."""
     from .server import _open_file
     try:
         with _open_file(project, '_DIT_NOTES/editorial/bridge/activity.json') as stream:
             row = json.loads(stream.read(4096))
     except (OSError, ValueError, RecursionError):
         return None
-    stages = ('project', 'inventory', 'imports', 'metadata', 'tags', 'takes',
+    stages = ('project', 'identity', 'inventory', 'imports', 'metadata', 'tags', 'takes',
               'save', 'relink', 'reveal', 'selects', 'receipt', 'finished')
     if not isinstance(row, dict) or row.get('stage') not in stages:
         return None
@@ -32,6 +60,8 @@ def panel_activity(project):
             result[key] = row[key]
     if isinstance(row.get('build'), str) and re.fullmatch(r'main-[a-f0-9]{12}', row['build']):
         result['build'] = row['build']
+    if identity := identity_summary(row.get('identity')):
+        result['identity'] = identity
     return result
 
 
@@ -46,6 +76,7 @@ def problem(message):
 
 
 PROBLEMS = (
+        ('the paired project was replaced by a different premiere project', 'premiere_identity_mismatch'),
         ('requires locked access', 'premiere_requires_locked_access'),
         ('unable to open database file', 'database_open_failed'),
         ('database is locked', 'database_busy'), ('database table is locked', 'database_busy'),
@@ -90,6 +121,8 @@ def premiere_summary(status):
     journal = status.get('journal')
     if isinstance(journal,dict) and 'osmo' in journal:
         result['osmo'] = osmo_summary(journal.get('osmo'))
+    if identity := identity_summary(receipt.get('identity')):
+        result['identity'] = identity
     build = receipt.get('plugin_build')
     if isinstance(build,dict):
         result['plugin_build'] = {k:v for k,v in build.items() if k in ('native','main','commands','plugin_version')
@@ -167,7 +200,9 @@ def prior_session(data):
         'category':('people','people/name','people/note','people/combine','people/combine-many','people/detach',
                     'people/undo','metadata','asset-tags','annotation')}) for e in data['edits'][-8:]]
     result['premiere'] = clean(data['premiere'], ('at','desired_revision','applied_revision','saved_revision','paired'),
-                               {'issue':ISSUES,'failure_step':('create_bin',)})
+                               {'issue':ISSUES,'last_receipt_issue':ISSUES,'failure_step':('create_bin',)})
+    if identity := identity_summary(data['premiere'].get('identity')):
+        result['premiere']['identity'] = identity
     if 'osmo' in data['premiere']:
         result['premiere']['osmo'] = osmo_summary(data['premiere']['osmo'])
     result['progress'] = clean(data['progress'], ('at','pending','errors','library_total','library_ready',

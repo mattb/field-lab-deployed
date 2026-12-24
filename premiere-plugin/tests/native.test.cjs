@@ -3,7 +3,7 @@ class XMPMeta{constructor(packet){this.data=packet?JSON.parse(packet):{};}getPro
 function fixture(){let current,locked=false;const all=[],transcriptImports=[];class Folder{constructor(name){this.name=name;this.items=[];this.metadata='';all.push(this);}async getItems(){return this.query?all.filter(i=>i instanceof Clip&&Object.values(JSON.parse(i.metadata||'{}')).some(v=>String(v).includes(this.query))):this.items;}createBinAction(name){assert.ok(locked,'Requires locked access');return ()=>this.items.push(new Folder(name));}createSmartBinAction(name,query){assert.ok(locked,'Requires locked access');return ()=>{const f=new Folder(name);f.query=query;this.items.push(f);};}createMoveItemAction(i,target){assert.ok(locked,'Requires locked access');return ()=>{for(const f of all)if(f instanceof Folder&&f.items.includes(i))f.items.splice(f.items.indexOf(i),1);target.items.push(i);};}createRemoveItemAction(i){return ()=>this.items.splice(this.items.indexOf(i),1);}}
  class Clip{constructor(path){this.path=path;this.name=path.split('/').at(-1);this.metadata='';this.markers=[];this.transcript='';all.push(this);}async getMediaFilePath(){return this.path;}async isSequence(){return !!this.sequence;}async getSequence(){return this.sequence;}async getInPoint(){return {seconds:0};}async getOutPoint(){return {seconds:8};}}
  class Marker{constructor(name,start,duration,comments){Object.assign(this,{name,start,duration,comments});}getComments(){return this.comments;}getName(){return this.name;}getStart(){return {seconds:this.start};}getDuration(){return {seconds:this.duration};}}
- const root=new Folder('Root');const project={path:'/test/demo.prproj',guid:'native-guid',saved:0,saveOK:true,getRootItem:async()=>root,lockedAccess(fn){locked=true;try{fn();}finally{locked=false;}},executeTransaction(fn){const actions=[];fn({addAction(a){actions.push(a);}});actions.forEach(a=>a());return true;},async importFiles(paths,_,target){paths.forEach(path=>target.items.push(new Clip(path)));return true;},async save(){this.saved++;return this.saveOK;}};current=project;
+ const root=new Folder('Root');const project={path:'/test/demo.prproj',guid:'01234567-1234-1234-1234-123456789abc',saved:0,saveOK:true,getRootItem:async()=>root,lockedAccess(fn){locked=true;try{fn();}finally{locked=false;}},executeTransaction(fn){const actions=[];fn({addAction(a){actions.push(a);}});actions.forEach(a=>a());return true;},async importFiles(paths,_,target){paths.forEach(path=>target.items.push(new Clip(path)));return true;},async save(){this.saved++;return this.saveOK;}};current=project;
  class TrackItem{constructor(clip,at){this.clip=clip;this.start=at;this.end=at+8;this.input=0;this.output=8;}async getProjectItem(){return this.clip;}async getStartTime(){return {seconds:this.start};}async getEndTime(){return {seconds:this.end};}async getInPoint(){return {seconds:this.input};}async getOutPoint(){return {seconds:this.output};}createSetInPointAction(t){return ()=>{this.start+=t.seconds-this.input;this.input=t.seconds;};}createSetOutPointAction(t){return ()=>{this.end+=t.seconds-this.output;this.output=t.seconds;};}createMoveAction(t){return ()=>{this.start+=t.seconds;this.end+=t.seconds;};}createSetStartAction(t){return ()=>this.start=t.seconds;}createSetEndAction(t){return ()=>this.end=t.seconds;}}
  project.createSequenceFromMedia=async(name,clips,target)=>{const sequenceItem=new Clip('');sequenceItem.name=name;const video=clips.map((c,i)=>new TrackItem(c,i*8)),audio=clips.map((c,i)=>new TrackItem(c,i*8));const sequence={name,guid:'seq-'+all.length,getProjectItem:async()=>sequenceItem,getVideoTrackCount:async()=>1,getAudioTrackCount:async()=>1,getVideoTrack:async()=>({getTrackItems:()=>video}),getAudioTrack:async()=>({getTrackItems:()=>audio}),setPlayerPosition:async time=>{sequence.position=time.seconds;return true;},video,audio};sequenceItem.sequence=sequence;target.items.push(sequenceItem);return sequence;};project.getSequences=async()=>all.filter(c=>c instanceof Clip&&c.sequence).map(c=>c.sequence);project.openSequence=async sequence=>{project.opened=sequence;return true;};
  const ppro={SourceMonitor:{},ProjectItem:{cast:i=>i},Project:{getActiveProject:async()=>current},FolderItem:{cast:i=>i instanceof Folder?i:null},ClipProjectItem:{cast:i=>i instanceof Clip?i:null},Constants:{MediaType:{VIDEO:1,AUDIO:2},MetadataType:{TEXT:1}},Metadata:{addPropertyToProjectMetadataSchema:async()=>true,getProjectMetadata:async i=>i.metadata,createSetProjectMetadataAction:(i,packet)=>()=>i.metadata=packet},TickTime:{createWithSeconds:seconds=>({seconds})},Marker:{MARKER_TYPE_COMMENT:'Comment'},Markers:{getMarkers:async clip=>({getMarkers:()=>clip.markers,createRemoveMarkerAction:m=>()=>clip.markers.splice(clip.markers.indexOf(m),1),createAddMarkerAction:(name,_,start,duration,comments)=>()=>clip.markers.push(new Marker(name,start.seconds,duration.seconds,comments))})},Transcript:{importFromJSON:s=>s,createImportTextSegmentsAction:(data,clip)=>()=>{clip.transcript=data;transcriptImports.push(clip);},exportToJSON:async clip=>clip.transcript}};
@@ -499,7 +499,7 @@ test('959 clips in one bin use bounded batches, linear native reads and no uncha
  assert.equal(result.status,'saved');
  assert.equal(result.readback.assets.length,959);
  assert.ok(imports.length>1&&Math.max(...imports)<=24);
- assert.deepEqual([...new Set(stages)],['inventory','imports','metadata','tags','save']);
+ assert.deepEqual([...new Set(stages)],['identity','inventory','imports','metadata','tags','save']);
  let reads=0,writes=0;
  for(const clip of f.clips)clip.getMediaFilePath=async()=>{reads++;return clip.path;};
  const transaction=f.project.executeTransaction;
@@ -549,5 +549,162 @@ test('switching projects interrupts before the next import batch',async()=>{
   if(stage==='imports'&&count===24)f.setCurrent(null);
  }),/paired project/);
  assert.equal(f.clips.length,24);
+ assert.equal(f.project.saved,0);
+});
+
+// The saved snapshot can be compacted before it reaches Premiere. Recreate
+// a new process with no local ownership claims and only the shipped fields.
+const recoveredGuid='bb309a07-a012-4f32-a00f-edaa46731da1';
+async function reopen(count){
+ const f=shoot(count), saved=await f.adapter.apply({...f.e,revision:2});
+ f.e={...f.e,revision:3,operation_id:'queued-before-upgrade',
+  base_readback:{native_project_guid:saved.readback.native_project_guid,
+   assets:saved.readback.assets.map(({asset_id,path})=>({asset_id,path}))}};
+ f.project.guid=recoveredGuid;
+ f.adapter=nativeAdapter(f.ppro,{XMPMeta});
+ return f;
+}
+test('789 recovered sources confirm a queued snapshot without duplicating previous imports',async()=>{
+ const f=await reopen(789),stages=[];
+ const extra={...f.e.assets[0],asset_id:'new',path:'/test/card/next.mp4',relative_path:'card/next.mp4',name:'next.mp4'};
+ f.e.assets.push(extra);
+ const result=await f.adapter.apply(f.e,(name,_n,_total,evidence)=>{if(name==='identity')stages.push(evidence);});
+ assert.deepEqual(stages,[result.identity]);
+ assert.equal(result.status,'saved');
+ assert.equal(result.identity.decision,'continuity');
+ assert.equal(result.identity.matched,789);
+ assert.equal(result.identity.total,789);
+ assert.equal(result.readback.native_project_guid,recoveredGuid);
+ assert.equal(f.clips.length,790);
+ assert.equal(f.project.saved,2);
+ const next=await f.adapter.checkIdentity({...f.e,base_readback:result.readback});
+ assert.equal(next.decision,'match');
+});
+test('no writes while GUID is missing, malformed, empty or unavailable',async()=>{
+ const f=await reopen(2);
+ f.ppro.Metadata.addPropertyToProjectMetadataSchema=()=>assert.fail('wrote schema before identification');
+ for(const guid of [null,undefined,'',{},'00000000-0000-0000-0000-000000000000',{toString(){throw Error('busy')}}]){
+  f.project.guid=guid;
+  await assert.rejects(f.adapter.apply(f.e),e=>e.code==='PROJECT_WAIT'&&e.identity.path_matches);
+ }
+ assert.equal(f.project.saved,1);
+});
+test('GUID formatting is equivalent for a snapshot; relinking still requires the exact ID',async()=>{
+ const f=await reopen(2);
+ f.project.guid='{'+f.e.base_readback.native_project_guid.toUpperCase()+'}';
+ assert.equal((await f.adapter.checkIdentity(f.e)).decision,'format');
+ await assert.rejects(f.adapter.apply({...f.e,relink:true,projection_version:4}),
+  e=>e.code==='PROJECT_CONFIRM'&&!e.identity.confirmable);
+ assert.equal(f.project.saved,1);
+});
+test('wrong ownership, foreign sources, duplicated IDs, duplicate bins and empty replacements receive no writes',async()=>{
+ for(const fault of ['owner','path','id','bins','empty']){
+  const f=await reopen(3),root=await f.project.getRootItem(),clip=f.clips[0];
+  const values=JSON.parse(clip.metadata);
+  if(fault==='owner')values.FieldLabProjectId='foreign';
+  if(fault==='path')clip.path='/other.mp4';
+  if(fault==='id')values.FieldLabAssetId='a_1';
+  if(fault==='bins')root.items.push(root.items[0]);
+  if(fault==='empty')root.items=[];
+  clip.metadata=JSON.stringify(values);
+  f.ppro.Metadata.addPropertyToProjectMetadataSchema=()=>assert.fail('wrote schema on wrong project');
+  await assert.rejects(f.adapter.apply(f.e),error=>error.code==='PROJECT_CONFIRM'&&!error.identity.confirmable);
+  assert.equal(f.project.saved,1);
+ }
+});
+test('a small ambiguous project needs explicit, single-use, scoped confirmation with a fresh scan',async()=>{
+ const f=await reopen(1);
+ let ticket;
+ await assert.rejects(f.adapter.checkIdentity(f.e),e=>{
+  ticket=e.identity;
+  return e.code==='PROJECT_CONFIRM'&&ticket.confirmable&&ticket.matched===1;
+ });
+ assert.equal(f.project.saved,1);
+ for(const altered of [{operation_id:'other'},{revision:99},{desired_hash:'other'},{project_id:'other'}]){
+  await assert.rejects(f.adapter.apply({...f.e,...altered},undefined,f.project,ticket),{code:'PROJECT_CONFIRM'});
+ }
+ await assert.rejects(f.adapter.apply(f.e,undefined,f.project,{...ticket}),{code:'PROJECT_CONFIRM'});
+ f.project.guid='5dfad2a7-a012-4f32-a00f-edaa46731da1';
+ await assert.rejects(f.adapter.apply(f.e,undefined,f.project,ticket),{code:'PROJECT_CONFIRM'});
+ f.project.guid=recoveredGuid;
+ assert.equal(f.project.saved,1);
+ const result=await f.adapter.apply(f.e,undefined,f.project,ticket);
+ assert.equal(result.identity.decision,'confirmed');
+ assert.equal(result.status,'saved');
+ await assert.rejects(f.adapter.apply(f.e,undefined,f.project,ticket),{code:'PROJECT_CONFIRM'});
+ assert.equal(f.project.saved,2);
+});
+test('changing the same project object while checking interrupts before a transaction',async()=>{
+ const f=await reopen(2);
+ f.ppro.Metadata.addPropertyToProjectMetadataSchema=()=>assert.fail('wrote schema after switch');
+ await assert.rejects(f.adapter.apply(f.e,stage=>{
+  if(stage==='inventory')f.project.guid='5dfad2a7-a012-4f32-a00f-edaa46731da1';
+ }),{code:'PROJECT_CHANGED'});
+ assert.equal(f.project.saved,1);
+});
+test('missing prior source still blocks sync when most content matches',async()=>{
+ const f=await reopen(20);
+ f.all.find(i=>i.name==='card').items.pop();
+ const result=await f.adapter.apply(f.e);
+ assert.equal(result.identity.decision,'continuity');
+ assert.equal(result.status,'conflict');
+ assert.equal(f.project.saved,1);
+});
+test('unmarked imports from an interruption never count as matched sources and are adopted only once',async()=>{
+ const f=await reopen(3),imported=f.e.base_readback.assets.pop();
+ const clip=f.clips.find(c=>c.path===imported.path);
+ clip.metadata='';
+ const r=await f.adapter.apply(f.e);
+ assert.equal(r.status,'saved');
+ assert.equal(r.identity.matched,2);
+ assert.equal(f.clips.length,3);
+ assert.equal(JSON.parse(clip.metadata).FieldLabAssetId,imported.asset_id);
+});
+test('a previously relinked master is preserved without counting it twice as recovery evidence',async()=>{
+ const f=await reopen(3),alias=f.e.assets.pop();
+ f.e.assets[0].native_aliases=[{asset_id:alias.asset_id,relative_path:alias.relative_path}];
+ f.clips[2].path=f.clips[0].path;
+ const result=await f.adapter.apply(f.e);
+ assert.equal(result.status,'saved');
+ assert.equal(result.identity.matched,2);
+ assert.equal(result.identity.total,2);
+ assert.equal(result.readback.assets.length,2);
+ assert.equal(f.clips.length,3);
+});
+
+function laggingSearchBin(mode){
+ const f=fixture(),root=f.all[0],folder=Object.getPrototypeOf(root);
+ const original=folder.getItems,write=f.ppro.Metadata.createSetProjectMetadataAction;
+ const refreshes=[];
+ f.e.assets.push({asset_id:'b',name:'b.mp4',path:'/test/B/b.mp4',duration:8,tags:[{id:'ice',name:'Sea ice'}]},
+  {asset_id:'c',name:'c.mp4',path:'/test/C/c.mp4',duration:8,tags:[{id:'cream',name:'Sea ice cream'}]});
+ f.ppro.Metadata.createSetProjectMetadataAction=(clip,packet,fields)=>{
+  if(fields.length===1&&fields[0].endsWith('FieldLabTagIds'))refreshes.push(clip.name);
+  return write(clip,packet,fields);
+ };
+ folder.getItems=async function(){
+  const items=await original.call(this);
+  if(this.query!==token('ice')||refreshes.length)return items;
+  if(mode==='unexpected')return [items[0],f.clips.find(c=>c.name==='c.mp4')];
+  return items.filter(i=>i.name!=='b.mp4');
+ };
+ return {f,refreshes};
+}
+test('first import refreshes only the missed member and replay leaves metadata alone',async()=>{
+ const {f,refreshes}=laggingSearchBin();
+ for(let pass=0;pass<2;pass++){
+  const result=await f.adapter.apply(f.e);
+  assert.equal(result.status,'saved');
+  assert.deepEqual(result.readback.bins.find(b=>b.name==='Sea ice').paths.sort(),['/test/B/b.mp4','/test/media/a.mp4']);
+  assert.deepEqual(refreshes,['b.mp4']);
+  assert.equal(f.clips.length,3);
+ }
+});
+test('unexpected Search Bin member prevents refresh and save even when counts match',async()=>{
+ const {f,refreshes}=laggingSearchBin('unexpected');
+ const result=await f.adapter.apply(f.e);
+ assert.equal(result.status,'conflict');
+ assert.equal(result.readback.tag_bin.name,'Sea ice');
+ assert.deepEqual(refreshes,[]);
  assert.equal(f.project.saved,0);
 });

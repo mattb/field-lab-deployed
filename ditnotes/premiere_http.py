@@ -48,16 +48,13 @@ def handle(handler, head=False):
                 if set(query) != {'native_project_path'} or len(query['native_project_path']) != 1:
                     raise ValueError('One native project path is required')
                 native_path = query['native_project_path'][0]
-                config = api.authorize(token)
-                if native_path != config['native_project_path']:
-                    raise ValueError('Open the paired Premiere project before syncing')
-                # An active journal worker reconciles inventory continuously.
-                # Also support standalone adapters and legacy catalog providers.
-                worker = getattr(handler.server, 'premiere_worker', None)
-                if not (api.catalog().get('inventory_revision') and worker
-                        and worker.thread and worker.thread.is_alive()):
-                    api.queue_snapshot()
+                # Deliver existing work even if fresh clips are still being probed.
                 result = api.next_operation(token, native_path)
+                worker = getattr(handler.server, 'premiere_worker', None)
+                if result is None and not (api.catalog().get('inventory_revision') and worker
+                                           and worker.thread and worker.thread.is_alive()):
+                    api.queue_snapshot()
+                    result = api.next_operation(token, native_path)
             else:
                 handler._json({'error': 'Unknown Premiere operation'}, head, 404)
                 return True

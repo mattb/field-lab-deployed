@@ -3,6 +3,7 @@ import {apiPath} from './multivolume.js';
 import {premiereStatus} from './premiere-status.js';
 
 function guidance(message){
+ if(/paired project was replaced by a different Premiere project/i.test(message))return 'Open the paired project and the updated Field Lab panel in Premiere. Keep automatic sync on while Field Lab checks your clips.';
  if(/Requires locked access/i.test(message))return 'Premiere paused while creating a bin. Open the updated Field Lab panel in Premiere, then choose Retry sync here.';
  if(/unable to open database|database is locked/i.test(message))return 'Check the ingest drive connection. If this continues, choose Export diagnostics.';
  return message;

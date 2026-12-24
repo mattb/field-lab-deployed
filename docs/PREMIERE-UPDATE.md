@@ -8,7 +8,7 @@ Set `APP_HOME` to the managed application home found during discovery. Run the f
 
 ```sh
 bash deploy/bootstrap.sh premiere --home "$APP_HOME" status
-bash deploy/bootstrap.sh premiere --home "$APP_HOME" stage --version 0.1.8
+bash deploy/bootstrap.sh premiere --home "$APP_HOME" stage --version 0.1.9
 ```
 
 Use the returned `candidate_id` as `CANDIDATE`. Inspect the Adobe registration with the returned UPIA executable and `--list all`. If an attempt is outstanding, run `bash deploy/bootstrap.sh premiere --home "$APP_HOME" reconcile` first. An unresolved attempt, unexpected registration, higher installed version, or different build at this version needs review. Leave the current installation intact. If the exact candidate is current and Adobe lists it as enabled, resume at verification.
@@ -16,10 +16,10 @@ Use the returned `candidate_id` as `CANDIDATE`. Inspect the Adobe registration w
 Download the CCX from the selected release. With a previously downloaded copy, set `CCX` to its path and skip the download. Use `gh release download` with the same repository, tag and filename if the network requires authenticated access.
 
 ```sh
-CCX="$(mktemp -d)/Field-Lab-Premiere-0.1.8.ccx"
+CCX="$(mktemp -d)/Field-Lab-Premiere-0.1.9.ccx"
 curl --fail --location --retry 3 --output "$CCX" \
-  'https://github.com/mattb/field-lab-deployed/releases/download/v0.1.0-alpha.18/Field-Lab-Premiere-0.1.8.ccx'
-printf '%s  %s\n' '5ed9d28ca24face26e4b9b00907b05cf555cb7906a0792053fe7d41e1c6a7caa' "$CCX" | shasum -a 256 -c - &&
+  'https://github.com/mattb/field-lab-deployed/releases/download/v0.1.0-alpha.19/Field-Lab-Premiere-0.1.9.ccx'
+printf '%s  %s\n' 'c02b086fe17f009f6d9eb69b1fdfcfa3f79ad70fae0e5523782b0fcf469afa11' "$CCX" | shasum -a 256 -c - &&
   bash deploy/bootstrap.sh premiere --home "$APP_HOME" attach-ccx --candidate "$CANDIDATE" --ccx "$CCX"
 ```
 
@@ -36,6 +36,10 @@ bash deploy/bootstrap.sh premiere --home "$APP_HOME" install --candidate "$CANDI
 Require the returned `state.current` to match the candidate, no pending attempt, and Adobe registration of the target version. A zero exit code alone is insufficient. After interruption or uncertain results run `reconcile` and inspect its response before considering any further installation. Preserve the previous package and ledger.
 
 ## Resume the paired project
+
+If Premiere offers crash recovery, choose **Reopen** and review the recovered edits. The updated bridge automatically retries a snapshot blocked by the previous “paired project was replaced” message when a saved baseline exists. Keep the Library running and the panel open. Leave the existing pairing in place.
+
+If Premiere reports a different project ID at the same path, the panel checks Field Lab ownership and matches clip IDs and source paths to the last saved snapshot. Automatic recovery requires all clips across at least two distinct paths, or at least 95% across five or more distinct paths. For a partial match, choose **Use this project** only if you recognize the recovered project. If the project is unrelated, open the original instead. Check for a new confirmed save before resuming duplicate cleanup.
 
 1. Reopen the existing paired project. Choose **Window → UXP Plugins → Field Lab** and check automatic sync is on. Confirm the panel points to the intended ingest root and project. If access needs renewing, have the operator select that same folder. Do not create another project or reset the pairing.
 2. Open **Field Lab Library** from the Desktop and expand the Premiere status at the upper right. Inspect the active project's local `/api/premiere/status` response. For a first pending operation with `operation_kind=snapshot`, `status=error` and the specific message `Requires locked access`, choose **Retry sync** once after the updated panel loads. Leave already queued work to run. Keep conflicts and other failed operations pending for diagnosis. Never cancel an operation or run duplicate cleanup during an update.

@@ -1,5 +1,5 @@
 'use strict';
-const BUILD_ID='main-f23a01d357f5';
+const BUILD_ID='main-cff17f66e573';
 const ppro=require('premierepro');
 const {storage,xmp,host}=require('uxp');
 const version=String(host?.version||'0').split('.').map(Number);
@@ -37,13 +37,15 @@ async function readQueue(local){
 // Keep one small, anonymous breadcrumb. There is no per-clip log or idle write.
 let previousActivity;
 function progressFor(request,local){
- return async (stage,completed=0,total=0)=>{
+ let identity;
+ return async (stage,completed=0,total=0,info)=>{
+  if(info)identity=diagnostic(info);
   const labels={imports:'Adding clips',metadata:'Updating clip details',takes:'Syncing takes'};
   if(total)status(labels[stage]+' · '+completed+' of '+total);
   const now=Date.now();
   if(previousActivity?.operation_id===request.operation_id&&previousActivity.stage===stage&&
      (stage==='project'||now-previousActivity.at_ms<5000))return;
-  previousActivity={operation_id:request.operation_id,revision:request.revision,stage,completed,total,at_ms:now,build:BUILD_ID};
+  previousActivity={operation_id:request.operation_id,revision:request.revision,stage,completed,total,identity,at_ms:now,build:BUILD_ID};
   try{
    const body=JSON.stringify(previousActivity);
    if(!local){localStorage.setItem('fieldlab-activity',body);return;}
@@ -54,17 +56,42 @@ function progressFor(request,local){
  };
 }
 async function sendReceipt(receipt){const local=await bridgeFolder();if(local){const temp=await local.createFile('receipt.pending.json',{overwrite:true});await temp.write(JSON.stringify(receipt));await temp.moveTo(local,{newName:'receipt.json',overwrite:true});return;}return requestJSON('/api/premiere/receipt',receipt);}
-function syncIssue(message){return /Requires locked access/i.test(message||'')?'Sync paused. In the Library, open Premiere and choose Retry sync.':message;}
+function syncIssue(message){
+ if(/paired project was replaced/i.test(message||''))return 'Open Field Lab Library and the paired project. Leave automatic sync on while Field Lab checks your clips.';
+ return /Requires locked access/i.test(message||'')?'Sync paused. In the Library, open Premiere and choose Retry sync.':message;}
 function statusMessage(state){if(state.state==='cancelled'||state.last_receipt?.status==='cancelled')return 'Cancelled; Premiere changes kept';if(state.native_project_path&&el('project-label').textContent==='Choose a project to sync')projectLabel({project_root:state.native_project_path.split('/').slice(0,-1).join('/')});if(state.state==='saved')return 'Saved to Premiere · revision '+state.saved_revision;if(state.state==='unpaired')return 'Prepare this project in Field Lab';if(['attention','error','conflict'].includes(state.state))return syncIssue(state.pending?.find(op=>op.status==='error'||op.status==='conflict')?.message)||'Sync needs attention';if(state.state==='queued')return 'Waiting for queued changes';if(state.state==='applied')return 'Applied in Premiere; waiting for save';return 'No queued changes';}
 // A disconnected journal may keep the last saved request in the exchange.
 // Leave its receipt in place. Manual Sync now and new requests always run.
 let lastSaved=null,waitingForProject=null;
-async function sync(automatic=false){
+let confirmation=null;
+function offerConfirmation(info=null,recheck=false){
+ confirmation=info;
+ for(const [id,visible] of [['confirm-project',!!info],['recheck',recheck]]){
+  const button=el(id);
+  if(button?.style)button.style.display=visible?'inline-block':'none';
+ }
+}
+function diagnostic(info){
+ const {expected,observed,path_matches,matched,total,decision,confirmable}=info;
+ return {expected,observed,path_matches,matched,total,decision,confirmable,
+  retries:waitingForProject?.attempts||0,host_version:String(host?.version||ppro.app?.version||'')};
+}
+function defer(request){
+ const attempts=(waitingForProject?.attempts||0)+1;
+ waitingForProject={id:request.operation_id,attempts,until:Date.now()+Math.min(30000,2000*2**Math.min(attempts,4))};
+}
+async function sync(automatic=false,approval=null){
  if(busy)return;
  busy=true;
  try{
   const local=await bridgeFolder();
-  const {request,state}=await readQueue(local);
+  const {request:packet,state}=await readQueue(local);
+  const request=packet?.identity_request||packet;
+  if(waitingForProject?.id!==request?.operation_id){
+   waitingForProject=null;
+   offerConfirmation();
+  }
+  if(approval&&approval.operation_id!==request?.operation_id)return;
   if(automatic&&!timer)return;
   if(!request){
    lastSaved=waitingForProject=null;
@@ -77,22 +104,44 @@ async function sync(automatic=false){
    try{await local.getEntry('receipt.json');return;}
    catch{lastSaved=null;} // Recover a lost receipt through the normal idempotent replay.
   }
-  if(automatic&&waitingForProject?.id===request.operation_id&&Date.now()<waitingForProject.until)return;
+  if(automatic&&waitingForProject&&Date.now()<waitingForProject.until)return;
+  offerConfirmation();
   const progress=progressFor(request,local);
   await progress('project');
-  const active=await ppro.Project.getActiveProject();
+  let active,path;
+  try{active=await ppro.Project.getActiveProject();path=active?.path;}catch{}
   if(automatic&&!timer)return;
-  el('native-label').textContent=active?'Premiere: '+active.path.split('/').pop():'Premiere: no project open';
-  if(!active||active.path!==request.native_project_path){
-   waitingForProject={id:request.operation_id,until:Date.now()+10000};
-   status('Open '+request.native_project_path.split('/').pop()+' to sync');
+  const name=request.native_project_path.split('/').pop();
+  el('native-label').textContent=path?'Premiere: '+path.split('/').pop():'Premiere: no project open';
+  if(!path||path!==request.native_project_path){
+   defer(request);
+   status('Open '+name+' to sync');
    return;
   }
-  waitingForProject=null;
   status('Syncing revision '+request.revision);
   let result;
-  try{result=await adapter.apply(request,progress,active);}
-  catch(reason){result={status:'error',message:String(reason?.stack||reason)};}
+  try{result=await adapter.apply(request,progress,active,approval);}
+  catch(reason){
+   if(reason.code==='PROJECT_CONFIRM'&&(request.command||request.relink)){
+    // Only a full sync has the evidence needed to confirm a recovered project.
+    await progress('identity',0,0,reason.identity);
+    const message='Field Lab will check the project. Try again after sync finishes.';
+    result={status:'error',message,identity:reason.identity};
+   }else if(reason.code==='PROJECT_WAIT'||reason.code==='PROJECT_CONFIRM'){
+    const info=reason.identity;
+    defer(request);
+    await progress('identity',0,0,info);
+    show(diagnostic(info));
+    offerConfirmation(info.confirmable?info:null,true);
+    if(info.confirmable)status('Check '+name+'. '+info.matched+' of '+info.total+' clips match. If this is your project, choose Use this project.');
+    else if(waitingForProject.attempts<3)status('Waiting for Premiere to finish opening your project. Sync will resume automatically.');
+    else if(reason.code==='PROJECT_WAIT')status('Check the drive connection and open '+name+', then choose Check again. Field Lab will keep trying.');
+    else status('Open the original '+name+', then choose Check again. Your changes are queued.');
+    return;
+   }else result={status:'error',message:String(reason?.stack||reason),identity:reason.identity};
+  }
+  if(result.identity)result.identity=diagnostic(result.identity);
+  waitingForProject=null;
   const receipt={plugin_build:buildInfo(),receipt_id:'receipt_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2),protocol:1,project_id:request.project_id,operation_id:request.operation_id,desired_hash:request.desired_hash,native_project_path:request.native_project_path,...result};
   await progress('receipt');
   await sendReceipt(receipt);
@@ -107,7 +156,7 @@ function start(){if(timer)return;if(!folder&&!localStorage.getItem('fieldlab-fol
 function bind(id,fn){
  el(id).addEventListener('click',async()=>{
   try{
-   if(id==='start'||id==='sync'){await fn();return;}
+   if(['start','sync','confirm-project','recheck'].includes(id)){await fn();return;}
    // Never change destinations or start another native operation during a sync.
    if(busy){status('Finishing this sync. Try again in a moment.');return;}
    busy=true;
@@ -116,6 +165,9 @@ function bind(id,fn){
  });
 }
 el('toggle-details').addEventListener('click',()=>{el('advanced').style.display=el('advanced').style.display==='block'?'none':'block';});
+bind('confirm-project',()=>confirmation&&sync(false,confirmation));
+bind('recheck',()=>sync(false));
 bind('audit',async()=>{const local=await bridgeFolder();if(!local)throw Error('Choose a Field Lab project first');const paired=JSON.parse(await (await local.getEntry('status.json')).read()),active=await ppro.Project.getActiveProject();if(!active||active.path!==paired.native_project_path)throw Error('Open the paired Premiere project to audit');const report={...await adapter.audit(),plugin_build:buildInfo()};const temp=await local.createFile('audit.pending.json',{overwrite:true});await temp.write(JSON.stringify(report,null,2));await temp.moveTo(local,{newName:'audit.json',overwrite:true});show(report);status('Premiere audit saved');});bind('columns',async()=>{const result=await adapter.showColumns();localStorage.setItem('fieldlab-previous-columns',localStorage.getItem('fieldlab-previous-columns')||result.previous);show(result);status('Field Lab metadata columns added');});bind('probe',probe);bind('folder',choose);bind('connect',connect);bind('sync',sync);bind('start',()=>timer?pause():start());
 el('endpoint').value=localStorage.getItem('fieldlab-endpoint')||'http://127.0.0.1:8766';el('token').value=localStorage.getItem('fieldlab-token')||'';
-bridgeFolder().then(async local=>{if(local){try{const request=JSON.parse(await (await local.getEntry('request.json')).read());projectLabel(request);}catch{}if(localStorage.getItem('fieldlab-autosync')==='1')start();}}).catch(error);
+bridgeFolder().then(async local=>{if(local){try{const request=JSON.parse(await (await local.getEntry('request.json')).read());projectLabel(request?.identity_request||request);}catch{}}
+ if((local||localStorage.getItem('fieldlab-token'))&&localStorage.getItem('fieldlab-autosync')==='1')start();}).catch(error);

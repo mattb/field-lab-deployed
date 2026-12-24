@@ -25,6 +25,39 @@ class SupportHistory(unittest.TestCase):
                 path.write_text(data)
                 self.assertIsNone(panel_activity(project))
 
+    def test_premiere_identity_activity_receipt_and_history(self):
+        from ditnotes.diagnostics import premiere_summary, prior_session
+        safe = dict(expected='00000000-0000-4000-8000-000000000001',
+                    observed='{00000000-0000-4000-8000-00000000000B}', path_matches=True,
+                    decision='continuity', matched=23, total=29, confirmable=False,
+                    host_version='26.0.1', retries=2)
+        identity = dict(safe, native_project_path='PRIVATE', operation_id='PRIVATE', assets=['PRIVATE'])
+        error = 'Error: The paired project was replaced by a different Premiere project\n at PRIVATE'
+        status = dict(pending=[dict(status='error', message=error, operation_kind='snapshot')],
+                      last_receipt=dict(identity=identity, message=error, plugin_build=dict(plugin_version='0.1.8')))
+        packet = premiere_summary(status)
+        self.assertEqual(packet['identity'], safe)
+        self.assertEqual(packet['issue'], 'premiere_identity_mismatch')
+        self.assertEqual(packet['last_receipt_issue'], 'premiere_identity_mismatch')
+        self.assertEqual(packet['plugin_build']['plugin_version'], '0.1.8')
+        with TemporaryDirectory() as temp:
+            project = Path(temp)
+            path = project/'_DIT_NOTES/editorial/bridge/activity.json'
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(dict(stage='identity', identity=dict(identity, observed=None, decision='waiting'))))
+            worker = SimpleNamespace(thread=None, error=None, bridge=SimpleNamespace(support_snapshot=packet))
+            server = SimpleNamespace(project=project, tool_root=project, metadata=None,
+                                     shoot_library=None, premiere_worker=worker)
+            report = Diagnostics().export(server)
+            self.assertEqual(report['premiere_panel_activity']['identity'], dict(safe, observed=None, decision='waiting'))
+            self.assertEqual(report['premiere']['identity'], safe)
+            self.assertNotIn('PRIVATE', json.dumps(report))
+        packet['identity'].update(observed='PRIVATE', path_matches='PRIVATE', retries=True,
+                                  matched=-1, total=2**53, decision=['PRIVATE'], host_version='26.0 PRIVATE')
+        previous = prior_session(dict(premiere=packet, progress={}, audio={}, edits=[], failures=[]))
+        self.assertEqual(previous['premiere']['identity'], dict(expected=safe['expected'], confirmable=False))
+        self.assertNotIn('PRIVATE', json.dumps(previous))
+
     def test_osmo_wait_counts_survive_restart_without_paths(self):
         from ditnotes.diagnostics import premiere_summary,prior_session
         safe = dict(pending=7,failed=2,low_space=True,rendering=False)

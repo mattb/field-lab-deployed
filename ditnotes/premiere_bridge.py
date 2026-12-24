@@ -30,6 +30,16 @@ PREMIERE_PROJECTION_VERSION = 3
 RELINK_TIMEOUT = 90
 MAX_ASSETS = 10000
 MAX_RECEIPT_BYTES = 128 * 1024 * 1024
+LEGACY_GUID_ERROR = 'The paired project was replaced by a different Premiere project'
+
+
+def _legacy_guid_failure(packet):
+    # Old UXP builds send either the exception text or its multiline stack.
+    message = packet.get('message')
+    return (packet.get('status') == 'error' and 'identity' not in packet
+            and not packet.get('readback') and isinstance(message, str)
+            and message.partition('\n')[0].strip().removeprefix('Error: ') == LEGACY_GUID_ERROR)
+
 
 
 def canonical(value):
@@ -512,7 +522,7 @@ class PremiereBridge:
                     desired['synced_takes'] = [t for t in takes if t['id'] == retry_take
                                                or (t['id'] not in known and t['id'] not in failed
                                                    and t['id'] not in scheduled)]
-                baseline = store.db.execute("SELECT revision, receipt FROM premiere_bridge_operations WHERE status='saved' AND operation_kind!='relink' ORDER BY revision DESC LIMIT 1").fetchone()
+                baseline = store.db.execute("SELECT revision, receipt FROM premiere_bridge_operations WHERE status='saved' AND operation_kind='snapshot' ORDER BY revision DESC LIMIT 1").fetchone()
                 desired['base_readback'] = _baseline(baseline)
                 encoded = canonical(desired)
                 previous_revision = store.db.execute('SELECT max(revision) FROM premiere_bridge_operations').fetchone()[0]
@@ -532,10 +542,16 @@ class PremiereBridge:
                         or revision_before != store.edit_revision or config != self._config(store)
                         or previous_revision != store.db.execute('SELECT max(revision) FROM premiere_bridge_operations').fetchone()[0]
                         or (baseline['revision'] if baseline else None) != store.db.execute(
-                            "SELECT max(revision) FROM premiere_bridge_operations WHERE status='saved' AND operation_kind!='relink'").fetchone()[0]):
+                            "SELECT max(revision) FROM premiere_bridge_operations WHERE status='saved' AND operation_kind='snapshot'").fetchone()[0]):
                     raise ValueError('Clips changed during sync. Field Lab will retry automatically.')
                 row = store.db.execute("SELECT * FROM premiere_bridge_operations WHERE operation_kind='snapshot' ORDER BY revision DESC LIMIT 1").fetchone()
-                if retry_take is not None or not row or row['desired_hash'] != desired_hash:
+                # A command or cleanup cannot establish ownership of a reopened
+                # project. Send one full snapshot even if the catalog is unchanged.
+                refresh = store.db.execute("SELECT value FROM premiere_bridge_meta WHERE key='identity_refresh'").fetchone()
+                if refresh:
+                    store.db.execute("DELETE FROM premiere_bridge_meta WHERE key='identity_refresh'")
+                if (retry_take is not None or not row or row['desired_hash'] != desired_hash
+                        or (refresh and row['revision'] < int(refresh[0]))):
                     operation_id = 'op_' + uuid.uuid4().hex
                     now = time.time()
                     _record_sources(store.db,desired['assets'])
@@ -606,7 +622,7 @@ class PremiereBridge:
                     desired['native_project_path'] = config['native_project_path']
                     desired['command'] = command
                     desired_hash = digest(desired)
-                    baseline = store.db.execute("SELECT receipt FROM premiere_bridge_operations WHERE status='saved' AND operation_kind!='relink' ORDER BY revision DESC LIMIT 1").fetchone()
+                    baseline = store.db.execute("SELECT receipt FROM premiere_bridge_operations WHERE status='saved' AND operation_kind='snapshot' ORDER BY revision DESC LIMIT 1").fetchone()
                     desired['base_readback'] = _baseline(baseline)
                     operation_id = 'op_' + uuid.uuid4().hex
                     now = time.time()
@@ -633,17 +649,95 @@ class PremiereBridge:
                 result['previous_attempt_readback'] = previous['readback']
         return result
 
+    @staticmethod
+    def _recover_identity(store):
+        """Retry the old pre-write identity error once, preserving its evidence."""
+        db = store.db
+        row = db.execute("""SELECT operation_id,receipt,status,operation_kind,revision
+            FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled')
+            ORDER BY revision LIMIT 1""").fetchone()
+        if not row or row['status'] != 'error' or not row['receipt']:
+            return
+        receipt = json.loads(row['receipt'])
+        config = PremiereBridge._config(store)
+        legacy = _legacy_guid_failure(receipt)
+        identity = receipt.get('identity')
+        rejected = (isinstance(identity, dict) and identity.get('decision') == 'mismatch'
+                    and identity.get('path_matches') is True and not receipt.get('readback'))
+        if (not config or receipt.get('project_id') != store.project_id
+                or receipt.get('native_project_path') != config['native_project_path']
+                or receipt.get('operation_id') != row['operation_id']):
+            return
+        if row['operation_kind'] in ('command', 'relink') and (legacy or rejected):
+            # Never replay a time-sensitive command or deletion approval.
+            with store._transaction():
+                op, now = row['operation_id'], time.time()
+                if db.execute("""UPDATE premiere_bridge_operations SET status='cancelled', updated_at=?
+                        WHERE operation_id=? AND status='error' AND receipt=? AND desired_hash=?""",
+                        (now, op, row['receipt'], receipt.get('desired_hash'))).rowcount:
+                    event = dict(operation_id=op, cancelled_at=now,
+                                 reason='Field Lab will check the project. Try again after sync finishes.')
+                    db.execute("""INSERT INTO premiere_bridge_events(operation_id,event_type,payload,created_at)
+                        VALUES(?,'cancelled',?,?)""", (op, canonical(event), now))
+                    db.execute("INSERT OR REPLACE INTO premiere_bridge_meta VALUES('identity_refresh',?)",
+                               (row['revision'],))
+            return
+        if row['operation_kind'] != 'snapshot' or not legacy:
+            return
+        # Read evidence outside the write lock. An error during initial pairing
+        # has no saved project to recover. Never treat it as a previous owner.
+        previous = db.execute("""SELECT receipt FROM premiere_bridge_operations
+            WHERE revision<? AND status='saved' AND operation_kind='snapshot'
+            ORDER BY revision DESC LIMIT 1""", (row['revision'],)).fetchone()
+        if not previous or not (_baseline(previous) or {}).get('native_project_guid'):
+            return
+        with store._transaction():
+            op = row['operation_id']
+            if db.execute("""SELECT 1 FROM premiere_bridge_events
+                WHERE operation_id=? AND event_type='identity_retry'""", (op,)).fetchone():
+                return
+            now = time.time()
+            if db.execute("""UPDATE premiere_bridge_operations SET status='queued', updated_at=?
+                WHERE operation_id=? AND status='error' AND receipt=? AND desired_hash=?""",
+                          (now, op, row['receipt'], receipt.get('desired_hash'))).rowcount:
+                db.execute("""INSERT INTO premiere_bridge_events(operation_id,event_type,payload,created_at)
+                    VALUES(?,'identity_retry',?,?)""", (op, canonical({'revision': row['revision']}), now))
+
+    @staticmethod
+    def _delivery(store, row):
+        if not row or row['status'] not in ('queued', 'applied'):
+            return None
+        request = PremiereBridge._operation(row)
+        if row['operation_kind'] == 'relink':
+            return request
+        retry = (row['operation_kind'] == 'snapshot' and row['receipt']
+                 and _legacy_guid_failure(json.loads(row['receipt'])))
+        # A queued command or later snapshot can predate an earlier save. Use
+        # the newly confirmed project identity at delivery, keeping the desired
+        # content immutable. Legacy retries can also have a sparse command base.
+        previous = store.db.execute("""SELECT CASE WHEN ? OR updated_at>=? THEN receipt END AS receipt
+            FROM premiere_bridge_operations WHERE revision<? AND status='saved'
+            AND operation_kind='snapshot' ORDER BY revision DESC LIMIT 1""",
+            (bool(retry), row['created_at'], row['revision'])).fetchone()
+        if previous and previous['receipt']:
+            baseline = _baseline(previous)
+            if baseline and baseline.get('native_project_guid'):
+                request['base_readback'] = baseline
+        if retry:
+            # An old panel must not consume this retry before the new panel
+            # is installed. It compares the outer path before calling apply().
+            return dict(identity_request=request, native_project_path='the updated Field Lab panel',
+                        operation_id=row['operation_id'], revision=row['revision'])
+        return request
+
     def next_operation(self, token, native_project_path):
         config = self.authorize(token)
         if native_project_path != config['native_project_path']:
             raise ValueError('Open the paired Premiere project before syncing')
         with self._store() as store:
+            self._recover_identity(store)
             row = store.db.execute("SELECT * FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled') ORDER BY revision LIMIT 1").fetchone()
-            if not row:
-                return None
-            if row['status'] in ('conflict', 'error'):
-                return None
-            return self._operation(row)
+            return self._delivery(store, row)
 
     def acknowledge(self, receipt, token=None):
         """An acknowledgement is evidence from the adapter, not inferred save."""
@@ -665,7 +759,10 @@ class PremiereBridge:
                     raise ValueError('Receipt does not match an operation')
                 receipt_hash = hashlib.sha256(encoded_receipt.encode()).hexdigest()
                 seen = store.db.execute('SELECT 1 FROM premiere_bridge_receipts WHERE receipt_hash=?', (receipt_hash,)).fetchone()
-                if row['status'] in ('cancelled', 'saved'):
+                stale_legacy = (_legacy_guid_failure(receipt) and store.db.execute(
+                    "SELECT 1 FROM premiere_bridge_events WHERE operation_id=? AND event_type='identity_retry'",
+                    (row['operation_id'],)).fetchone())
+                if row['status'] in ('cancelled', 'saved') or stale_legacy:
                     # Preserve even a late attempt as evidence without changing
                     # a terminal decision or pretending cancellation is a save.
                     if not seen:
@@ -861,6 +958,8 @@ class PremiereBridge:
                 summary = _summary(json.loads(snapshot['payload'])['assets'],snapshot['revision'],snapshot['updated_at'])
         latest_receipt = next((json.loads(r['receipt']) for r in reversed(rows) if r['receipt']), None)
         diagnostic = {key: latest_receipt[key] for key in ('operation_id', 'status', 'message', 'readback', 'plugin_build') if key in latest_receipt} if latest_receipt else None
+        if latest_receipt and isinstance(latest_receipt.get('identity'), dict):
+            diagnostic['identity'] = latest_receipt['identity']
         cancellation = store.db.execute("SELECT payload FROM premiere_bridge_events WHERE event_type='cancelled' ORDER BY id DESC LIMIT 1").fetchone()
         cancel_event = json.loads(cancellation['payload']) if cancellation else None
         known, failed, labels = _take_history(store.db)
@@ -895,6 +994,7 @@ class PremiereBridge:
             if not self.notes.is_dir() or self.notes.is_symlink() or (self.notes/'.premiere-publish.lock').is_symlink():
                 raise ValueError('Reconnect the project before syncing Premiere.')
             with _lock(self.notes, '.premiere-publish.lock'), self._store() as store:
+                self._recover_identity(store)
                 store.db.execute('BEGIN')
                 try:
                     if not self._config(store):
@@ -903,7 +1003,7 @@ class PremiereBridge:
                         if parent.is_symlink():
                             raise ValueError('Bridge exchange directory cannot be a symlink')
                     row = store.db.execute("SELECT * FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled') ORDER BY revision LIMIT 1").fetchone()
-                    payload = self._operation(row) if row and row['status'] in ('queued', 'applied') else None
+                    payload = self._delivery(store, row)
                     status = self._status(store)
                     generation = store.db.execute("SELECT value FROM premiere_bridge_meta WHERE key='generation'").fetchone()[0]
                 finally:
@@ -1009,7 +1109,7 @@ class PremiereJournalWorker:
                 if store.db.execute("SELECT 1 FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled') LIMIT 1").fetchone():
                     return
         signature = self._input_signature()
-        if signature != self._source_signature:
+        if signature != self._source_signature or 'identity_refresh' in versions:
             self.bridge.queue_snapshot()
             self._source_signature = signature
         self.error = None

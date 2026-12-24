@@ -2,6 +2,16 @@
 
 Read the entries after the installed version through the selected target before updating. Version boundaries below were checked against Git commits, remote tag targets and published GitHub release metadata; dates for published releases use America/Los_Angeles. A withdrawn draft is not an install target. Detailed historical documents may describe development evidence rather than recipient-machine acceptance.
 
+## v0.1.0-alpha.19 — 2026-12-23
+
+[Release notes](docs/RELEASE-v0.1.0-alpha.19.md) · [Changes since alpha.18](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.18...v0.1.0-alpha.19)
+
+Use [the normal update](docs/UPDATE.md) and update existing Premiere panels to 0.1.9. Preserve the project pairing, edits, pending snapshots, OffShoot and CCC. Reuse alpha.18 models and analysis. No reindex is required. Rolling back the software leaves saved Premiere edits in place.
+
+- Premiere now refreshes clips missed by Search Bins on first import and verifies the resulting membership before saving.
+- Premiere sync waits for projects to finish opening. After crash recovery, Field Lab can recognize its existing clips and resume a sync that stopped with the old project replacement warning. Partial matches may need confirmation in the panel. Duplicate cleanup still requires the saved project identifier.
+- Shared diagnostics include the expected and observed Premiere identifiers, the number of matching clips and the recovery decision.
+
 ## v0.1.0-alpha.18 — 2026-12-22
 
 [Release notes](docs/RELEASE-v0.1.0-alpha.18.md) · [Changes since alpha.17](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.17...v0.1.0-alpha.18)
