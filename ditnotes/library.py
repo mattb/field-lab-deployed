@@ -551,8 +551,8 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
     from .project_retry import retry_project
     failures = []
     with _analysis_lock(notes):
-        retry_project(lambda: reconcile(project, input_paths=[source], models_root=models_root,
-                                       options=options, incremental=True, transfer_times={str(source):transfer_time}))
+        reconcile(project, input_paths=[source], models_root=models_root, options=options, incremental=True,
+                  transfer_times={str(source):transfer_time})
         identity = _read(notes/'project.json', None)
         files = discover(source, project)
         counts['files'] = len(files)
