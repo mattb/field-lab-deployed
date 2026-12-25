@@ -16,7 +16,7 @@ import subprocess
 
 from .scratch import scratch_directory
 from .transcript_health import routing_key, valid_transcripts
-from .osmo import source_profile, analysis_source
+from .osmo import source_profile, analysis_source, inventory_source
 from . import audio_timecode
 from .audio_timecode import link_audio, probe_evidence, clock_current, set_clock, EXTENSIONS as CLOCK_MEDIA
 
@@ -306,7 +306,7 @@ def _counts(records):
 
 
 def _reconcile_locked(project, notes, identity, state, profile, scopes, *,
-                      incremental=False, progress_event=None):
+                      incremental=False, progress_event=None, receipt_files=None):
     records = state['paths']
     history = dict(records)
     for relative, old in records.items():
@@ -324,12 +324,19 @@ def _reconcile_locked(project, notes, identity, state, profile, scopes, *,
                 continue
     scope_paths = {project/scope for scope in scopes}
     files = set()
+    receipt_files = receipt_files or {}
+    unexpected = {}
+    incomplete = set()
     for index, scope in enumerate(sorted(scope_paths)):
         if progress_event:
             progress_event(dict(stage='discovery', current=str(scope.relative_to(project)),
                                 completed=index, total=len(scope_paths), failed=0))
         if scope.exists():
-            files.update(discover(scope, project))
+            found = set(discover(scope, project))
+            if scope in receipt_files:
+                for path in found - receipt_files[scope][0]:
+                    unexpected[path] = scope
+            files.update(found)
     updated = {}
     moved = {}
     for relative, old in history.items():
@@ -342,7 +349,31 @@ def _reconcile_locked(project, notes, identity, state, profile, scopes, *,
             moved.setdefault((stat.get('device'), stat.get('inode')), []).append((relative, old))
     for path in sorted(files):
         relative = path.relative_to(project).as_posix()
-        updated[relative] = _inventory_record(path, project, history, profile, moved, identity['id'])
+        record = _inventory_record(path, project, history, profile, moved, identity['id'])
+        if path in unexpected and not record.get('aliases') and not record.get('sha256'):
+            # A verified card is not permission to index unrelated additions.
+            # Follow recognized Finder moves, including within the same card.
+            incomplete.add(unexpected[path])
+            continue
+        updated[relative] = record
+    if receipt_files:
+        accounted = set(files)
+        for record in updated.values():
+            accounted.update(project/name for name in record.get('aliases',[]))
+        # Intentional cleanup of previously indexed material does not undo
+        # transfer verification. Check only missing, not-yet-indexed clips.
+        missing = {path:scope for scope, (expected, initial) in receipt_files.items() if initial
+                   for path in expected - accounted
+                   if history.get(path.relative_to(project).as_posix(),{}).get('status') not in ('ready','library_only')}
+        if missing and (notes/'project.sqlite3').is_file():
+            # Cleanup can retire a recopy before its card finishes indexing.
+            import sqlite3
+            from contextlib import closing
+            with closing(sqlite3.connect((notes/'project.sqlite3').as_uri()+'?mode=ro', uri=True)) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='premiere_redirects'").fetchone():
+                    for (path,) in db.execute('SELECT relative_path FROM premiere_redirects'):
+                        missing.pop(project/path, None)
+        incomplete.update(missing.values())
     state['paths'] = updated
     if records != updated or not (notes/'catalog.json').is_file() or not incremental or not (notes/'state.json').exists():
         _save(notes/'state.json', state)
@@ -372,7 +403,7 @@ def _reconcile_locked(project, notes, identity, state, profile, scopes, *,
                     from .enrichment import register_result
                     register_result(project, identity, sha, _read(target/'result.json', {}), recipe)
             status = 'ready' if checked[key] else 'pending'
-            if status == 'pending' and analysis_source(project/relative) is None:
+            if status == 'pending' and inventory_source(project, relative, updated) is None:
                 status = 'library_only'
             if status != record['status']:
                 record.update(status=status, error=None)
@@ -382,11 +413,12 @@ def _reconcile_locked(project, notes, identity, state, profile, scopes, *,
             _catalog(notes, identity, updated)
     pending = [rel for rel, r in updated.items() if r['status'] not in ('ready', 'library_only')]
     return {'pending': pending, 'catalog': str(notes/'catalog.json'),
+            'incomplete_scopes': sorted(str(scope) for scope in incomplete),
             'counts': {'files': len(updated), 'ready': _counts(updated)['library_ready'], 'pending': len(pending)}}
 
 
 def reconcile(project, *, input_paths=None, models_root=None, options=None,
-              progress_event=None, incremental=False, transfer_times=None):
+              progress_event=None, incremental=False, transfer_times=None, receipt_files=None):
     """Publish a browsable inventory before reading original media or starting inference."""
     from .duplicates import recover_locked
     project_alias = Path(project).absolute()
@@ -428,7 +460,7 @@ def reconcile(project, *, input_paths=None, models_root=None, options=None,
         _save(notes/'project.json', identity)
         state = _recover_read(notes/'state.json', {'schema_version':1,'paths':{}})
         return _reconcile_locked(project, notes, identity, state, profile_id(models_root,options),
-                                 normalized, incremental=incremental, progress_event=progress_event)
+                                 normalized, incremental=incremental, progress_event=progress_event, receipt_files=receipt_files)
 
 
 def probe_duration(path):
@@ -528,7 +560,7 @@ def _asset(relative,record,notes):
     return asset
 
 
-def process(input_path,project=None,*,models_root=None,engine=None,options=None,progress=None,progress_event=None,transfer_time=None):
+def process(input_path,project=None,*,models_root=None,engine=None,options=None,progress=None,progress_event=None,transfer_time=None,receipt_files=None):
     """Process file/folder, return {project,catalog,counts,failures}; failure history remains in state.json.
 
     Inject an Engine-compatible object for tests. A caller-supplied engine remains open.
@@ -551,8 +583,8 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
     from .project_retry import retry_project
     failures = []
     with _analysis_lock(notes):
-        reconcile(project, input_paths=[source], models_root=models_root, options=options, incremental=True,
-                  transfer_times={str(source):transfer_time})
+        inventory = reconcile(project, input_paths=[source], models_root=models_root, options=options, incremental=True,
+                              transfer_times={str(source):transfer_time}, receipt_files=receipt_files)
         identity = _read(notes/'project.json', None)
         files = discover(source, project)
         counts['files'] = len(files)
@@ -602,8 +634,17 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
                 if failure:
                     state.setdefault('failures', []).append(failure)
                 state['paths'][relative] = record
+                changed = {relative}
+                if record['status'] == 'ready' and Path(relative).suffix.lower() == '.osv':
+                    # A later card may have supplied the first usable preview.
+                    # Both locations now share the same sealed analysis object.
+                    for name, other in state['paths'].items():
+                        if (other['status'] == 'library_only' and other.get('sha256') == record['sha256']
+                                and other['profile_id'] == record['profile_id']):
+                            other.update(status='ready', error=None)
+                            changed.add(name)
                 _save(notes/'state.json', state)
-                _catalog(notes, _read(notes/'project.json', None), state['paths'], changed={relative})
+                _catalog(notes, _read(notes/'project.json', None), state['paths'], changed=changed)
                 return _counts(state['paths'])
 
         emit('scanning', total=len(files), completed=0, failed=0)
@@ -614,7 +655,8 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
         try:
             for path in files:
                 relative=path.relative_to(project).as_posix()
-                record = _read(notes/'state.json', None)['paths'].get(relative)
+                records = _read(notes/'state.json', None)['paths']
+                record = records.get(relative)
                 if record is None:  # Removed since discovery.
                     continue
                 before = record['stat']
@@ -658,7 +700,7 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
                         profile = source_profile(base_profile,record.get('timecode_audio'),path)
                         record['profile_id'] = profile
                     target=notes/'.objects'/sha/profile
-                    media = analysis_source(path)
+                    media = inventory_source(project, relative, records)
                     if _valid_object(target,sha,profile):counts['reused']+=1
                     elif media is None:
                         # A recording without a camera preview is browsable and
@@ -683,7 +725,7 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
                                 engine.analyze_routed(media,temporary,record.get('timecode_audio'))
                             else:
                                 engine.analyze(media,temporary)
-                            if preview_stat and (analysis_source(path) != media or _stat(media) != preview_stat):
+                            if preview_stat and (inventory_source(project, relative, records) != media or _stat(media) != preview_stat):
                                 raise RuntimeError('LRF changed during analysis. Check the transfer and retry.')
                             if _stat(path)!=before:raise RuntimeError('Source changed during analysis; result was not published')
                             emit('publication',current=relative)
@@ -720,4 +762,5 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
         finally:
             if owned:
                 engine.close()
-    return {'project':str(project),'catalog':str(notes/'catalog.json'),'counts':counts,'failures':failures}
+    return {'project':str(project),'catalog':str(notes/'catalog.json'),'counts':counts,'failures':failures,
+            'incomplete_scopes':inventory['incomplete_scopes']}

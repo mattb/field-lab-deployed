@@ -116,6 +116,25 @@ class CutoverWorkflowTests(unittest.TestCase):
                 proof=self.evidence();proof[field]=value
                 with self.assertRaises(ValueError):self.coordinator.accept(proof)
                 self.assertNotIn('accepted',self.registry.read()['pending_cutover']['steps']);self.assert_pending_old()
+    def test_desktop_backup_resumes_on_new_drive_only_after_cutover(self):
+        from deploy.backup_shortcut import run_current_task
+        self.prepare_apply()
+        started=[]
+        def runner(args,**kwargs):
+            if '--watch' in args:
+                started.append(args[-2])
+                return SimpleNamespace(returncode=0)
+            return self.runner(args,**kwargs)
+        with self.assertRaisesRegex(ValueError,'cutover pending'):
+            run_current_task(self.home,registry=self.registry,runner=runner)
+        self.assertEqual(started,[])
+        self.coordinator.accept(self.evidence())
+        self.coordinator.finish()
+        result=run_current_task(self.home,registry=self.registry,runner=runner)
+        self.assertEqual(started,['--start='+TASK])
+        self.assertEqual(result['primary_id'],self.target)
+        self.assertFalse(result['backup_verified'])
+
     def test_completion_requires_acceptance_and_is_replayable_after_atomic_commit(self):
         self.prepare_apply()
         with self.assertRaises(ValueError):self.coordinator.finish()

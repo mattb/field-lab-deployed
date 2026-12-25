@@ -167,11 +167,13 @@ class UnifiedPeopleMixin:
    return {'person_id':target_id,**self._person_event('unified_people_combined',reason,before)}
  def _combine_pair(self,source_id,target_id,chosen_name):
    from .project_store import _text
-   names={r[0] for r in self.db.execute('SELECT name FROM unified_people WHERE id IN (?,?)',(source_id,target_id)) if r[0]}
-   for row in self.db.execute('SELECT id,name FROM unified_people WHERE id IN (?,?)',(source_id,target_id)).fetchall():self._remember_unified_name(row['id'],row['name'])
-   conflict=len(names)>1
+   people=self.db.execute('SELECT id,name,name_conflict FROM unified_people WHERE id IN (?,?)',(source_id,target_id)).fetchall()
+   names={row['name'] for row in people if row['name']}
+   for row in people:self._remember_unified_name(row['id'],row['name'])
+   # A prior disagreement has no display name. New evidence cannot settle it.
+   conflict=len(names)>1 or any(row['name_conflict'] for row in people)
    if chosen_name is not None:chosen_name=_text(chosen_name,200);conflict=False
-   elif len(names)==1:chosen_name=next(iter(names))
+   elif not conflict and names:chosen_name=next(iter(names))
    for r in self.db.execute('SELECT * FROM unified_person_rejections WHERE person_a=? OR person_b=?',(source_id,source_id)).fetchall():
     self.db.execute('DELETE FROM unified_person_rejections WHERE person_a=? AND person_b=?',(r['person_a'],r['person_b']))
     a,b=sorted(target_id if p==source_id else p for p in (r['person_a'],r['person_b']))

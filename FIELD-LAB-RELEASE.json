@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "tag": "v0.1.0-alpha.22",
+  "tag": "v0.1.0-alpha.23",
   "update_entrypoint": "docs/UPDATE.md",
   "workflow_migrations": [
     {
@@ -10,12 +10,12 @@
       "scope": "Software, Desktop app refresh and private preservation receipts only; no cutover, primary initialization, OffShoot configuration or CCC task/filter/binding changes"
     },
     {
-      "id": "premiere-panel-0.1.11",
+      "id": "premiere-panel-0.1.12",
       "procedure": "docs/PREMIERE-UPDATE.md",
       "description": "Update the existing Field Lab panel and verify a fresh saved revision",
       "scope": "Existing panel deployments only. Preserve pairing, native edits and pending operations. No new pairing or duplicate cleanup."
     }
   ],
   "changelog": "CHANGELOG.md",
-  "release_notes": "docs/RELEASE-v0.1.0-alpha.22.md"
+  "release_notes": "docs/RELEASE-v0.1.0-alpha.23.md"
 }

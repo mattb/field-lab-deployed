@@ -5,6 +5,14 @@ from pathlib import Path
 from urllib.parse import unquote
 from .catalog_index import read_snapshot
 
+def _named(name, text):
+    return re.search(r'(?<!\w)'+re.escape(name)+r'(?!\w)', text, re.I)
+
+
+def _tokens(text):
+    return ' '.join(re.findall(r"\w+",text.casefold()))
+
+
 class FootageTools:
     def __init__(self,server,notify=lambda *_:None):
         self.server=server;self.notify=notify;self.pool={};self.shown=[];self.lock=threading.Lock();self.node=None;self.evidence_checks=0;self.inspected=set();self.required_face_groups=[];self.combined_search=None
@@ -44,13 +52,129 @@ class FootageTools:
         self.evidence_checks=getattr(self,'evidence_checks',0)+1
         return self.identity_state
     def configure_request(self,prompt):
-        state=self.server.metadata.state();named={}
-        for face in state['faces']:
-            if face.get('name') and not face.get('merged_into'):named.setdefault(face['name'].casefold(),[]).append(face['id'])
-        self.required_face_groups=[ids for name,ids in named.items() if re.search(r'(?<!\w)'+re.escape(name)+r'(?!\w)',prompt,re.I)]
+        # A name can refer to who spoke, what was said, or who was on screen.
+        # Preserve explicit constraints even if the agent chooses the wrong tool.
+        state=self.identity_state=self.server.metadata.state()
+        faces={};voices={}
+        for key,groups in [('faces',faces),('people',voices)]:
+            for entity in state.get(key,[]):
+                if entity.get('name') and not entity.get('merged_into'):
+                    groups.setdefault(entity['name'].casefold(),[]).append(entity['id'])
+        self.required_face_groups=[];self.excluded_faces=set();self.excluded_names=set()
+        self.speakers={};self.mentions=[];self.require_scene=False
+        quoted=re.compile(r'''(?<!\w)["“‘'](.+?)["”’'](?!\w)''')
+        available=faces.keys()|voices.keys()
+        self.quotes=[]
+        def unquote(match):
+            value=match.group(1)
+            if (value.casefold() in available
+                and not re.search(r'\b(?:says?|said|saying|quote|words?)\W*$',prompt[:match.start()],re.I)):
+                return value
+            self.quotes.append(value)
+            return ''
+        text=quoted.sub(unquote,prompt).casefold()
+        on_camera=re.search(r'\bon[ -](?:camera|screen)\b|\bvisible\b',text)
+        # Match the full saved label first ("Sam Patel" before "Sam").
+        labels='|'.join(map(re.escape,sorted(available,key=len,reverse=True)))
+        previous=None
+        for match in re.finditer(r'(?<!\w)(?:'+labels+r')(?!\w)',text) if labels else ():
+            name=match.group()
+            before,after=text[:match.start()].rstrip(),text[match.end():].lstrip()
+            partner=previous.group() if previous and text[previous.end():match.start()].strip()=='and' else None
+            previous=match
+            if re.search(r'\b(?:without|excluding|except|but not|and not)\s*$',before):
+                self.excluded_names.add(name)
+                self.excluded_faces.update(faces.get(name,[]))
+            elif re.search(r'\b(?:mention(?:s|ing|ed)?(?: of)?|(?:talk\w*|spoke|speak\w*|says?|said|saying) about|refers? to|says? the name)$',before) or re.match(r'(?:(?:is|was|being) )*mentioned\b',after):
+                self.mentions.append(name)
+            elif re.match(r"(?:(?:is|was|are|were|can|will|has) )?(?:says?|said|saying|speak\w*|spoke|talk\w*|discuss\w*|mention\w*|describ\w*|explain\w*|narrat\w*|ask\w*|tells?|told|['’]s voice)\b",after) or re.search(r'\b(?:hear|heard|voice of)$',before):
+                self.speakers[name]=set(voices.get(name,[]))
+                if partner and partner not in self.excluded_names:
+                    self.speakers[partner]=set(voices.get(partner,[]))
+            elif name in faces:
+                self.required_face_groups.append(faces[name])
+                if re.match(r'(?:(?:is|was) )?(?:in|at|on|inside|outside|near|beside|\w+ing)\b',after) and not re.match(r'in (?:the )?same (?:shot|frame)',after):
+                    self.require_scene=True
+        if on_camera or self.required_face_groups or self.excluded_names:
+            for name in self.speakers:
+                if faces.get(name) not in self.required_face_groups:
+                    self.required_face_groups.append(faces.get(name,[]))
+        self.speaker_ids=set().union(*self.speakers.values())
+        self.dialogue=bool(self.speakers or self.mentions or (self.quotes and re.search(r'\b(?:says?|said|saying|mentions?|quote|transcript)\b',text)))
+        self.turns={}
+        self.frame_dialogue=self.dialogue and bool(self.required_face_groups or self.excluded_names)
+        self.passages={}
+        if self.frame_dialogue:
+            for doc in getattr(self,'documents',[]):
+                if doc['kind']=='speech':
+                    self.passages.setdefault(doc['assetId'],[]).append(doc)
+        if self.speakers:
+            for turn in state.get('observations',[]):
+                self.turns.setdefault(turn['content_id'],[]).append(turn)
+
+    def _dialogue_rows(self,row):
+        """Split a search passage into turns before reranking. Never credit
+        an interviewer's question to the subject who answered it."""
+        if row['kind']!='speech':return
+        def contains_words(text):
+            return (all(_named(name,text) for name in self.mentions)
+                    and all(_named(_tokens(q),_tokens(text)) for q in self.quotes))
+        if not contains_words(row['text']):return
+        if not self.speakers:
+            yield row
+            return
+        def attributed(ids):
+            return ids and ids <= self.speaker_ids
+        asset=getattr(self,'assets',{}).get(row.get('assetId'),{})
+        transcript=asset.get('combined_transcript',asset.get('transcript',[]))
+        if isinstance(transcript,dict):transcript=transcript.get('sentences',[])
+        turns=self.turns.get(row.get('contentId'),[])
+        indices=row.get('sentence_indices',[])
+        if not turns or not indices:
+            if attributed(set(row.get('speakerIds',[]))):yield row
+            return
+        from .transcript_health import current_voices
+        turns=current_voices(asset,turns)
+        blocks=[[]]
+        for i in indices:
+            if i>=len(transcript):continue
+            line=transcript[i]
+            ids={t['person_id'] for t in turns if t['start']<line['end'] and t['end']>line['start']}
+            if attributed(ids):blocks[-1].append(i)
+            elif blocks[-1]:blocks.append([])
+        # Keep each candidate's own timing and sentence range for validation.
+        for block in blocks:
+            if not block:continue
+            text=' '.join(transcript[i]['text'] for i in block)
+            if contains_words(text):
+                yield dict(row,text=text,seconds=transcript[block[0]]['start'],end=transcript[block[-1]]['end'],
+                           sentence_indices=block,
+                           personNames=sorted({v['name'] for v in self.identity_state.get('people',[]) if v.get('name') and v['name'].casefold() in self.speakers}))
+
+    def _speech_at(self,row):
+        if row['kind'] not in ('visual','image'):return
+        at=row['seconds']
+        for doc in self.passages.get(row['assetId'],[]):
+            # A conversational pair can take turns. Check both voices in
+            # the surrounding passage, not simultaneously in one sentence.
+            if not all(group.intersection(doc.get('speakerIds',[])) for group in self.speakers.values()):continue
+            if doc['seconds']<=at<doc['end']:
+                for speech in self._dialogue_rows(doc):
+                    if speech['seconds']<=at<speech['end']:return speech
+
+    def _excluded(self,row):
+        excluded=getattr(self,'excluded_faces',set())
+        return excluded and (row['kind']=='face' or excluded.intersection(row.get('faceIds',[])))
+
     def search(self,query,mode='text',person_id=None,folder=None,limit=6):
         if not query.strip() or len(query)>500:raise ValueError('Use a short search query')
         if hasattr(self,'server'):self.refresh_identity()
+        dialogue=getattr(self,'dialogue',False) and mode=='text'
+        if dialogue:
+            # A person being mentioned needn't be present. A speaker filter
+            # should use voice evidence, even if a face ID was passed.
+            ids=self.speaker_ids
+            person_id=next(iter(ids)) if len(ids)==1 else None
         identity_filter='faceId' if person_id and person_id.startswith('face_') else 'personId'
         filters={k:v for k,v in {identity_filter:person_id,'folder':folder}.items() if v}
         self.notify('Searching '+mode,{'query':query,'filters':filters})
@@ -58,12 +182,23 @@ class FootageTools:
         packet=self.call(action='search',query=query,mode=mode,filters=filters,vector=vector)
         if mode=='text' and packet['rows']:
             rows=packet['rows'][:160];scores=[]
+            if dialogue:
+                from itertools import islice
+                rows=list(islice((part for r in rows for part in self._dialogue_rows(r)),160))
             for offset in range(0,len(rows),40):
                 scores.extend(self.infer('rerank',[r['text'] if r['kind']!='file' else r['title']+' '+r['path'] for r in rows[offset:offset+40]],query)['scores'])
             rows=[dict(r,rerankScore=score) for r,score in zip(rows,scores)]
-            packet=self.call(action='gate',rows=rows,lexical=packet['lexical'],query=query)
+            if dialogue:
+                # Keep the best speaker turn per passage under its original
+                # document ID. Names on files and tags are not spoken words.
+                best={}
+                for row in sorted(rows,key=lambda r:r['rerankScore'],reverse=True):
+                    best.setdefault(row['id'],row)
+                rows=list(best.values())
+            packet=self.call(action='gate',rows=rows,lexical=[] if dialogue else packet['lexical'],query=query)
         result=[];seen=set()
         for row in packet['rows']:
+            if self._excluded(row):continue
             key=(row['contentId'],round(row.get('seconds',0),2),row['kind'])
             if key in seen:continue
             seen.add(key);self.pool[row['id']]=row;result.append(self.compact(row))
@@ -84,7 +219,7 @@ class FootageTools:
         # Prefer full timed stills over crops and spread examples across clips.
         unique={}
         for row in rows:
-            if row['kind'] not in ('visual','face'):continue
+            if row['kind'] not in ('visual','face') or self._excluded(row):continue
             key=(row['contentId'],round(row.get('seconds',0),2))
             if key not in unique or row['kind']=='visual':unique[key]=row
         ordered=sorted(unique.values(),key=lambda r:(r['path'],r.get('seconds',0)))
@@ -106,6 +241,7 @@ class FootageTools:
         ids=[r['id'] for r in chosen];frames=self.frames(ids)
         return ToolReturn(return_value={**result,'candidate_only':True,'inspected_frames':frames.return_value['frames']},content=frames.content)
     def search_shots(self,people,visual_query=''):
+        people=[name for name in people if name.strip().casefold() not in getattr(self,'excluded_names',set())]
         if not people or len(people)>4:raise ValueError('Supply one to four operator-named people')
         # Co-occurrence is already enforced by facets; embedding "same frame"
         # as a scene would incorrectly reject perfectly good identity matches.
@@ -128,8 +264,12 @@ class FootageTools:
         else:rows=self.call(action='identity',filters=filters)['rows']
         unique={}
         for row in rows:
-            if row['kind'] not in ('visual','image'):continue
+            if row['kind'] not in ('visual','image') or self._excluded(row):continue
             if not all(set(g)&set(row.get('faceIds',[])) for g in groups):continue
+            if getattr(self,'frame_dialogue',False):
+                speech=self._speech_at(row)
+                if not speech:continue
+                row=dict(row,dialogue=self.compact(speech))
             unique.setdefault((row['contentId'],round(row.get('seconds',0),2)),row)
         chosen=list(unique.values())[:3]
         self.combined_search['candidate_count']=len(unique)
@@ -137,7 +277,7 @@ class FootageTools:
         self.notify('Searching people together',{'people':people,'query':visual_query,'candidates':len(unique)})
         result={'candidate_only':True,'people_required_in_same_sampled_frame':people,'visual_requirement':visual_query,'candidate_count':len(unique),
                 'setting_verified':False,'warning':'Identity intersection is checked. CLIP similarity and AI captions do not prove the setting. Inspect these images; publish only if all requested conditions are supported. Otherwise return not_verified with no result IDs.',
-                'candidates':[self.compact(r) for r in chosen]}
+                'candidates':[dict(self.compact(r),dialogue=r.get('dialogue')) for r in chosen]}
         if not chosen:return result
         from pydantic_ai import ToolReturn
         frames=self.frames([r['id'] for r in chosen])
@@ -207,16 +347,26 @@ class FootageTools:
         if not answer.result_ids:raise ValueError('A matched answer needs verified retrieved result IDs')
         groups=getattr(self,'required_face_groups',[])
         combined=getattr(self,'combined_search',None)
-        if len(groups)>1 and not combined:raise ValueError('Use search_shots with all requested people together before claiming a match')
+        if not getattr(self,'dialogue',False) and len(groups)>1 and not combined:raise ValueError('Use search_shots with all requested people together before claiming a match')
         evidence={e.result_id:e.visible_support.strip() for e in answer.visual_evidence}
         for key in answer.result_ids:
             row=self.pool.get(key)
             if not row:raise ValueError('Only retrieved results can be published')
+            if getattr(self,'frame_dialogue',False):
+                if not self._speech_at(row):
+                    raise ValueError('Use search_shots to inspect the people visible during the requested dialogue. Publish the frame ID.')
+            elif getattr(self,'dialogue',False):
+                speech=next(self._dialogue_rows(row),None)
+                if not speech:raise ValueError('Use a timed transcript with the requested speaker and words. A face or a mention alone cannot identify a speaker.')
+                self.pool[key]=speech
+                continue
+            if self._excluded(row) or (getattr(self,'excluded_names',None) and row['kind'] not in ('visual','image')):raise ValueError('Inspect a full frame without the excluded person.')
             if row['kind'] in ('visual','image','face') and key not in getattr(self,'inspected',set()):raise ValueError('Inspect the actual frame before publishing it')
             if groups and (row['kind'] not in ('visual','image','face') or not all(set(g)&set(row.get('faceIds',[])) for g in groups)):
                 raise ValueError('This frame does not contain all requested named face groups; separate appearances do not satisfy the request')
-            if combined and combined['scene'] and not evidence.get(key):raise ValueError('Supply concrete visible support for the requested setting, or return not_verified with no results')
-            if combined and combined['scene'] and row['kind']=='face':raise ValueError('A face crop cannot verify a setting; inspect the full scene frame')
+            scene=getattr(self,'require_scene',False) or (combined and combined['scene'])
+            if scene and not evidence.get(key):raise ValueError('Supply concrete visible support for the requested setting, or return not_verified with no results')
+            if scene and row['kind']=='face':raise ValueError('A face crop cannot verify a setting; inspect the full scene frame')
     def commit_answer(self,answer):
         self.validate_answer(answer);self.shown=[]
         if answer.result_ids:self.present(answer.result_ids)

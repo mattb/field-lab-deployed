@@ -3,9 +3,26 @@ import json
 from .features import features
 
 
+def _reviewed_evidence(store, modality):
+    # Regrouping permanently folds evidence clusters into each other. Keep
+    # operator decisions intact, including the option to separate samples.
+    return {row[0] for row in store.db.execute('''
+        SELECT evidence_id FROM unified_evidence WHERE modality=? AND person_id IN (
+            SELECT person_id FROM unified_evidence WHERE provenance IN
+                ('operator_reviewed','operator_detached','legacy_operator_link')
+            UNION SELECT person_id FROM unified_evidence JOIN unified_names USING(modality,evidence_id)
+            UNION SELECT person_id FROM unified_person_notes
+            UNION SELECT person_a FROM unified_person_rejections
+            UNION SELECT person_b FROM unified_person_rejections
+            UNION SELECT id FROM unified_people WHERE name_conflict=1
+        )
+    ''',(modality,))}
+
+
 def _regroup_voices(store):
     counts={'face_merges':0,'voice_merges':0,'conflicts_skipped':0}
     if not features()['automatic_voice_grouping']:return counts
+    reviewed=_reviewed_evidence(store,'voice')
     while True:
         names={e['id']:e.get('name') for e in store.people() if not e['merged_into']}
         profiles=[dict(r,vector=json.loads(r['centroid'])) for r in store.db.execute('SELECT * FROM profiles') if r['person_id'] in names]
@@ -20,7 +37,8 @@ def _regroup_voices(store):
             if choices and choices[0][0]>=.82 and (len(choices)==1 or choices[0][0]-choices[1][0]>=.08):proposals.append((choices[0][0],a['person_id'],choices[0][1]))
         changed=False
         for value,a,b in sorted(proposals,reverse=True):
-            if names.get(a) and not names.get(b):a,b=b,a
+            if names[a]:a,b=b,a
+            if names[a] or a in reviewed or (b in reviewed and not names[b]):continue
             try:
                 store.merge_people(a,b,f'Automatic voice grouping; cosine {value:.4f}; generic threshold 0.82; distinct-identity margin 0.08')
                 counts['voice_merges']+=1;changed=True;break
@@ -36,8 +54,11 @@ def _regroup_faces(store):
     if not all(-1<=v<=1 for v in (threshold,floor,named_threshold)) or not 0<=margin<=2:raise ValueError('Invalid face grouping policy')
     counts={'face_merges':0,'voice_merges':0,'conflicts_skipped':0}
     if not settings['automatic_face_grouping']:return counts
+    reviewed=_reviewed_evidence(store,'face')
     while True:
-        names={e['id']:e.get('name') for e in store.faces() if not e['merged_into']}
+        faces=[e for e in store.faces() if not e['merged_into']]
+        names={e['id']:e.get('name') for e in faces}
+        owners={e['id']:e.get('unified_person_id') or e['id'] for e in faces}
         namespaces={}
         for row in store.db.execute('SELECT * FROM face_profiles'):
             if row['face_id'] in names:namespaces.setdefault((row['model_revision'],row['dimension']),[]).append(dict(row,vector=json.loads(row['centroid'])))
@@ -53,14 +74,15 @@ def _regroup_faces(store):
                 if key not in support:
                     support[key]=not (names[a] and names[b] and names[a]!=names[b]) and not store.faces_marked_different(a,b) and not store.face_groups_contradict(a,b) and not (a in links and b in links and links[a]!=links[b]) and complete_link(members.get(a,[]),members.get(b,[]),floor)
                 return support[key]
-            # Named anchors are distinct identities; fragments of one confirmed
-            # name must not create an artificial runner-up competitor.
+            # Several profiles can belong to one reviewed person. Two
+            # different people called Sam must still compete for a new face.
             for a in ids:
+                if names[a] or a in reviewed:continue
                 anchors={}
                 for b in ids:
-                    if a==b or not names[b] or names[a] and names[a]!=names[b]:continue
-                    value=score(a,b);label=names[b]
-                    if label not in anchors or value>anchors[label][0]:anchors[label]=(value,b)
+                    if not names[b]:continue
+                    value=score(a,b);owner=owners[b]
+                    if owner not in anchors or value>anchors[owner][0]:anchors[owner]=(value,b)
                 ranked=sorted(anchors.values(),reverse=True)
                 if ranked and ranked[0][0]>=named_threshold and (len(ranked)==1 or ranked[0][0]-ranked[1][0]>=margin) and compatible(a,ranked[0][1]):
                     proposals.append((ranked[0][0],a,ranked[0][1],'named_anchor'))
@@ -73,15 +95,19 @@ def _regroup_faces(store):
                 best=max(score(a,b) for b in ids if b!=a)
                 near[a].update(b for b in ids if b!=a and score(a,b)>=best-margin)
             for (a,b),value in scores.items():
-                if value<threshold or b not in near[a] or a not in near[b]:continue
+                # Only anonymous groups may use the lower component threshold.
+                if names[a] or names[b] or value<threshold or b not in near[a] or a not in near[b]:continue
                 component=near[a]|near[b]
                 if all(compatible(x,y) for x,y in combinations(component,2)):
                     proposals.append((value,a,b,'supported_component'))
         changed=False
         for value,a,b,basis in sorted(proposals,reverse=True):
-            if names.get(a) and not names.get(b):a,b=b,a
+            # New fragments can still join a reviewed named anchor. Never
+            # collapse two reviewed groups or absorb a reviewed source.
+            if a in reviewed or (b in reviewed and not names[b]):continue
             try:
-                store.merge_faces(a,b,f'Automatic face grouping; policy {POLICY_ID}; basis {basis}; cosine {value:.4f}; centroid threshold {threshold}; complete-link member floor {floor}; distinct-identity margin {margin}')
+                applied_threshold=named_threshold if basis=='named_anchor' else threshold
+                store.merge_faces(a,b,f'Automatic face grouping; policy {POLICY_ID}; basis {basis}; cosine {value:.4f}; centroid threshold {applied_threshold}; complete-link member floor {floor}; distinct-identity margin {margin}')
                 counts['face_merges']+=1;changed=True;break
             except ValueError:counts['conflicts_skipped']+=1
         if not changed:return counts

@@ -8,7 +8,7 @@ Use the copy/paste [first-install prompt](prompts/FIRST-INSTALL.md) or [field-up
 
 ## Commands used by the prompts
 
-Run these from the reviewed source checkout. All paths containing spaces must stay quoted. The shell entry point downloads a checksum-pinned Python first, so an existing development Python or virtualenv is not required.
+Run these from the reviewed source checkout. All paths containing spaces must stay quoted. Installation and update preparation use a checksum-pinned Python. Once installed, `start`, `stop`, `status`, `doctor` and `reconcile` use the active release’s Python, even offline with an empty download cache.
 
 ```sh
 bash deploy/bootstrap.sh status

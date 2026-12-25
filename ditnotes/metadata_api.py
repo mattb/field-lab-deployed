@@ -20,8 +20,12 @@ class MetadataAPI:
    import sqlite3
    from contextlib import closing
    with closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as conn, conn:
-    migrated=conn.execute("SELECT 1 FROM meta WHERE key='unified_people_version'").fetchone()
-   if not migrated:
+    # On the first card SQLite exposes the file before the project ID.
+    # Let store(catalog) initialize it with the real ID before migrating.
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone():return
+    keys={r[0] for r in conn.execute("SELECT key FROM meta WHERE key IN ('project_id','unified_people_version')")}
+    if 'project_id' not in keys:return
+   if 'unified_people_version' not in keys:
     from deploy.people import migrate
     migrate(self.server.project)
    self.people_migration_ready=True
@@ -64,11 +68,23 @@ class MetadataAPI:
   with self.store() as s:
    s.db.execute('BEGIN')
    key=s.resolve_content(content_id)
-   event=s.db.execute('''SELECT id,created_at FROM metadata_copies WHERE undone IS NULL
-      AND (source=? OR source IN (SELECT asset_id FROM clip_bindings WHERE sha=?))
-      ORDER BY created_at DESC LIMIT 1''',(key,key)).fetchone()
+   # A single-clip paste belongs to the receiving clip too. Offer bulk
+   # undo only on the source, so editing a target cannot undo its siblings.
+   event=s.db.execute("""WITH ids(id) AS (
+        SELECT ? UNION SELECT asset_id FROM clip_bindings WHERE sha=?
+      )
+      SELECT id,created_at,json_array_length(changes) AS count,
+        json_extract(changes,'$[0].content') AS target
+      FROM metadata_copies WHERE undone IS NULL
+        AND (source IN ids OR (json_array_length(changes)=1
+             AND json_extract(changes,'$[0].content') IN ids))
+      ORDER BY rowid DESC LIMIT 1""",(key,key)).fetchone()
+   latest=None
+   if event:
+    latest=dict(event)
+    latest['target']=s.resolve_content(event['target']) if event['count']==1 else None
    return {'annotations':s.annotations(key),'links':s.links(key,status='suggested'),
-           'last_copy':dict(event) if event else None,'content_id':key,
+           'last_copy':latest,'content_id':key,
            'edit_revision':s.edit_revision,'indexed_edit_revision':s.indexed_edit_revision,
            'index_error':self.error}
  def _edit_clips(self,path,v):
@@ -234,7 +250,7 @@ class MetadataAPI:
    self.changed.set();return result
   if path=='/api/asset-tags':self._known_asset(v.get('content_id'))
   with self.store() as s:
-   if path=='/api/asset-tags':result=s.set_asset_tags(v['content_id'],v.get('tags'),v.get('base_revision'))
+   if path=='/api/asset-tags':result=s.set_asset_tags(v['content_id'],v.get('tags'),v.get('base_revision'),base_content_id=v.get('base_content_id'),base_tags=v.get('base_tags'))
    elif path=='/api/name':s.name_person(v['person_id'],v.get('name') or None);result={'saved':True}
    elif path=='/api/face/name':s.name_face(v['face_id'],v.get('name') or None);result={'saved':True}
    elif path=='/api/face/link':s.link_face_voice(v['face_id'],v['person_id'],v.get('reason') or 'Operator verified face and voice');result={'saved':True}

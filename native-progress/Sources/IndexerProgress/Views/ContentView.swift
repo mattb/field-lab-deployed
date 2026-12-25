@@ -48,7 +48,9 @@ struct ContentView: View {
                         Text("Elapsed \(Int(elapsed)/60)m \(Int(elapsed)%60)s").monospacedDigit().foregroundStyle(.secondary)
                     }
                 }
-                if client.status?.lastError != nil {
+                if let action = client.status?.cardAction {
+                    Text(action).textSelection(.enabled)
+                } else if client.status?.lastError != nil {
                     Text("Check OffShoot for any unfinished or unverified transfers. If all transfers are verified, restart the AI Indexer using Field Lab Stop AI, then Field Lab AI Progress.").foregroundStyle(.secondary)
                 }
             }

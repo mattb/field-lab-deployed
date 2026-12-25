@@ -1235,7 +1235,7 @@ test('first save survives interruption and a fresh panel with a recovered projec
  await assert.rejects(f.adapter.apply(f.e,stage=>{
   if(stage==='metadata'){
    assert.equal(f.project.saved,1);
-   assert.ok(f.clips.every(c=>!c.metadata));
+   assert.ok(f.clips.every(c=>JSON.parse(c.metadata).FieldLabAssetId&&!c.markers.length));
    throw Error('interrupted');
   }
  }),/interrupted/);
@@ -1301,8 +1301,99 @@ test('switching projects before annotations pauses at the import save',async()=>
   if(stage==='metadata')f.setCurrent({path:'elsewhere'});
  }),{code:'PROJECT_CHANGED'});
  assert.equal(f.project.saved,1);
- assert.equal(f.clips[0].metadata,'');
+ assert.equal(JSON.parse(f.clips[0].metadata).FieldLabAssetId,'a');
+ assert.equal(f.clips[0].markers.length,0);
  f.setCurrent(f.project);
  assert.equal((await f.adapter.apply(f.e)).status,'saved');
  assert.equal(f.clips.length,1);
+});
+
+test('a moved and renamed master survives interruption after the first import save',async()=>{
+ for(const [count,inside] of [[2,false],[1,false],[1,true]]){
+  const f=shoot(count),root=await f.project.getRootItem();
+  await assert.rejects(f.adapter.apply(f.e,stage=>{
+   if(stage==='metadata')throw Error('lost panel');
+  }),/lost panel/);
+  const card=f.all.find(i=>i.name==='card'),moved=card.items.pop();
+  const destination=inside?f.all.find(i=>i.name==='Field Lab'):root;
+  destination.items.push(moved);
+  moved.name='Editor pick';
+  moved.metadata=JSON.stringify({...JSON.parse(moved.metadata),editor:'Private label'});
+  const result=await nativeAdapter(f.ppro,{XMPMeta}).apply(f.e);
+  assert.equal(result.status,'saved');
+  assert.equal(result.readback.assets.length,count);
+  assert.equal(f.clips.length,count);
+  assert.ok(destination.items.includes(moved));
+  assert.equal(moved.name,'Editor pick');
+  assert.equal(JSON.parse(moved.metadata).editor,'Private label');
+  assert.equal(JSON.parse(moved.metadata).FieldLabAssetId,f.e.assets[count-1].asset_id);
+ }
+});
+
+test('an editor deletion survives disconnected snapshots and a panel restart',async()=>{
+ const f=shoot(2),[a,b]=f.e.assets;
+ let base=(await f.adapter.apply(f.e)).readback;
+ const card=f.all.find(i=>i.name==='card');
+ const removed=card.items.pop();
+ async function sync(assets){
+  const result=await nativeAdapter(f.ppro,{XMPMeta}).apply({...f.e,assets,base_readback:base,
+   operation_id:'pass-'+ ++f.e.revision,offline_assets:assets.includes(b)?[]:[{asset_id:b.asset_id,reason:'offline'}]});
+  assert.equal(result.status,'saved');
+  base=JSON.parse(JSON.stringify(result.readback));
+ }
+ await sync([a,b]);
+ assert.equal(base.skipped_assets[0].reason,'missing');
+ await sync([a]);
+ await sync([a]);
+ await sync([a,b]);
+ assert.equal(card.items.length,1);
+ assert.deepEqual(base.skipped_assets,[{asset_id:b.asset_id,reason:'missing'}]);
+ card.items.push(removed);
+ await sync([a,b]);
+ assert.equal(base.assets.length,2);
+ assert.equal(card.items.length,2);
+ assert.equal(base.skipped_assets,undefined);
+});
+
+test('the first successful import is still allowed after a rejected recording went offline',async()=>{
+ const f=shoot(2),[a,b]=f.e.assets,importer=f.project.importFiles;
+ f.project.importFiles=(paths,...rest)=>importer(paths.filter(path=>path!==b.path),...rest);
+ const initial=await f.adapter.apply(f.e);
+ assert.deepEqual(initial.readback.skipped_assets,[{asset_id:b.asset_id,reason:'import'}]);
+ f.project.importFiles=importer;
+ const away=await f.adapter.apply({...f.e,assets:[a],base_readback:initial.readback});
+ const result=await nativeAdapter(f.ppro,{XMPMeta}).apply({...f.e,base_readback:away.readback});
+ assert.equal(result.readback.assets.length,2);
+ assert.equal(f.clips.length,2);
+});
+
+test('an independently imported editor master keeps its metadata, markers and transcript',async()=>{
+ for(const situation of ['before discovery','after deletion','inside Media after deletion']){
+  const f=fixture(),root=await f.project.getRootItem();
+  const b={...f.e.assets[0],asset_id:'b',path:'/test/media/b.mp4',name:'b.mp4'};
+  const removed=situation!=='before discovery';
+  if(removed)f.e.assets.push(b);
+  async function sync(){
+   const result=await f.adapter.apply(f.e);
+   f.e.base_readback=result.readback;
+   f.e.operation_id+='n';
+   f.e.revision++;
+  }
+  await sync();
+  const media=f.all.find(i=>i.name==='Media');
+  if(removed){media.items.pop();await sync();}
+  else f.e.assets.push(b);
+  const destination=situation.startsWith('inside')?media:root;
+  await f.project.importFiles([b.path],false,destination);
+  const editor=destination.items.at(-1);
+  editor.name='Editor independent cut';
+  editor.metadata=JSON.stringify({editor:'my own clip'});
+  await sync();
+  assert.equal(editor.name,'Editor independent cut');
+  assert.deepEqual(JSON.parse(editor.metadata),{editor:'my own clip'});
+  assert.equal(editor.markers.length,0);
+  assert.equal(editor.transcript,'');
+  if(removed)assert.deepEqual(f.e.base_readback.skipped_assets,[{asset_id:'b',reason:'missing'}]);
+  else assert.equal(f.e.base_readback.assets.length,2);
+ }
 });

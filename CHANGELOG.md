@@ -2,6 +2,27 @@
 
 Read the entries after the installed version through the selected target before updating. Version boundaries below were checked against Git commits, remote tag targets and published GitHub release metadata; dates for published releases use America/Los_Angeles. A withdrawn draft is not an install target. Detailed historical documents may describe development evidence rather than recipient-machine acceptance.
 
+## v0.1.0-alpha.23 — 2026-12-25
+
+[Release notes](docs/RELEASE-v0.1.0-alpha.23.md) · [Changes since alpha.22](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.22...v0.1.0-alpha.23)
+
+From alpha.22 or earlier, update existing panels to 0.1.12 and reload the Library. Preserve pairing and pending work. Read intervening entries for earlier baselines. Tested on Premiere 25.6.6 and Chrome with disposable projects. Recipient installation and the next field save remain to be checked.
+
+- New dedicated CCC tasks mirror included folders so deleted copies disappear from the active backup on its next run. Excluded folders stay protected. Existing tasks keep their settings unless the operator requests a change. This is a setup procedure change only. Confirm actual behavior with CCC Preview and a disposable restore test on the recipient Mac. Software rollback does not restore removed files.
+
+- The Library header shows unique video time and time including duplicates, down to seconds. Removing extra copies reduces the inclusive total. Both use existing catalog data across the shoot, including known offline durations. Reload the Library after updating. No reindex, new models or schema changes are needed.
+
+- Desktop Backup follows the current primary's CCC task after a drive switch. Refresh the managed Desktop apps as part of the update. An unfinished switch leaves the old and new tasks alone.
+- The Library and AI Progress identify incomplete transfers even while another card is indexing. Available verified clips can proceed. Field Lab recognizes tracked moves and duplicate cleanup. Older transfers without file lists still rely on dedicated card folders.
+- Undo identifies the most recent applicable notes and tags copy after you leave and return. Rapid tag changes survive switching clips and verification of a new copy.
+- Premiere sync follows moved and renamed Field Lab clips after an interrupted import. Clips you removed stay out when their files come back. Previously discarded edit history cannot be reconstructed.
+- People keeps naming and separation decisions across ingests. Combining another group leaves a disputed name open until you choose one.
+- Chat distinguishes speakers, people seen on camera and people mentioned in dialogue. Search groups repeated copies before choosing the top results in the live and static Library.
+- DJI 360 clips can use a matching camera preview from another copy on the same drive, including after cleanup. No OSV conversion or generated proxy. Late microphones contribute new speech to the combined transcript without repeating existing lines when timing is unchanged.
+- Status, diagnosis, starting, stopping and reconciliation can use an active installation offline even if the download cache was cleared.
+
+These changes reuse existing media and analysis. No new model downloads or shoot-wide reindex are required. Refresh existing static exports to pick up viewer changes. Rolling back the software does not undo saved editorial changes.
+
 ## v0.1.0-alpha.22 — 2026-12-24
 
 [Release notes](docs/RELEASE-v0.1.0-alpha.22.md) · [Changes since alpha.21](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.21...v0.1.0-alpha.22)

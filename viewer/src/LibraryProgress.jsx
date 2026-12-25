@@ -52,11 +52,15 @@ export function IngestProgress({status, assets}) {
       'Open Field Lab AI Progress to review the next step.' : 'Connect the ingest drive. Field Lab will resume automatically.'}</div>;
   }
   if (phase==='waiting_for_project') return <div role="status">Finishing another Library update. Indexing will resume automatically.</div>;
+  const cards = status.needs_verification || [];
+  const checkCards = cards.length > 1 ? <details>
+    <summary>Check {cards.length} transfers in OffShoot</summary>
+    {cards.map(card=><div key={card}>{card}</div>)}
+  </details> : cards.length === 1 && <span>Check {cards[0]} in OffShoot.</span>;
   if (!status.pending && !status.active && ['idle','complete','failed',undefined].includes(stage)) {
-    if(status.errors || status.library_failed || status.needs_verification?.length) return <div role="status">
-      {status.errors>0 && <>{status.errors} ingests need attention. </>}
-      {status.needs_verification?.length>0 && <>{status.needs_verification.length} folders need verification. </>}
-      Open Field Lab AI Progress to review.
+    if(checkCards) return <div className="ingest-status" role="status">{checkCards}</div>;
+    if(status.errors || status.library_failed) return <div role="status">
+      Open Field Lab AI Progress to review unfinished work.
     </div>;
     return null;
   }
@@ -73,5 +77,6 @@ export function IngestProgress({status, assets}) {
       {eta_seconds>0 && <> · about {Math.ceil(eta_seconds/60)} min left in this check</>}</>}
     {status.pending>0 && <> · {status.pending} unfinished ingests</>}
     {status.library_failed>0 && <> · {status.library_failed} need review</>}
+    {checkCards && <>{cards.length===1 && " · "}{checkCards}</>}
   </div>;
 }

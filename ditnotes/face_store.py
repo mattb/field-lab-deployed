@@ -113,9 +113,15 @@ class FaceStoreMixin:
                     if row['name']:named_ids.add(row['face_id'])
                     if row['face_id'] not in excluded:candidates.append({'face_id':row['face_id'],'cosine':sum(a*b for a,b in zip(vector,json.loads(row['centroid'])))})
                 candidates.sort(key=lambda x:(-x['cosine'],x['face_id']))
-            if default_threshold and candidates and candidates[0]['face_id'] in named_ids:
-                match_threshold=float(settings['face_named_match_threshold'])
-                if not -1<=match_threshold<=1:raise ValueError('Invalid named face matching threshold')
+            if default_threshold and candidates:
+                # Only the winning profile needs a name lookup. Once enrolled,
+                # People owns the label, including deliberate removal of a name.
+                best=candidates[0]['face_id']
+                person=self.unified_identity('face',best)
+                named=(person['name'] or person['name_conflict']) if person else best in named_ids
+                if named:
+                    match_threshold=float(settings['face_named_match_threshold'])
+                    if not -1<=match_threshold<=1:raise ValueError('Invalid named face matching threshold')
             strong=bool(candidates and candidates[0]['cosine']>=match_threshold and (len(candidates)<2 or candidates[0]['cosine']-candidates[1]['cosine']>=margin))
             # A centroid can drift through a chain of individually close faces.
             # Keep every clean stored observation as a cross-member safety bound.

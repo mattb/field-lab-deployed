@@ -41,7 +41,7 @@ Write records with a private temporary file, flush/fsync, atomic replacement and
 
 ## 4. Configure and accept CCC
 
-Follow [rotation operations](BACKUP-ROTATION.md) and the backup skill. Use supported CCC UI, including conventional folder checkboxes or documented filter rules. Keep tasks manually scheduled initially. Confirm the original project root, destination UUID/capacity, no destination deletions and postflight re-verification. Stop metadata writers/prevent edits during a direct file-level CCC backup of live project databases. Define metadata inclusion for all disks explicitly.
+Follow [rotation operations](BACKUP-ROTATION.md) and the backup skill. Use supported CCC UI, including conventional folder checkboxes or documented filter rules. Keep tasks manually scheduled initially. Confirm the original project root, destination UUID/capacity, the [mirror policy for new dedicated tasks](BACKUP-ROTATION.md#mirror-new-dedicated-backups) and postflight re-verification. Preserve existing deletion policies unless separately authorized. Stop metadata writers/prevent edits during a direct file-level CCC backup of live project databases. Define metadata inclusion for all disks explicitly.
 
 Read back settings, Preview actual membership, and use disposable own-media files for copy/verification/restore acceptance. A generated proposal, imported configuration or task exit is not verification. If app-control tools or permissions are unavailable, report the exact UI step remaining; do not bypass that limitation. This setup cannot be certified by merely installing code.
 

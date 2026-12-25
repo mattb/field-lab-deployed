@@ -76,6 +76,31 @@ class BackupShortcut(unittest.TestCase):
             stdout,stderr=process.communicate(timeout=30);self.assertEqual(process.returncode,0,stderr)
         record=json.loads((self.home/'shared/runtime/backup-shortcut/ownership.json').read_text())
         self.assertIn(str((self.desktop/'Backup.app').resolve()),record['desktops'][str(self.desktop/'Backup.app')])
+    @unittest.skipUnless(Path('/usr/bin/osacompile').exists(),'macOS app compiler')
+    def test_registered_desktop_action_delegates_once_with_null_cutover(self):
+        # Exercise the built Desktop applet. Replace both outgoing commands
+        # with local fixtures so a regression can never start real CCC.
+        from unittest.mock import patch
+        root=shortcut.private_dir(self.home)
+        (root/'current.plist').write_bytes(plistlib.dumps(dict(
+            task_uuid=TASK,task_name='Backup',mode='start',primary_id='a'*32)))
+        (self.home/'shared/shoot.json').write_text('{"pending_cutover":null}')
+        runner=self.home/'run'
+        runner.write_text('#!/bin/sh\necho "$@" >> "$(dirname "$0")/requests"\n')
+        runner.chmod(0o700)
+        script=shortcut.script
+        def isolated(path):
+            source=script(path)
+            return '\n'.join('return "completed"' if line.strip().startswith('display notification')
+                else 'error errorMessage' if line.strip().startswith('display alert')
+                else line for line in source.splitlines())
+        with patch.object(shortcut,'CCC',self.base/'No real CCC'),patch.object(shortcut,'script',isolated):
+            app=Path(shortcut.install(self.home,self.desktop)['shortcut']).resolve()
+        result=subprocess.run(['/usr/bin/osascript',str(app/'Contents/Resources/Scripts/main.scpt')],
+                              capture_output=True,text=True,timeout=20)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual((self.home/'requests').read_text().splitlines(),['backup-current'])
+
     def test_corrupt_generation_is_refused(self):
         def compile_fake(src,dest,*args):
             dest.mkdir();(dest/'fixture').write_text('compiled')

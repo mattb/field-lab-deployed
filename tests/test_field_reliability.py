@@ -145,3 +145,181 @@ class FieldReliability(unittest.TestCase):
         self.assertEqual(catalog['catalog_revision'],vectors['catalog_revision'])
         self.assertEqual([d['id'] for d in catalog['search_projection']['documents']],['a','b:file','c:file'])
         self.assertEqual(vectors['vectors'],[dict(document_id='a')])
+
+
+class CardReceipts(unittest.TestCase):
+    """Use actual receipts, the durable service queue and Library inventory."""
+    def setUp(self):
+        import tempfile, threading
+        from pathlib import Path
+        from unittest.mock import Mock, patch
+        import ingest_service as service
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.project = self.home/'Ingests'
+        self.card = self.project/'20261211'/'A001'
+        self.card.mkdir(parents=True)
+        self.logs = self.home/'Library/Application Support/OffShoot/Transfer Logs'
+        self.logs.mkdir(parents=True)
+        self.c = dict(ingest_root=str(self.project), volume_mount=str(self.home), volume_uuid='synthetic',
+                      queue_db=str(self.home/'queue.sqlite3'))
+        self.ctl = service.Controller(self.c, Mock(), threading.Event())
+        self.ctl.snapshot = Mock()
+        for p in [patch.object(service,'ROOT',self.home),patch.object(Path,'home',return_value=self.home),
+                  patch('ditnotes.ingest_events.mounted_ingest_drive',return_value=self.home.stat().st_dev),
+                  patch('ditnotes.sqlite_safety.require_safe_sqlite')]:
+            p.start()
+            self.addCleanup(p.stop)
+        self.service = service
+        with service.connect(self.c):pass
+
+    def transfer(self, files, *, status='success', label='a', time='10:00', card=None):
+        card=card or self.card
+        rows=[dict(status='verified',destination=dict(path=str(card/name))) for name in files]
+        data=dict(version='1.1',systemInfo='OffShoot 26.3',status=status,verificationMode='source_destination',
+                  destination=dict(path=str(card)),source=dict(paths=['/test-camera/DCIM']),
+                  started='2026-12-11T'+time+':00',transferGroupId=label,clips=[dict(assets=rows)])
+        (self.logs/(label+'.json')).write_text(json.dumps(data))
+
+    def state(self):
+        with self.service.connect(self.c) as db:
+            return [row['state'] for row in db.execute('SELECT state FROM jobs ORDER BY enqueued_at')]
+
+    def paths(self):
+        return json.loads((self.project/'_DIT_NOTES/state.json').read_text())['paths']
+
+    def test_failed_card_arriving_after_startup_and_successful_retry(self):
+        self.card.rmdir()
+        self.ctl.reconcile()
+        self.ctl.publish('ready')
+        self.card.mkdir()
+        (self.card/'partial.mov').write_bytes(b'incomplete')
+        self.transfer(['partial.mov'],status='failed')
+        self.ctl.recover_receipts()
+        self.assertEqual(self.state(),[])
+        self.assertEqual(self.ctl.status()['needs_verification'],['20261211/A001'])
+        self.transfer(['partial.mov'],label='retry',time='10:45')
+        self.ctl.recover_receipts()
+        self.assertEqual(self.ctl.status()['needs_verification'],[])
+        self.assertEqual(self.state(),['pending'])
+
+    def test_missing_first_recording_is_not_complete_and_cannot_authorize_another_file(self):
+        a=self.card/'A.mov'
+        a.write_bytes(b'first')
+        self.transfer(['A.mov'])
+        self.ctl.reconcile()
+        self.assertEqual(self.state(),['pending'])
+        a.rename(self.home/'moved-away.mov')
+        self.ctl.reconcile()
+        self.assertEqual(self.state(),['error'])
+        self.assertEqual(self.ctl.status()['needs_verification'],['20261211/A001'])
+        (self.card/'B.mov').write_bytes(b'new')
+        self.ctl.reconcile()
+        self.assertEqual(self.paths(),{})
+        self.assertEqual(self.state(),['error'])
+        (self.home/'moved-away.mov').rename(a)
+        self.ctl.reconcile()
+        self.assertEqual(self.state(),['pending'])
+        self.assertEqual(list(self.paths()),['20261211/A001/A.mov'])
+
+    def test_renaming_a_recording_preserves_identity_and_completed_removal_stays_removed(self):
+        a=self.card/'A.mov'
+        a.write_bytes(b'first')
+        self.transfer(['A.mov'])
+        self.ctl.reconcile()
+        asset=next(iter(self.paths().values()))['asset_id']
+        b=a.rename(self.card/'Editorial.mov')
+        self.ctl.reconcile()
+        self.assertEqual(self.ctl.status()['needs_verification'],[])
+        self.assertEqual(self.paths()['20261211/A001/Editorial.mov']['asset_id'],asset)
+        with self.service.connect(self.c) as db:db.execute("UPDATE jobs SET state='done', finished_at=42")
+        b.unlink()
+        self.ctl.reconcile()
+        self.assertEqual(self.state(),['done'])
+        self.assertEqual(self.ctl.status()['needs_verification'],[])
+        self.assertEqual(self.paths(),{})
+
+    def test_partial_card_with_completion_hook_and_log_processes_only_verified_media(self):
+        from ditnotes.offshoot_receipts import receipt_event
+        from ditnotes.library import process
+        from tests.test_controller_contention import Engine
+        from unittest.mock import patch
+        for name in ['A.mov','B.mov']:
+            (self.card/name).write_bytes(name.encode())
+        self.transfer(['A.mov', 'C.mov'])
+        event=receipt_event(json.loads((self.logs/'a.json').read_text()))
+        del event['receipt_files']
+        self.service.enqueue(event,self.c)
+        self.ctl.reconcile()
+        self.assertEqual(self.state(),['pending'])
+        row,_ = self.ctl.claim_pending()
+        engine=Engine()
+        with patch('ditnotes.library.probe_evidence',return_value=None):
+            result=process(self.card,self.project,engine=engine,receipt_files=self.service.receipt_files(json.loads(row['payload']),row))
+        self.assertEqual(result['incomplete_scopes'],[str(self.card)])
+        self.assertEqual(engine.calls,1)
+        self.assertEqual(list(self.paths()),['20261211/A001/A.mov'])
+
+    def test_no_card_at_first_receipt_scan_then_it_returns(self):
+        self.card.rmdir()
+        self.transfer(['A.mov'])
+        self.ctl.reconcile()
+        self.assertEqual(self.ctl.status()['needs_verification'],['20261211/A001'])
+        self.card.mkdir()
+        (self.card/'A.mov').write_bytes(b'clip')
+        self.ctl.reconcile()
+        self.assertEqual(self.ctl.status()['needs_verification'],[])
+        self.assertEqual(self.state(),['pending'])
+
+    def test_whole_pending_card_missing_while_another_arrives(self):
+        self.transfer(['A.mov'])
+        self.ctl.recover_receipts()
+        self.card.rmdir()
+        second=self.card.parent/'B001'
+        second.mkdir()
+        (second/'B.mov').write_bytes(b'second')
+        self.transfer(['B.mov'],card=second,label='b')
+        self.ctl.reconcile()
+        self.assertEqual(self.state(),['error','pending'])
+        self.assertEqual(self.ctl.status()['needs_verification'],['20261211/A001'])
+        self.assertEqual(list(self.paths()),['20261211/B001/B.mov'])
+
+    def test_cleanup_on_a_pending_card_is_not_a_failed_transfer(self):
+        from tests.test_duplicates import DuplicateSafety,dup,reconcile
+        copies=DuplicateSafety()
+        copies.setUp()
+        self.addCleanup(copies.doCleanups)
+        self.assertEqual(dup.change(copies.project,copies.deletion()),1)
+        result=reconcile(copies.project,receipt_files={copies.src.parent.parent:({copies.src},True)})
+        self.assertEqual(result['incomplete_scopes'],[])
+        self.assertTrue(copies.keep.is_file())
+
+    def test_seen_portable_receipt_backfills_legacy_pending_job(self):
+        (self.card/'A.mov').write_bytes(b'first')
+        self.transfer(['A.mov','B.mov'])
+        self.ctl.recover_receipts()
+        self.ctl.recover_receipts()
+        (self.logs/'a.json').unlink()
+        with self.service.connect(self.c) as db:
+            db.execute("UPDATE jobs SET payload=json_remove(payload,'$.event.receipt_files')")
+        self.ctl.reconcile()
+        self.assertEqual(self.ctl.status()['needs_verification'],['20261211/A001'])
+        self.assertEqual(self.state(),['pending'])
+
+    def test_hashed_but_failed_recording_disappears(self):
+        from tests.test_controller_contention import Engine
+        from unittest.mock import patch
+        from ditnotes.library import process
+        clip=self.card/'A.mov'
+        clip.write_bytes(b'broken clip')
+        self.transfer(['A.mov'])
+        self.ctl.reconcile()
+        with patch('ditnotes.library.probe_evidence',return_value=None),patch.object(Engine,'analyze',side_effect=ValueError('decode failed')):
+            result=process(self.card,self.project,engine=Engine())
+        self.assertEqual(result['counts']['failed'],1)
+        self.assertTrue(next(iter(self.paths().values()))['sha256'])
+        clip.unlink()
+        self.ctl.reconcile()
+        self.assertEqual(self.ctl.status()['needs_verification'],['20261211/A001'])
+        self.assertEqual(self.state(),['error'])

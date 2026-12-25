@@ -77,13 +77,38 @@ def _same_line(tokens, seen, timed):
     return False
 
 
-def _collate(video, sources, docs, *, native_words=False):
+def _cached_rows(video, previous_links):
+    # Local sync already clipped timed words to this take. The offline cache
+    # has whole WAV sentences, which cannot reproduce those cuts. Reuse the
+    # per-source lines, including silence, only on unchanged camera intervals.
+    if not previous_links or 'synced_transcript' not in video:
+        return {}
+    rows = {video['id']: []}
+    for link in video['synced_audio']:
+        key = link['asset_id']
+        old = previous_links.get(key)
+        if old and all(old[k] == link[k] for k in ('offset_seconds', 'start', 'end')):
+            rows[key] = []
+    for line in video['synced_transcript']:
+        if line['sourceId'] in rows:
+            rows[line['sourceId']].append(line)
+    return rows
+
+
+def _collate(video, sources, docs, *, native_words=False, previous_links=None):
+    cached = _cached_rows(video, previous_links)
     duration = video['duration']
     mics = sorted(video['synced_audio'], key=lambda link: (
         sources.get(link['asset_id'], {}).get('name', '').casefold(), link['asset_id']))
     links = [*mics, dict(asset_id=video['id'], start=0,
              end=duration, offset_seconds=0, channel_label='Camera')]
     raw, combined, segments, speakers = [], [], [], {}
+    # A new mic must not undo bleed removal based on word timings we no
+    # longer have. Index all prior tracks first for comparison with new lines.
+    reuse = bool(cached and previous_links.keys() <= cached.keys() and 'combined_transcript' in video)
+    if reuse:
+        links.sort(key=lambda link: link['asset_id'] not in cached)
+        combined = [r for r in video['combined_transcript'] if r['sourceId'] in cached]
     seen = {}
     language = None
     for link in links:
@@ -92,9 +117,13 @@ def _collate(video, sources, docs, *, native_words=False):
             continue
         doc = docs.get(key)
         own = []
-        for row, segment in _rows(sources[key], doc, link['offset_seconds'],
-                                  max(0, link['start']), min(duration, link['end']),
-                                  link.get('channel_label') or sources[key].get('name') or 'Microphone'):
+        label = link.get('channel_label') or sources[key].get('name') or 'Microphone'
+        if key in cached and not doc:
+            lines = ((dict(line, source=label), None) for line in cached[key])
+        else:
+            lines = _rows(sources[key], doc, link['offset_seconds'],
+                          max(0, link['start']), min(duration, link['end']), label)
+        for row, segment in lines:
             raw.append(row)
             # Collapse bleed only when the full line matches earlier tracks.
             # Word onsets account for different sentence splits across mics.
@@ -107,7 +136,7 @@ def _collate(video, sources, docs, *, native_words=False):
                 words = re.findall(r'\w+', row['text'].casefold()) or ['']
                 tokens = [(word, None if i else round(row['start'] * 10)) for i,word in enumerate(words)]
             own.extend(tokens)
-            if _same_line(tokens, seen, bool(segment)):
+            if (reuse and key in cached) or _same_line(tokens, seen, bool(segment)):
                 continue
             combined.append(row)
             if segment and native_words:
@@ -139,7 +168,7 @@ def _sentences(rows):
     return sorted(result, key=lambda r: r['start'])
 
 
-def add_combined_transcripts(assets, notes=None, changed=None):
+def add_combined_transcripts(assets, notes=None, changed=None, *, previous_links=None):
     sources = {a['id']: a for a in assets}
     docs = {}
     for video in assets:
@@ -168,7 +197,7 @@ def add_combined_transcripts(assets, notes=None, changed=None):
                 except (ValueError, KeyError, TypeError, OSError):
                     # An unavailable sealed result must not block the Library.
                     pass
-        raw, combined, _ = _collate(video, sources, docs)
+        raw, combined, _ = _collate(video, sources, docs, previous_links=previous_links)
         video.update(synced_transcript=raw, combined_transcript=combined, combined_revision=revision)
 
 

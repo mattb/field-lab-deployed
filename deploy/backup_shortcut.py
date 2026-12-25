@@ -78,7 +78,8 @@ def bind(home,task_uuid,mode,runner=subprocess.run,*,primary_id=None,set_label=N
 
 def script(root):
     pointer=str(Path(root)/'current.plist');cli=str(CCC/'Contents/MacOS/ccc')
-    # Read the binding once into memory; a later rotation affects the next click.
+    # The registered runner owns cutover, current task and disk checks. The
+    # legacy shortcut uses its direct CCC binding only without a registry.
     return '''use framework "Foundation"
 use scripting additions
 try
@@ -86,29 +87,33 @@ try
     set binding to current application's NSDictionary's dictionaryWithContentsOfFile:pointerPath
     if binding is missing value then error "No current backup task is configured. Use the Field Lab backup skill to select it."
     set registryPath to REGISTRY
-    set registryState to do shell script "if [ -f " & quoted form of registryPath & " ]; then /usr/bin/plutil -extract pending_cutover json -o - " & quoted form of registryPath & "; else printf null; fi"
-    if registryState is not "null" then error "Primary cutover is pending. Reconcile it before starting a backup."
-    set taskID to (binding's objectForKey:"task_uuid") as text
-    set taskName to (binding's objectForKey:"task_name") as text
-    set actionMode to (binding's objectForKey:"mode") as text
-    set validTask to do shell script CLI & " --uuids | /usr/bin/awk -F ': ' -v wanted=" & quoted form of taskID & " 'toupper($1)==wanted {print $1}'"
-    if validTask is not taskID then error "The current CCC backup task is missing. No backup was started."
     set hasRegistry to (current application's NSFileManager's defaultManager()'s fileExistsAtPath:registryPath) as boolean
     if hasRegistry then
-        set primaryID to binding's objectForKey:"primary_id"
-        if primaryID is missing value then error "Backup needs a primary-specific task binding. Run the cutover/backup skill."
         do shell script RUNNER & " backup-current"
         display notification "CCC finished. Review its result before releasing source cards." with title "Backup"
-    else if actionMode is "start" then
+    else
+        set taskID to (binding's objectForKey:"task_uuid") as text
+        if (binding's objectForKey:"mode") as text is not "start" then error "Check the current task in Carbon Copy Cloner before starting Backup."
+        set validTask to do shell script CLI & " --uuids | /usr/bin/awk -F ': ' -v wanted=" & quoted form of taskID & " 'toupper($1)==wanted {print $1}'"
+        if validTask is not taskID then error "Open Carbon Copy Cloner and check that the current backup task is available."
         do shell script CLI & " --no-running-tasks"
         do shell script "/usr/bin/open -a '/Applications/Carbon Copy Cloner.app'"
         do shell script CLI & " --start=" & quoted form of taskID & " --watch"
         display notification "CCC finished. Review its result before releasing source cards." with title "Backup"
-    else
-        error "Unknown Backup action. No backup was started."
     end if
 on error errorMessage number errorNumber
-    display alert "Backup" message errorMessage as critical buttons {"OK"} default button "OK"
+    if errorMessage contains "cutover pending" then
+        set guidance to "Finish switching ingest drives before starting Backup."
+    else if errorMessage contains "Prior backup outcome" then
+        set guidance to "The last backup was interrupted. Open CCC Task History and ask the Field Lab backup skill to check that run before starting another."
+    else if errorMessage contains "Backup pointer" or errorMessage contains "configuration review" then
+        set guidance to "Ask the Field Lab backup skill to match the current task to your ingest drive."
+    else if errorMessage contains "No current backup task" then
+        set guidance to "Choose a current backup task with the Field Lab backup skill first."
+    else
+        set guidance to "Check that both drives are connected, then open Carbon Copy Cloner and check Task History before trying again."
+    end if
+    display alert "Check Backup" message guidance buttons {"OK"} default button "OK"
 end try
 '''.replace('POINTER',json.dumps(pointer)).replace('REGISTRY',json.dumps(str(Path(root).parents[1]/'shoot.json'))).replace('RUNNER',json.dumps("'"+str(Path(root).parents[2]/'run').replace("'","'\\''")+"'")).replace('CLI',json.dumps("'"+cli.replace("'","'\\''")+"'"))
 

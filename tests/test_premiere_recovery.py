@@ -325,6 +325,31 @@ class IdentityRecovery(unittest.TestCase):
         self.assertEqual(self.bridge.queue_snapshot()['revision'], 1)
         self.assertEqual(self.bridge.queue_snapshot(retry_skipped=True)['revision'], 2)
 
+    def test_offline_master_history_survives_large_receipt_and_restart(self):
+        self.add_second_clip()
+        self.bridge.acknowledge(saved(self.snapshot('First import')))
+        removed = saved(self.snapshot('After editorial removal'))
+        self.assertEqual(removed['readback']['assets'].pop()['asset_id'], 'second')
+        removed['readback']['skipped_assets'] = [dict(asset_id='second', reason='missing')]
+        self.bridge.acknowledge(removed)
+
+        second = self.project / 'second.mp4'
+        away = second.rename(self.project / 'away.mp4')
+        offline = self.snapshot('Drive away')
+        self.assertEqual([a['asset_id'] for a in offline['assets']], ['asset-1'])
+        self.assertEqual(offline['base_readback']['skipped_assets'][0]['reason'], 'missing')
+        receipt = saved(offline)
+        receipt['readback']['assets'][0]['large'] = 'x' * 270000
+        receipt['readback']['absent_assets'] = ['second']
+        self.bridge.acknowledge(receipt)
+
+        away.rename(second)
+        self.bridge = PremiereBridge(self.project)
+        reconnect = self.snapshot('Reconnected')
+        self.assertEqual(len(reconnect['assets']), 2)
+        self.assertNotIn('large', reconnect['base_readback']['assets'][0])
+        self.assertEqual(reconnect['base_readback']['absent_assets'], ['second'])
+
     def test_missing_source_only_defers_that_source(self):
         self.add_second_clip()
         (self.project / 'clip.mp4').unlink()

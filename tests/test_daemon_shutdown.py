@@ -81,7 +81,7 @@ class Shutdown(unittest.TestCase):
             def shutdown(self):pass
             def server_close(self):server_closed.set()
         class Controller:
-            def __init__(self,*args):pass
+            def __init__(self,*args):self.audio_recheck=threading.Event()
             def status(self):return {}
             def preview_loop(inner,config):release_worker.wait(10)
             def loop(inner):

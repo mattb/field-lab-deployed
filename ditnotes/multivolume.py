@@ -152,7 +152,7 @@ def _shoot_speech(cameras, documents):
                        available=camera['available'], kind='speech', source='ai_transcript',
                        seconds=passage['start'], end=passage['end'], text=text, embed=True,
                        sentence_indices=passage['sentence_indices'], image=camera.get('poster_url'))
-            source = previous.get((passage['stream'],text))
+            source = previous.get((key,text)) or previous.get((passage['stream'],text))
             if source:
                 doc['vector_source'] = source
             kept.append(doc)
@@ -662,7 +662,8 @@ class MultiVolumeLibrary:
                 if pending is not None:continue
                 links.sort(key=lambda l:(l['start'],l['channel_label'],l['asset_id']))
                 if links != old[camera['id']]:
-                    add_combined_transcripts([camera, *(by_id[l['asset_id']] for l in links)])
+                    add_combined_transcripts([camera, *(by_id[l['asset_id']] for l in links)],
+                                             previous_links=previous)
                     camera['shoot_speech'] = True
                     changed[camera['id']] = camera
             if changed:

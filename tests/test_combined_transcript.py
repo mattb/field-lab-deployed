@@ -73,6 +73,40 @@ class CombinedTranscript(unittest.TestCase):
         self.assertTrue(first['combined_transcript'][0]['partial'])
         self.assertEqual(second['combined_transcript'],[])
 
+    def test_late_mic_keeps_word_based_bleed_decisions_in_cached_shoot(self):
+        mic = dict(id='tx1', name='TX1.wav', duration=10,
+                   transcript_json=document('Mic', [('Here,', 1, 1), ('there.', 3, 1)]))
+        camera = document('Camera', [('Here.', 1.08, 1), ('There.', 3.08, 1)])
+        camera['segments'].append(dict(camera['segments'][0], words=[camera['segments'][0]['words'].pop()]))
+        previous = {'tx1':dict(asset_id='tx1',offset_seconds=0,start=0,end=10)}
+        video = dict(id='v',duration=10,synced_audio=list(previous.values()),transcript_json=camera)
+        add_combined_transcripts([video,mic])
+        before = copy.deepcopy(video['combined_transcript'])
+        self.assertEqual([r['text'] for r in before], ['Here, there.'])
+        self.assertEqual(len(video['synced_transcript']),3)
+        del video['transcript_json'],mic['transcript_json']
+        video['synced_audio'].append(dict(previous['tx1'],asset_id='annex'))
+        late = dict(id='annex',name='TX0.wav',duration=10,transcript=[])
+        add_combined_transcripts([video,mic,late],previous_links=previous)
+        self.assertEqual(video['combined_transcript'],before)
+        self.assertEqual(len(video['synced_transcript']),3)
+        late['transcript'] = [dict(start=1.08,end=2,text='Here.'),dict(start=6,end=7,text='New line.')]
+        add_combined_transcripts([video,mic,late],previous_links=previous)
+        self.assertEqual([r['text'] for r in video['combined_transcript']], ['Here, there.', 'New line.'])
+        self.assertEqual(len(video['synced_transcript']),5)
+
+    def test_shoot_refresh_never_reuses_removed_or_retimed_mics(self):
+        first = dict(id='first',transcript=[dict(start=1,end=2,text='Retimed.')])
+        second = dict(id='second',transcript=[dict(start=2,end=3,text='Unlinked.')])
+        previous = {key:dict(asset_id=key,start=0,end=5,offset_seconds=0)
+                    for key in ('first','second')}
+        video = dict(id='v',duration=5,synced_audio=list(previous.values()))
+        add_combined_transcripts([video,first,second])
+        video['synced_audio'] = [dict(previous['first'],offset_seconds=1,start=1,manual=True)]
+        add_combined_transcripts([video,first,second],previous_links=previous)
+        for key in ('combined_transcript','synced_transcript'):
+            self.assertEqual([(r['start'],r['text']) for r in video[key]],[(2,'Retimed.')])
+
     def test_cached_sentence_split_and_shared_prefix(self):
         mic = dict(id='m',transcript=[dict(start=0,end=1,text='One test.'),
                                      dict(start=1,end=2,text='Second line.')])

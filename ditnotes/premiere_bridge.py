@@ -109,7 +109,7 @@ def _baseline(row):
     if readback and len(row['receipt']) > 256 * 1024:
         # A skipped master is not evidence of identity, but neither is it
         # a new import. Preserve this distinction after compacting a large save.
-        return {key: readback[key] for key in ('native_project_guid', 'skipped_assets', 'skipped_aliases', 'imported_assets', 'skipped_bins')
+        return {key: readback[key] for key in ('native_project_guid', 'skipped_assets', 'skipped_aliases', 'imported_assets', 'absent_assets', 'skipped_bins')
                 if key in readback} | {'assets': [dict(asset_id=a['asset_id'], path=a['path'])
                                                  for a in readback['assets']]}
     return readback
@@ -133,7 +133,7 @@ def _latest_baseline(db, saved):
                 ORDER BY revision DESC LIMIT 1""").fetchone())
             if not baseline:
                 return None
-        for key in ('skipped_assets', 'skipped_aliases', 'skipped_bins'):
+        for key in ('skipped_assets', 'skipped_aliases', 'skipped_bins', 'absent_assets'):
             baseline[key] = current.get(key, [])
         if current.get('imported_assets'):
             baseline['imported_assets'] = current['imported_assets']

@@ -103,7 +103,7 @@ class OsmoTests(unittest.TestCase):
         self.assertEqual(result['counts']['reused'],1)
         engine.analyze.assert_called_once()
 
-    def test_original_and_proxy_routes(self):
+    def preview_client(self):
         with patch('ditnotes.server.SearchBackend',Backend),patch('ditnotes.metadata_api.MetadataAPI._loop',return_value=None):
             server=create_server(self.project,0,Path.cwd())
         thread=threading.Thread(target=server.serve_forever,daemon=True)
@@ -118,6 +118,10 @@ class OsmoTests(unittest.TestCase):
                 return r.status,r.read(),r.getheader('Content-Type')
             finally:
                 c.close()
+        return get
+
+    def test_original_and_proxy_routes(self):
+        get = self.preview_client()
         self.assertEqual(get(self.url)[:2],(206,b'orig'))
         self.assertEqual(get(self.url+'?osmo=proxy'),(206,b'prox','video/mp4'))
         self.assertEqual(get(self.url.replace('.oSv','.LRF'))[0],404)
@@ -164,3 +168,98 @@ class OsmoTests(unittest.TestCase):
             request = json.loads((worker.bridge.exchange/'request.json').read_text())
             self.assertEqual([a['name'] for a in request['assets']], ['B.MP4'])
             self.assertEqual(old.read_bytes(), b'legacy')
+
+
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'ffmpeg needed to generate a camera companion')
+    def test_only_available_lrf_follows_recording_through_cleanup_and_restart(self):
+        from ditnotes import duplicates
+        from tests.test_duplicates_concurrent import selection
+        original = self.clip.read_bytes()
+        self.proxy.unlink()
+        later = self.project/'20261220'/'other card'/self.clip.name
+        later.parent.mkdir(parents=True)
+        later.write_bytes(original)
+        companion = later.with_suffix('.lrf')
+        subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','color=green:s=192x96:d=2',
+                        '-c:v','mpeg4','-f','mp4',str(companion)],check=True)
+        preview = companion.read_bytes()
+        def analyze(media,folder):
+            self.assertTrue(media.samefile(companion))
+            duration = library.probe_duration(media)
+            self.assertAlmostEqual(duration, 2, delta=.05)
+            (folder/'result.json').write_text(json.dumps(dict(
+                status='complete',duration=duration,probe=dict(streams=[dict(codec_type='video')]))))
+        engine=unittest.mock.Mock(spec=['analyze'])
+        engine.analyze.side_effect=analyze
+        for path in (self.clip, later):
+            result=library.process(path,self.project,engine=engine)
+            self.assertFalse(result['failures'])
+        get=self.preview_client()
+        url=self.url+'?osmo=proxy'
+        self.assertEqual(get(url),(206,preview[:4],'video/mp4'))
+        first=json.loads(Path(result['catalog']).read_text())['assets'][0]
+        self.assertEqual((first['status'],first['duration']),('ready',2))
+        view=duplicates.review(self.project)
+        duplicate=view['groups'][0]['copies'][1]
+        self.assertEqual(duplicate['path'],later.relative_to(self.project).as_posix())
+        self.assertEqual(duplicates.change(self.project,selection(view,duplicate['asset'])),1)
+        self.assertFalse(later.exists())
+        self.assertEqual(self.clip.read_bytes(),original)
+        self.assertEqual(companion.read_bytes(),preview)
+        self.assertFalse(self.proxy.exists())
+        self.assertEqual(get(url),(206,preview[:4],'video/mp4'))
+        # A new analysis recipe can still use the surviving companion.
+        result=library.process(self.clip,self.project,engine=engine,options={'model':'other'})
+        self.assertEqual(result['counts']['processed'],1,result)
+        self.assertEqual(engine.analyze.call_count,2)
+        library.reconcile(self.project)
+        self.assertEqual(self.preview_client()(url),(206,preview[:4],'video/mp4'))
+        later.write_bytes(b'different recording')
+        self.assertEqual(get(url)[0],404)
+        self.proxy.write_bytes(b'primary')
+        self.assertEqual(get(url)[:2],(206,b'prim'))
+
+    def test_matching_filename_is_not_enough_to_borrow_a_companion(self):
+        self.proxy.unlink()
+        other=self.project/'another'/self.clip.name
+        other.parent.mkdir()
+        other.write_bytes(b'different recording')
+        other.with_suffix('.LRF').write_bytes(b'other preview')
+        records={p.relative_to(self.project).as_posix():{'sha256':library._sha(p),'stat':library._stat(p)}
+                 for p in [self.clip,other]}
+        key=self.clip.relative_to(self.project).as_posix()
+        self.assertIsNone(osmo.inventory_source(self.project,key,records))
+        other.write_bytes(self.clip.read_bytes())
+        records[other.relative_to(self.project).as_posix()].update(sha256=library._sha(other),stat=library._stat(other))
+        self.assertEqual(osmo.inventory_source(self.project,key,records),other.with_suffix('.LRF'))
+        sidecar=other.with_suffix('.LRF')
+        sidecar.unlink()
+        sidecar.symlink_to(self.clip)
+        self.assertIsNone(osmo.inventory_source(self.project,key,records))
+
+
+    def test_replaced_copy_cannot_lend_its_new_lrf_before_reconciliation(self):
+        self.proxy.unlink()
+        other=self.project/'20261220'/'another'/self.clip.name
+        other.parent.mkdir(parents=True)
+        other.write_bytes(self.clip.read_bytes())
+        sidecar=other.with_suffix('.LRF')
+        sidecar.write_bytes(b'good preview')
+        engine=unittest.mock.Mock(spec=['analyze'])
+        def analyze(media,folder):
+            (folder/'result.json').write_text(json.dumps(dict(
+                status='complete',duration=2,probe=dict(streams=[dict(codec_type='video')]))))
+        engine.analyze.side_effect=analyze
+        for path in (self.clip,other):
+            self.assertFalse(library.process(path,self.project,engine=engine)['failures'])
+        get=self.preview_client()
+        url=self.url+'?osmo=proxy'
+        self.assertEqual(get(url)[:2],(206,b'good'))
+        replacement=other.with_suffix('.tmp')
+        replacement.write_bytes(b'new clip')  # Same name and size, different recording.
+        replacement.replace(other)
+        sidecar.write_bytes(b'wrong preview')
+        with patch('ditnotes.library._sha',side_effect=AssertionError('no rehash')):
+            self.assertEqual(get(url)[0],404)
+            records=json.loads((self.project/'_DIT_NOTES/state.json').read_text())['paths']
+            self.assertIsNone(osmo.inventory_source(self.project,self.clip.relative_to(self.project).as_posix(),records))

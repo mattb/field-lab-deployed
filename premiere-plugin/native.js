@@ -1,5 +1,5 @@
 'use strict';
-const BUILD_ID='native-c100dfef223a';
+const BUILD_ID='native-4d40f7fe2165';
 // Deterministic native adapter. Source descriptions and transcripts are data.
 const NS='http://ns.adobe.com/premierePrivateProjectMetaData/1.0/';
 // Custom schema fields use their exact registered name; Column.* is for built-ins.
@@ -497,23 +497,25 @@ function nativeAdapter(ppro,xmp,ownershipStore){
   const root=await project.getRootItem(),claimKey=e.native_project_path+'|'+identity.observed,claim=claims.get(claimKey);
   if(claim&&claim!==e.project_id)throw Error('This native project is paired to a different Field Lab project');
   const oldManaged=(await root.getItems()).find(i=>i.name==='Field Lab');
+  const tree=await resolveTree(root,e,checkpoint);
   // A fresh pairing must prove ownership. For an established pairing the
   // path and GUID (or full recovery scan) already identify the project.
   if(oldManaged&&!claim&&identity.decision==='first'){
    const folder=castFolder(oldManaged);
-   const recovered=folder&&await rootOwnership(folder,e.project_id,checkpoint,new Set(e.assets.map(a=>a.path)));
-   if(!folder||recovered===false||(!recovered&&(await folder.getItems()).length))
+   const recovered=folder&&await rootOwnership(folder,e.project_id,checkpoint,new Set(tree.media?e.assets.map(a=>a.path):[]));
+   if(!folder||recovered===false||(!recovered&&!tree.external.length&&(await folder.getItems()).length))
     throw Error('Existing Field Lab bin is unclaimed. Review it before pairing');
   }
-  await checkpoint(true);
-  const tree=await resolveTree(root,e,checkpoint);
   await checkpoint(true);
   claims.set(claimKey,e.project_id);
  const managed=tree.managed||await ensureBin(project,root,'Field Lab');
  const media=tree.media||await ensureBin(project,managed,'Media');
  const mapped=new Map(),unmarked=new Map(),blocked=new Map(),held=new Map();
  const prior=new Set((e.base_readback?.assets||[]).map(a=>a.asset_id));
- const skipped=new Set((e.base_readback?.skipped_assets||[]).filter(a=>a.reason!=='import').map(a=>a.asset_id));
+ const skipped=new Map((e.base_readback?.skipped_assets||[]).filter(a=>a.reason!=='import').map(a=>[a.asset_id,a.reason]));
+ // Carry editor choices across snapshots that omit temporarily unavailable
+ // media. A failed first import must still get its first chance to succeed.
+ for(const id of e.base_readback?.absent_assets||[])skipped.set(id,'missing');
  const conflicts=[],newMasters=new Set(),folders=new Map(),imports=new Map();
  function hold(asset,reason,edits=[]){
   held.set(asset.asset_id,{asset_id:asset.asset_id,reason});
@@ -607,7 +609,7 @@ function nativeAdapter(ppro,xmp,ownershipStore){
    // Existing names and bin locations are the editor's choices.
    continue;
   }
-  if(prior.has(id)||asset.alias||(skipped.has(id)&&!unmarked.has(asset.path))){hold(asset,'missing');continue;}
+  if(prior.has(id)||asset.alias||skipped.get(id)==='missing'||(skipped.has(id)&&!unmarked.has(asset.path))){hold(asset,'missing');continue;}
   if(claimed.has(asset.path)||unmarked.get(asset.path)===null){hold(asset,'ambiguous');continue;}
   claimed.add(asset.path);
   const pending=unmarked.get(asset.path);
@@ -630,6 +632,8 @@ function nativeAdapter(ppro,xmp,ownershipStore){
  }
  // Save new media once before annotations or sequences can interrupt delivery.
  // A partial batch can already have imported some files. Retry only absent paths.
+ let schemaReady=true;
+ try{await ensureSchema();}catch{schemaReady=false;}
  let completed=expanded.length;
  for(const group of imports.values())completed-=group.length;
  for(const [destination,assets] of imports){
@@ -645,7 +649,7 @@ function nativeAdapter(ppro,xmp,ownershipStore){
     let meta;
     try{meta=await metadata(clip);}catch{found.set(path,null);continue;}
     if(meta.read('FieldLabProjectId')||meta.read('FieldLabAssetId')||meta.read('FieldLabManifest'))continue;
-    found.set(path,found.has(path)?null:clip);
+    found.set(path,found.has(path)?null:{clip,doc:meta.doc});
    }
   }
   async function bringIn(paths){
@@ -665,11 +669,25 @@ function nativeAdapter(ppro,xmp,ownershipStore){
    for(const path of retry)if(!found.has(path))await bringIn([path]);
    await collect();
   }
-  for(const asset of assets){
-   const clip=found.get(asset.path);
-   if(!clip){hold(asset,found.has(asset.path)?'ambiguous':'import');continue;}
-   mapped.set(asset.asset_id,{clip});
-   newMasters.add(asset.asset_id);
+  // Record ownership with the first save. This lets an editor move the
+  // imported master before annotations arrive. A path in another bin
+  // could equally refer to an editor's independent import.
+  const manifest=JSON.stringify({fields:{},markers:[],operation_id:e.operation_id});
+  for(let i=0;i<assets.length;i+=BATCH){
+   await checkpoint(true);
+   const owners=[];
+   for(const asset of assets.slice(i,i+BATCH)){
+    const imported=found.get(asset.path);
+    if(!imported){hold(asset,found.has(asset.path)?'ambiguous':'import');continue;}
+    const {clip,doc}=imported;
+    mapped.set(asset.asset_id,{clip});
+    newMasters.add(asset.asset_id);
+    if(schemaReady)owners.push(metaAction(clip,doc,{FieldLabProjectId:e.project_id,
+     FieldLabAssetId:asset.asset_id,FieldLabManifest:manifest}));
+   }
+   // If the host refuses metadata, still save the media. The annotation
+   // pass retries the fields for each imported clip independently.
+   try{transact(project,owners,'Field Lab: identify imports');}catch{await checkpoint(true);}
   }
  }
  let importsSaved=false;
@@ -678,8 +696,6 @@ function nativeAdapter(ppro,xmp,ownershipStore){
   importsSaved=await project.save();
  }
  await checkpoint(true);
- let schemaReady=true;
- try{await ensureSchema();}catch{schemaReady=false;}
  // Import keepers before changing links, so a redirected master cannot be
  // mistaken for a just-imported keeper in the same folder.
  for(const [id,{keeper}] of redirects){
@@ -692,6 +708,9 @@ function nativeAdapter(ppro,xmp,ownershipStore){
  const manual=await reconnect(e,mapped,redirects,checkpoint,expanded,hold);
  const report={assets:[],bins:[],capabilities:{native_transcript:!!ppro.Transcript?.importFromJSON,smart_bins:typeof managed.createSmartBinAction==='function'},native_project_guid:identity.observed};
  if(importsSaved)report.imported_assets=[...newMasters];
+ const absent=new Set([...prior,...skipped.keys()]);
+ for(const asset of e.assets)absent.delete(asset.asset_id);
+ if(absent.size)report.absent_assets=[...absent];
  if(manual.size)report.manual_links=[...manual].map(([asset_id,keeper_id])=>({asset_id,keeper_id}));
  for(const [index,asset] of expanded.entries()){
   if(index%BATCH===0){

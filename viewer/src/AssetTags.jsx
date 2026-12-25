@@ -1,5 +1,5 @@
 import React,{useEffect,useId,useMemo,useRef,useState} from 'react';
-import {registerTags,formatTags,parseTags,sameTags,savedDraft,tagKey,readTagDraft,writeTagDraft,restoreTagDraft,tagDraftKey} from './asset-tags.js';
+import {registerTags,tagNames,mergeTagChanges,trackTagSave,waitForTagSaves,formatTags,parseTags,sameTags,savedDraft,tagKey,readTagDraft,writeTagDraft,restoreTagDraft,tagDraftKey} from './asset-tags.js';
 
 import {apiPath} from './multivolume.js';
 
@@ -13,34 +13,43 @@ export function AssetTags({contentId,assetId,aliases=[],projectId,onChanged,apiB
  const query=useRef(''),[queryText,setQueryText]=useState('');
  const input=useRef(null),alive=useRef(true),textRef=useRef(''),savedRef=useRef([]),revision=useRef(0);
  const savingRef=useRef(false),resave=useRef(false),blocked=useRef(false),loadRequest=useRef(null);
- const project=useRef(projectId||null);
+ const project=useRef(projectId||null),savedId=useRef(contentId);
  const draftKey=()=>project.current?tagDraftKey(project.current,contentId):null;
  const id=useId();
  const options=values=>parseTags(formatTags(values)).map(label=>({value:tagKey(label),label}));
  const selected=useMemo(()=>options(parseTags(text)),[text]);
  const suggestions=useMemo(()=>options(vocabulary).filter(tag=>!selected.some(item=>item.value===tag.value)),[vocabulary,selected]);
  const dirty=loaded&&!sameTags(parseTags([text,queryText].join(', ')),saved);
- function remember(value){const draft=[value,query.current].filter(Boolean).join(', ');writeTagDraft(draftKey(),sameTags(parseTags(draft),savedRef.current)?null:{value:draft,revision:revision.current});}
+ function remember(value,acknowledged=false){
+  const draft=[value,query.current].filter(Boolean).join(', ');
+  // Reversing an edit can equal the old value while the first write is in flight.
+  const clean=(acknowledged||!savingRef.current)&&sameTags(parseTags(draft),savedRef.current);
+  writeTagDraft(draftKey(),clean?null:{value:draft,revision:revision.current,base:tagNames(savedRef.current)});
+ }
  function update(value){textRef.current=value;setText(value);setStatus('');remember(value);}
  async function load(replace=true,discardDraft=false){
   loadRequest.current?.abort();const controller=new AbortController();loadRequest.current=controller;
   if(replace){setLoading(true);setError('');}
   try{
+   if(replace)await waitForTagSaves(project.current,[contentId,assetId,...aliases]);
+   if(controller.signal.aborted)return;
    const response=await fetch(apiPath(apiBase,'/api/asset-tags?content_id='+encodeURIComponent(contentId)),{cache:'no-store',signal:AbortSignal.any([controller.signal,AbortSignal.timeout(15000)])});
    const data=await response.json();if(!response.ok)throw Error(data.error||'Could not load tags');
    if(!alive.current||controller.signal.aborted)return;
    setVocabulary(data.vocabulary||[]);if(data.project_id)project.current=apiBase?projectId:data.project_id;
    if(replace){
-    savedRef.current=data.tags||[];setSaved(savedRef.current);revision.current=data.revision;
+    savedId.current=data.content_id||contentId;savedRef.current=data.tags||[];setSaved(savedRef.current);revision.current=data.revision;
     const earlyKeys=[...new Set([assetId,...aliases])].filter(id=>id&&id!==contentId)
       .map(id=>tagDraftKey(project.current,id)).filter(k=>readTagDraft(k));
     const currentDraft=readTagDraft(draftKey());
     const drafts=earlyKeys.map(k=>readTagDraft(k));
     let draft=discardDraft?null:currentDraft;
     if(!discardDraft&&drafts.length){
-     // Multiple edits may predate the content hash. Never drop saved tags on a merge.
-     const values=[...savedRef.current.map(t=>t.name||t),draft?.value,...drafts.map(d=>d.value)];
-     draft={value:formatTags(parseTags(values.filter(Boolean).join(', '))),revision:revision.current};
+     let values=savedRef.current;
+     for(const edit of [...drafts,draft].filter(Boolean)){
+      values=mergeTagChanges(edit.base||[],parseTags(edit.value),values);
+     }
+     draft={value:formatTags(values),revision:revision.current,base:tagNames(savedRef.current)};
      writeTagDraft(draftKey(),draft);
     }
     const restored=restoreTagDraft(draft,savedRef.current,revision.current);
@@ -65,8 +74,9 @@ export function AssetTags({contentId,assetId,aliases=[],projectId,onChanged,apiB
   if(flight.current){resave.current=true;return flight.current;}
   flight.current=commit().finally(()=>{
    flight.current=null;
-   if(resave.current&&!blocked.current&&alive.current){resave.current=false;return save();}
+   if(resave.current&&!blocked.current){resave.current=false;return save();}
   });
+  trackTagSave(draftKey(),flight.current);
   return flight.current;
  }
  async function commit(){
@@ -77,28 +87,23 @@ export function AssetTags({contentId,assetId,aliases=[],projectId,onChanged,apiB
   if(sameTags(tags,savedRef.current))return;
   savingRef.current=true;setSaving(true);setError('');setStatus('Saving…');
   try{
-   const response=await fetch(apiPath(apiBase,'/api/asset-tags'),{method:'POST',signal:AbortSignal.timeout(45000),headers:{'Content-Type':'application/json'},body:JSON.stringify({content_id:contentId,tags,base_revision:revision.current})});
+   const response=await fetch(apiPath(apiBase,'/api/asset-tags'),{method:'POST',signal:AbortSignal.timeout(45000),headers:{'Content-Type':'application/json'},body:JSON.stringify({content_id:contentId,tags,base_revision:revision.current,base_content_id:savedId.current,base_tags:tagNames(savedRef.current)})});
    const data=await response.json();
    if(!response.ok){
     if(response.status===409){blocked.current=true;if(alive.current)setConflict(true);}
     throw Error(response.status===409?'Tags changed elsewhere. Your entry is kept; load the saved tags to review them.':data.error||'Could not save tags');
    }
-   savedRef.current=data.tags||[];revision.current=data.revision;
+   savedId.current=data.content_id||contentId;savedRef.current=data.tags||[];revision.current=data.revision;
    for(const other of [assetId,...aliases]){
     if(!other||other===contentId)continue;
     const key=tagDraftKey(project.current,other),old=readTagDraft(key);
     if(old&&parseTags(old.value).every(name=>tags.some(t=>tagKey(t)===tagKey(name))))writeTagDraft(key,null);
    }
-   if(!alive.current){
-    const pending=readTagDraft(draftKey());
-    if(pending){
-     const restored=restoreTagDraft(pending,savedRef.current,revision.current);
-     if(!restored.keep)writeTagDraft(draftKey(),null);
-    }
-    return;
-   }
-   setSaved(savedRef.current);setVocabulary(data.vocabulary||[]);
-   const next=savedDraft(textRef.current,submitted,savedRef.current);textRef.current=next;setText(next);remember(next);
+   const next=savedDraft(textRef.current,submitted,savedRef.current);
+   textRef.current=next;
+   remember(next,true);
+   if(!alive.current)return;
+   setSaved(savedRef.current);setVocabulary(data.vocabulary||[]);setText(next);
    setStatus(sameTags(parseTags([next,query.current].join(', ')),savedRef.current)?'Saved':'');onChanged?.();
   }catch(reason){if(alive.current){setError(reason instanceof TypeError||reason.name==='TimeoutError'?'Check Field Lab AI Progress and retry. Your draft stays in this browser.':reason.message);setStatus('');}}
   finally{
@@ -114,7 +119,7 @@ export function AssetTags({contentId,assetId,aliases=[],projectId,onChanged,apiB
    onAdd={tag=>changeTags([...parseTags(textRef.current),tag.label])}
    onDelete={index=>changeTags(parseTags(textRef.current).filter((_,at)=>at!==index),false)}
    onInput={value=>{query.current=value;setQueryText(value);setStatus('');remember(textRef.current);}}
-   onFocus={()=>{if(loaded)void load(false);}} onBlur={()=>requestAnimationFrame(()=>{if(alive.current&&!root.current?.contains(document.activeElement))void save();})}
+   onFocus={()=>{if(loaded)void load(false);}} onBlur={()=>requestAnimationFrame(()=>{if(!root.current?.contains(document.activeElement))void save();})}
    ariaErrorMessage={error?id+'-error':undefined} isInvalid={!!error}/>
   {!readOnly&&dirty&&<button type="submit" disabled={saving||conflict}>Save tags</button>}
   {status&&<span className="asset-tags-status" role="status">{status}</span>}

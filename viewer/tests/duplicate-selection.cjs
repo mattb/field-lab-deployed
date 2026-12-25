@@ -20,6 +20,7 @@ function pair(i) {
     page.on('pageerror',error=>errors.push(String(error)));
     const redirects=[];
     let shoot=null,failure=null,waiting="error",revision=1,groups=Array.from({length:110},(_,i)=>pair(i));
+    const originals=groups.map(g=>g.copies[0]);
     await page.route('**/*',route=>{
       const request=route.request(), name=new URL(request.url()).pathname;
       if(name==='/api/premiere/status')return route.fulfill({json:{
@@ -29,9 +30,10 @@ function pair(i) {
       if(name==='/api/catalog'||name==='/api/shoot/catalog') {
         const etag='"revision-'+revision+'"';
         if(request.headers()['if-none-match']===etag)return route.fulfill({status:304});
-        const assets=groups.flatMap(group=>group.copies.map(c=>({
+        const assets=[...originals,...groups.map(g=>g.copies[1])].map(c=>({
+          content_id:path.basename(c.path,'.MP4').padStart(64,'0'),
           id:c.asset,name:path.basename(c.path),relative_path:c.path,media_url:'/media/'+c.path,kind:'video',duration:5
-        })));
+        }));
         return route.fulfill({headers:{ETag:etag},json:{project:{id:'test'},catalog_revision:revision,assets}});
       }
       if(name.endsWith('/api/duplicates')) {
@@ -78,6 +80,9 @@ function pair(i) {
     const remove=panel.getByRole('button',{name:/^Delete\b/});
     const button=name=>panel.getByRole('button',{name,exact:true});
     await boxes.nth(109).waitFor();
+    const totals=page.getByRole('group',{name:'Library video time'});
+    await totals.getByText('Unique video 9m 10s',{exact:true}).waitFor();
+    await totals.getByText('Including duplicates 18m 20s',{exact:true}).waitFor();
     assert.equal(await selected(),110);
     await button('Deselect all').click();
     assert.equal(await selected(),0);
@@ -91,6 +96,8 @@ function pair(i) {
     assert.deepEqual(posts[0].pairs,[0,1].map(i=>({asset:'later-'+i,keep:'original-'+i,keep_path:'day-one/'+i+'.MP4',
       digest:'content-'+i,path:'day-two/'+i+'.MP4',size:(i+1)*1e6})));
     assert.match(await panel.innerText(),/Deleted 2 duplicates. Freed 3.00 MB/);
+    await totals.getByText('Including duplicates 18m 10s',{exact:true}).waitFor();
+    await totals.getByText('Unique video 9m 10s',{exact:true}).waitFor();
     assert.equal(await boxes.count(),108);
     await panel.locator('summary').first().click();
     assert.match(await panel.locator('details').innerText(),/day-one\/0.MP4/);

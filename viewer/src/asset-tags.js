@@ -37,7 +37,16 @@ export function completeTag(value,cursor,name){
  while(next[position]===' ')position++;
  return {value:next,cursor:position};
 }
-export function savedDraft(current,submitted,tags){return current===submitted?formatTags(tags):current;}
+// A verified clip may already have tags from an earlier ingest. Replay the
+// actual additions and removals without overwriting those other tags.
+export function mergeTagChanges(before,desired,latest){
+ const original=new Set(tagNames(before).map(tagKey)),wanted=new Set(tagNames(desired).map(tagKey));
+ const kept=tagNames(latest).filter(name=>!original.has(tagKey(name))||wanted.has(tagKey(name)));
+ return parseTags([...kept,...tagNames(desired).filter(name=>!original.has(tagKey(name)))].join(', '));
+}
+export function savedDraft(current,submitted,tags){
+ return current===submitted?formatTags(tags):formatTags(mergeTagChanges(parseTags(submitted),parseTags(current),tags));
+}
 
 const drafts=new Map();
 export function tagDraftKey(projectId,contentId){return 'fieldlab:asset-tags-draft:v1:'+JSON.stringify([projectId||'',contentId]);}
@@ -58,6 +67,17 @@ export function restoreTagDraft(draft,serverTags,revision){
  return {value:draft.value,conflict:draft.revision!==revision,keep:true};
 }
 
+// Navigation unmounts the form, not its saves. Wait only for this recording
+// before reopening its tags or using them as the source of a batch copy.
+const pendingWrites=new Map();
+export function trackTagSave(key,promise){
+ pendingWrites.set(key,promise);
+ const clear=()=>{if(pendingWrites.get(key)===promise)pendingWrites.delete(key);};
+ promise.then(clear,clear);
+}
+export async function waitForTagSaves(project,ids){
+ await Promise.all([...new Set(ids)].map(id=>pendingWrites.get(tagDraftKey(project,id))));
+}
 const writers=new Map();
 export function registerTags(key,save){
  writers.set(key,save);
@@ -68,6 +88,7 @@ export async function flushTags(project,source){
  for(const id of ids){
   const key=tagDraftKey(project,id);
   if(writers.has(key))await writers.get(key)();
+  await pendingWrites.get(key);
   if(readTagDraft(key))return false;
  }
  return true;

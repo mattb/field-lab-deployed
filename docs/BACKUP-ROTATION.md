@@ -16,6 +16,20 @@ CCC's Exclude mode automatically includes newly created source folders unless th
 
 Rotate between completed shoot days where practical. If one day cannot fit, assign complete card folders instead. A late card added under a date owned by an earlier set belongs to that set; mark it pending and request that disk. Do not silently treat the current disk's exclusions as evidence that the late card is already backed up.
 
+## Mirror new dedicated backups
+
+For each **new** task, mirror the included project folders from the primary to the dedicated backup folder. In CCC choose **SafetyNet Off** where offered, or the equivalent standard mirror that removes destination-only files. Leave **Remove excluded files** off. Keep existing date filters and other destination protections intact. Check the effective result in [Preview](https://support.bombich.com/hc/en-us/articles/20686447772183-Preview-See-what-changes-CCC-will-make-to-the-destination). Never erase or repurpose a volume to enable this.
+
+Explain once at setup that future runs remove **any** in-scope file missing from the primary, including intentional duplicate cleanups. CCC cannot distinguish a deleted duplicate from an accidentally missing original. Keep unrelated files outside the dedicated destination. [SafetyNet and snapshots](https://support.bombich.com/hc/en-us/articles/20686475366935-CCC-SafetyNet-Temporary-protection-for-destination-content) can retain older data, so a smaller current backup may not immediately free the same amount of disk space. Leave snapshot retention alone.
+
+Test the policy on disposable folders at setup. Back up an original and a second copy, remove only the test copy from the test source, then Preview and run again. Confirm that the original restores, the second path disappears and excluded destination files remain. Record the result with the task settings. Daily runs need no extra steps.
+
+### Existing tasks and first cleanup
+
+Keep existing policies on update, adoption, rotation and reconnect unless the operator separately requests a change. For an authorized conversion, inspect source, destination, schedule, filters and retention in CCC. Preview first. Export the task before changing settings. Never apply a mirror to a mixed-use folder. Keep the task idle during review. Preview again after any approved change and before running.
+
+For duplicate cleanup, compare proposed removals with the Library's Duplicates list of removed paths and retained originals (the project's duplicate redirects). Check that each retained original exists on the primary and has an independent verified backup, including on an earlier disk when dates span sets. If needed, back up the originals first. A matching filename alone proves nothing. If other paths would be removed, originals are unaccounted for or Preview is unavailable, leave the existing policy intact and report what needs attention. Do not bypass the filters or delete files by hand. Check Task History and the actual destination after the run.
+
 ## Rotation with Codex
 
 Use the repository's [field-lab-backup skill](../.agents/skills/field-lab-backup/SKILL.md). The skill plans and checks the handover; CCC configuration uses its published UI controls. Limit changes to explicitly identified Field Lab tasks and preserve unrelated tasks.

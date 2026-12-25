@@ -121,6 +121,61 @@ class MultiVolumeTests(unittest.TestCase):
             self.assertTrue(incompatible['partial'])
             self.assertNotIn(row['id'], {v['document_id'] for v in incompatible['vectors']})
 
+    def test_late_annex_mic_preserves_word_cuts_search_and_offline_playback_rows(self):
+        from ditnotes.audio_timecode import match_audio
+        from ditnotes.combined_transcript import add_combined_transcripts
+        from ditnotes.multivolume import _chat_speech
+        from tests.test_premiere_transcript import track
+
+        def asset(name, clock, duration, kind, transcript=()):
+            return dict(id=name, content_id=name, name=name, relative_path=name,
+                        kind='audio' if kind=='wave' else 'video', duration=duration,
+                        recording_day='2026-12-24', timecode_audio=dict(kind=kind,clock=clock),
+                        transcript=list(transcript))
+
+        def publish(pid, assets):
+            docs = [dict(id=a['id']+'-speech', assetId=a['id'], contentId=a['content_id'],
+                         path=a['relative_path'], kind='speech', text=row['text'], embed=True)
+                    for a in assets for row in a.get('combined_transcript',a['transcript'])]
+            catalog = dict(project=dict(id=pid+'-project'), assets=assets,
+                           search_projection=dict(documents=docs))
+            build(self.project(pid),catalog,lambda action,values,query:{'vectors':[[.1]*384 for _ in values]},
+                  dict(text='text-v1',clip='clip-v1',reranker='rerank-v1'))
+            self.library.refresh(pid)
+
+        # One sentence on a rolling TX1 crosses two adjacent camera takes.
+        notes = self.project('old')/'_DIT_NOTES'
+        result = notes/'.objects/TX1.wav/profile/result.json'
+        result.parent.mkdir(parents=True)
+        result.write_text(json.dumps({'tracks':[track()]}))
+        mic = asset('TX1.wav',100,20,'wave',[dict(start=10,end=12,text='Sea ice, changes.')])
+        mic['result_url'] = '/notes/.objects/TX1.wav/profile/result.json'
+        cameras = [asset('A.mov',106,5,'camera'),asset('B.mov',111,5,'camera')]
+        local = [*cameras,mic]
+        match_audio(local)
+        add_combined_transcripts(local,notes)
+        self.assertEqual([a['combined_transcript'][0]['text'] for a in cameras],['Sea ice,','changes.'])
+        publish('old',local)
+        self.connected['old'] = False
+        late = asset('TX2.wav',110.5,3,'wave')
+        for speech in ([], [dict(start=.7,end=1.1,text='Overlapping reply.')]):
+            late['transcript'] = speech
+            publish('annex',[late])
+            shoot,vectors = self.library._shoot_pair(with_vectors=True)
+            a,b = shoot['assets'][:2]
+            self.assertEqual([r['text'] for r in a['combined_transcript']],['Sea ice,'])
+            rows = [r for r in b['synced_transcript'] if r['sourceId']=='old::TX1.wav']
+            self.assertEqual([r['text'] for r in rows],['changes.'])
+            self.assertAlmostEqual(rows[0]['start'],.2)
+            self.assertEqual(len(b['combined_transcript']),1+len(speech))
+            docs = [d for d in shoot['search_projection']['documents'] if d['assetId']==b['id']]
+            self.assertEqual({d['text'] for d in docs},{'changes.',*(r['text'] for r in speech)})
+            self.assertTrue({d['id'] for d in docs} <= {v['document_id'] for v in vectors['vectors']})
+            old = self.library._snapshot('old')
+            scoped = _chat_speech(old,'old',shoot,vectors)
+            self.assertEqual(scoped['catalog']['assets'][1]['combined_transcript'],b['combined_transcript'])
+            self.assertEqual(len(old['catalog']['assets'][1]['synced_audio']),1)
+
     def test_premiere_uses_only_linked_external_originals(self):
         from ditnotes.premiere_audio import inventory_provider
         from ditnotes.premiere_bridge import build_snapshot

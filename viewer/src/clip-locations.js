@@ -4,31 +4,34 @@ function verifiedDigest(asset) {
     digest !== (asset.original_asset_id || asset.id) ? digest : null;
 }
 
-// Count a verified recording only once, even when another primary holds a copy.
-// An offline or later copy may be the only one with a known duration.
+// Use the Library's existing content IDs across all primaries. Only one
+// location needs a known duration for us to count every verified copy.
 export function footageTotal(assets) {
-  const videos = new Map(), missingPreview = new Set();
+  const videos = new Map();
+  let files = 0, checking = 0;
   for (const asset of assets) {
     if (asset.kind !== 'video') continue;
-    const key = verifiedDigest(asset) || asset;
-    if (asset.status === 'library_only') missingPreview.add(key);
-    const seconds = asset.duration;
-    if (!videos.get(key)) videos.set(key, Number.isFinite(seconds) && seconds > 0 ? seconds : 0);
+    files++;
+    const digest = verifiedDigest(asset);
+    if (asset.provisional) checking++;
+    const key = digest || asset;
+    const video = videos.get(key) || {copies:0, duration:0, missingPreview:false};
+    video.copies++;
+    if (asset.status === 'library_only') video.missingPreview = true;
+    if (!video.duration && Number.isFinite(asset.duration) && asset.duration > 0)
+      video.duration = asset.duration;
+    videos.set(key, video);
   }
-  let seconds = 0, pending = 0;
-  let unavailable = 0;
-  for (const [key,duration] of videos) {
-    if (duration) seconds += duration;
-    else if (missingPreview.has(key)) unavailable++;
+  let seconds = 0, duplicateSeconds = 0, pending = 0, unavailable = 0;
+  for (const {duration,copies,missingPreview} of videos.values()) {
+    if (duration) {
+      seconds += duration;
+      duplicateSeconds += duration * (copies - 1);
+    } else if (missingPreview) unavailable++;
     else pending++;
   }
-  const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds % 3600 / 60);
-  const elapsed = hours ? hours+'h '+minutes+'m' : minutes ? minutes+'m' :
-    seconds > 0 && seconds < 1 ? '<1s' : Math.floor(seconds)+'s';
-  let label = !seconds && pending ? 'Counting video time…' :
-    elapsed+' of video'+(pending?' · '+pending+' pending':'');
-  if (unavailable) label = (seconds || pending ? label+' · ' : '')+unavailable+' missing LRF';
-  return {seconds,pending,count:videos.size,label};
+  return {seconds, withDuplicates:seconds + duplicateSeconds, count:videos.size,
+    files, pending, unavailable, checking};
 }
 
 // Content identity and annotations belong to one primary. Never let a cached
@@ -62,7 +65,7 @@ export function clipMatches(hits, index) {
   for (const hit of hits) {
     if (!index.locations.has(hit.assetId)) { matches.push(hit); continue; }
     const assetId = index.resolve(hit.assetId);
-    const key = JSON.stringify([assetId, hit.kind, hit.seconds, hit.stream,
+    const key = JSON.stringify([assetId, hit.kind, hit.seconds, hit.end, hit.stream, hit.annotationId, hit.subjectId,
       hit.kind === 'file' ? '' : hit.text]);
     if (seen.has(key) && seen.get(key) !== hit.assetId) continue;
     seen.set(key, hit.assetId);

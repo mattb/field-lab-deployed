@@ -48,7 +48,8 @@ export function MetadataPanel({asset,mode,onChanged,onSeek,apiBase='',readOnly=f
    const changed=e=>{if(e.detail===draftKey)load();};
    window.addEventListener('field-lab-note-changed',changed);
    window.addEventListener('focus',reload);
-   return()=>{generation.current++;window.removeEventListener('field-lab-note-changed',changed);window.removeEventListener('focus',reload);};
+   window.addEventListener('field-lab-tags-changed',reload);
+   return()=>{generation.current++;window.removeEventListener('field-lab-note-changed',changed);window.removeEventListener('focus',reload);window.removeEventListener('field-lab-tags-changed',reload);};
  },[url]);
  async function save(path,value){
    if(readOnly||saving)return;
@@ -60,8 +61,11 @@ export function MetadataPanel({asset,mode,onChanged,onSeek,apiBase='',readOnly=f
        if(!await flushTags(projectId,source))throw Error('Save the tags on the source clip before copying.');
      }
      const result=await request(apiPath(apiBase,path),value);
-     if(path.startsWith('/api/metadata/'))window.dispatchEvent(new Event('field-lab-tags-changed'));
-     void load();
+     if(path.startsWith('/api/metadata/')){
+       // Retire the previous button immediately, even if the readback is delayed.
+       setData(old=>old&&{...old,last_copy:null});
+       window.dispatchEvent(new Event('field-lab-tags-changed'));
+     }else void load();
      onChanged?.();
      return result;
    }catch(e){setError(e.message);}

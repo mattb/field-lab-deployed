@@ -7,6 +7,14 @@ final class ProgressTests: XCTestCase {
   XCTAssertEqual(value.label,"Waiting for Library access")
   XCTAssertEqual(value.databaseAction,"Choose Export diagnostics.")
  }
+ func testIncompleteTransferDuringAndAfterIndexing() throws {
+  for stage in ["idle", "complete", "asr"] {
+   let json = #"{"stage":"\#(stage)","needs_verification":["20261211/A001"]}"#
+   let status = try JSONDecoder().decode(ProgressStatus.self,from:Data(json.utf8))
+   XCTAssertEqual(status.label, stage == "asr" ? "Transcribing audio" : "Check the transfer")
+   XCTAssertEqual(status.cardAction,"Check 20261211/A001 in OffShoot.")
+  }
+ }
  func testHonestCounts() throws {
   let data = Data(#"{"protocol_version":1,"stage":"asr_vlm","current":"A001.mp4","total":5,"completed":2,"failed":1,"started_at":100,"updated_at":110}"#.utf8)
   let value = try JSONDecoder().decode(ProgressStatus.self,from:data)

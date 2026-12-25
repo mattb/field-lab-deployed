@@ -93,10 +93,31 @@ def start(cutover_intent=None):
 
 from ditnotes.catalog_index import Snapshots
 
+def receipt_files(job, row):
+    """Paths in a successful OffShoot log, relative to its rebased destination."""
+    from ditnotes.library import MEDIA_EXTENSIONS
+    files = job.get('event',{}).get('receipt_files')
+    if files is None:
+        return {}  # Older events have only the dedicated card folder.
+    folder=Path(job['destination'])
+    expected={folder/name for name in files if Path(name).suffix.lower() in MEDIA_EXTENSIONS}
+    # After indexing, an editor may deliberately move or remove recordings.
+    initial=row['state']!='done' and row['finished_at'] is None
+    return {folder:(expected, initial)}
+
+
+def card_label(config, path):
+    relative=str(Path(path).relative_to(config['ingest_root']))
+    return config['primary_id']+'/'+relative if config.get('primary_id') else relative
+
+
 class Controller:
     def __init__(self,c,server,stop):
         self.c=c;self.server=server;self.stop=stop;self.project=Path(c['ingest_root']);self.lock=threading.RLock();self.phase='starting';self.active=None;self.error=None;self.unverified=[];self.engine=None;self.native_progress=ProgressState()
         self.database_action=None
+        self.failed_transfers=[]
+        self.receipt_scan=threading.Lock()
+        self.last_receipt_scan=0.
         self.database_attempts=0
         self.inventory_ready = threading.Event()
         self.audio_recheck = threading.Event()
@@ -116,7 +137,7 @@ class Controller:
             pending=db.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('pending','processing')").fetchone()[0]
             errors=db.execute("SELECT COUNT(*) FROM jobs WHERE state='error'").fetchone()[0]
             latest=db.execute("SELECT last_error FROM jobs WHERE state='error' ORDER BY claimed_at DESC LIMIT 1").fetchone()
-        with self.lock:return {**self.native_progress.snapshot(),'phase':self.phase,'database_action':self.database_action,'pending':pending,'active':self.active,'last_error':self.error or (latest[0] if latest else None),'errors':errors,'needs_verification':self.unverified,'deferred_primary_jobs':getattr(self,'deferred_primary_jobs',0)}
+        with self.lock:return {**self.native_progress.snapshot(),'phase':self.phase,'database_action':self.database_action,'pending':pending,'active':self.active,'last_error':self.error or (latest[0] if latest else None),'errors':errors,'needs_verification':sorted(set(self.unverified+self.failed_transfers)),'deferred_primary_jobs':getattr(self,'deferred_primary_jobs',0)}
     def publish(self,phase=None,active=None,error=None):
         with self.lock:
             if phase:
@@ -154,6 +175,10 @@ class Controller:
             if not self.inventory_ready.wait(0.5):
                 continue
             try:
+                # The main worker can be inside a long model call while another
+                # transfer finishes. Share one bounded-frequency receipt scan.
+                if self.phase in ('processing','warming') and time.monotonic()-self.last_receipt_scan>5:
+                    self.recover_receipts(config)
                 if read_registry(ROOT, config) is None:
                     profiles = [(None, config)]
                 else:
@@ -166,8 +191,9 @@ class Controller:
                     with connect(candidate) as db:
                         # A job can fail in warmup before the next preview tick.
                         # Its verified source still belongs in the Library.
-                        rows = db.execute("SELECT job_id, payload FROM jobs WHERE state IN ('pending','processing','error')").fetchall()
+                        rows = db.execute("SELECT job_id, payload, state, finished_at FROM jobs WHERE state IN ('pending','processing','error')").fetchall()
                     arrivals = {}
+                    verified = {}
                     transfer_times = {}
                     for row in rows:
                         if row['job_id'] in self.discovered_jobs:
@@ -183,13 +209,19 @@ class Controller:
                         except (RejectedEvent, ValueError, OSError, OfflinePrimary, UnknownPrimary):
                             continue
                         arrivals[row['job_id']] = job['destination']
+                        verified.update(receipt_files(job,row))
                         transfer_times[job['destination']] = job.get('started_at')
                     if arrivals:
                         result = reconcile(project, input_paths=list(arrivals.values()),
-                                           models_root=ROOT/'models', incremental=True, transfer_times=transfer_times)
+                                           models_root=ROOT/'models', incremental=True, transfer_times=transfer_times,
+                                           receipt_files=verified)
                         if project == self.project:
                             self.native_progress.update(library_total=result['counts']['files'],
                                                         library_ready=result['counts']['ready'])
+                        with self.lock:
+                            labels={card_label(candidate,path) for path in arrivals.values()}
+                            incomplete={card_label(candidate,path) for path in result.get('incomplete_scopes',[])}
+                            self.unverified=sorted((set(self.unverified)-labels)|incomplete)
                         self.discovered_jobs.update(arrivals)
                         cursors.pop(project, None)
                     notes = project/'_DIT_NOTES'
@@ -254,7 +286,10 @@ class Controller:
         from ditnotes.library import reconcile
         verify_volume(self.c)
         from ditnotes.offshoot_receipts import recover
-        recover(self.c,ROOT)
+        scan=recover(self.c,ROOT,backfill=True)
+        prefix=self.c.get('primary_id','')+'/'
+        self.failed_transfers=([x for x in self.failed_transfers if not x.startswith(prefix)] if self.c.get('primary_id') else []) + [
+            card_label(self.c,p) for p in scan.get('failed_folders',[])]
         for event in sorted((ROOT/'runtime/events').glob('*.json')):
             try:
                 from ditnotes.primary_routing import for_event,rebase_event,read_registry,OfflinePrimary,CutoverPending
@@ -268,13 +303,25 @@ class Controller:
                 rows=[row for row in rows if str(json.loads(row['payload']).get('volume_uuid','')).upper()==str(self.c['volume_uuid']).upper()]
             for row in rows:
                 if row['state']=='processing':db.execute("UPDATE jobs SET state='pending',claimed_at=NULL WHERE job_id=?",(row['job_id'],))
-        scopes=[];remaining={};valid_ids=set();destinations={};transfer_times={}
+        scopes=[];remaining={};valid_ids=set();destinations={};transfer_times={};verified={};incomplete=set()
         for row in rows:
             try:
                 from ditnotes.primary_routing import event_for_payload
-                job=validate_event(event_for_payload(json.loads(row['payload']),self.c),self.c)
+                event=event_for_payload(json.loads(row['payload']),self.c)
+                try:
+                    job=validate_event(event,self.c)
+                except FileNotFoundError:
+                    verify_volume(self.c)
+                    destination=Path(event['FileCopyCompleted_destinationPath'])
+                    if not destination.is_relative_to(self.project) or '..' in destination.parts:raise
+                    # A whole card may be removed after work is complete.
+                    if not row['finished_at'] and row['state']!='done':
+                        incomplete.add(destination)
+                        with connect(self.c) as db:db.execute("UPDATE jobs SET state='error',last_error='Check the card in OffShoot.' WHERE job_id=?",(row['job_id'],))
+                    continue
                 destination = Path(job['destination'])
                 scopes.append(destination)
+                verified.update(receipt_files(job,row))
                 if job.get('started_at'):
                     transfer_times[str(destination)] = min(job['started_at'], transfer_times.get(str(destination),job['started_at']))
                 valid_ids.add(row['job_id'])
@@ -284,7 +331,9 @@ class Controller:
                 with connect(self.c) as db:db.execute("UPDATE jobs SET state='error',last_error=? WHERE job_id=?",(str(e),row['job_id']))
         if scopes:
             result = self.project_call(lambda: reconcile(
-                self.project, input_paths=scopes, transfer_times=transfer_times, models_root=ROOT/'models', progress_event=self.progress_event))
+                self.project, input_paths=scopes, transfer_times=transfer_times, models_root=ROOT/'models',
+                progress_event=self.progress_event, receipt_files=verified))
+            incomplete.update(map(Path,result.get('incomplete_scopes',[])))
             self.discovered_jobs.update(valid_ids)
             self.inventory_ready.set()
             for relative in result['pending']:
@@ -307,14 +356,16 @@ class Controller:
                 for row in rows:
                     if row['job_id'] not in valid_ids:continue
                     if row['job_id'] in remaining:db.execute("UPDATE jobs SET state='pending',last_error=NULL WHERE job_id=?",(row['job_id'],))
+                    elif any(row['job_id'] in destinations.get(path,()) for path in incomplete):
+                        db.execute("UPDATE jobs SET state='error',last_error='Check the card in OffShoot.' WHERE job_id=?",(row['job_id'],))
                     else:db.execute("UPDATE jobs SET state='done',last_error=NULL,finished_at=? WHERE job_id=?",(time.time(),row['job_id']))
         # Unknown wrappers are never silently treated as verified or lost from view.
-        known=set(scopes);unknown=[]
+        known=set(scopes);unknown=[str(p.relative_to(self.project)) for p in incomplete]
         for day in self.project.iterdir():
             if day.is_dir() and not day.is_symlink() and len(day.name)==8 and day.name.isdigit():
                 unknown.extend(str(p.relative_to(self.project)) for p in day.iterdir() if p.is_dir() and not p.is_symlink() and p not in known)
         self.unverified=sorted(unknown)
-        if unknown:self.error=f'{len(unknown)} ingest folder(s) need OffShoot verification before AI processing'
+
     @contextmanager
     def project_context(self,c):
         original_c,original_project=self.c,self.project
@@ -409,16 +460,24 @@ class Controller:
     def progress(self,path,status):
         if self.stop.is_set():raise KeyboardInterrupt('Processing interrupted; resume next session')
         self.publish('processing',path)
-    def recover_receipts(self):
+    def recover_receipts(self, config=None):
         from ditnotes.offshoot_receipts import recover
-        from ditnotes.primary_routing import profile_configs,available,read_registry
-        state=read_registry(ROOT,self.c)
-        if state is None:return recover(self.c,ROOT)
-        for identity,candidate in profile_configs(ROOT,self.c):
-            if not available(candidate):continue
-            try:recover(candidate,ROOT)
-            except (OSError,RuntimeError,ValueError):
-                if available(candidate):raise
+        from ditnotes.primary_routing import profile_configs,available
+        config=config or self.c
+        if not self.receipt_scan.acquire(blocking=False):return
+        try:
+            failed=[]
+            for identity,candidate in profile_configs(ROOT,config):
+                if identity and not available(candidate):continue
+                try:
+                    result=recover(candidate,ROOT)
+                    failed.extend(card_label(candidate,path) for path in result.get('failed_folders',[]))
+                except (OSError,RuntimeError,ValueError):
+                    if not identity or available(candidate):raise
+            self.failed_transfers=failed
+            self.last_receipt_scan=time.monotonic()
+        finally:
+            self.receipt_scan.release()
     def _warm_engine(self):
         # Model imports, allocation and startup may fail independently of the
         # durable inventory. Only this future owns an engine until it is warm.
@@ -450,7 +509,6 @@ class Controller:
                     raise IntegrityFailure('Queue integrity check failed')
             self.native_progress.begin();self.native_progress.update(stage='reconciling')
             self.reconcile_until_ready();self.inventory_ready.set();self.native_progress.update(stage='idle',current=None);self.publish('ready',error=self.error)
-            last_receipt_scan=0.0
             while not self.stop.is_set():
                 drive_error=None
                 try:verify_volume(self.c)
@@ -464,12 +522,11 @@ class Controller:
                     self.waiting_for_drive(drive_error)
                     self.stop.wait(2)
                     continue
-                if time.monotonic()-last_receipt_scan>5:
+                if time.monotonic()-self.last_receipt_scan>5:
                     try:self.recover_receipts()
                     except IngestDriveUnavailable as error:
                         self.waiting_for_drive(error)
                         continue
-                    last_receipt_scan=time.monotonic()
                 request=ROOT/'runtime/reconcile.request'
                 if self.audio_recheck.is_set():
                     self.audio_recheck.clear()
@@ -510,7 +567,7 @@ class Controller:
                     self.native_progress.begin(str(Path(job['destination']).relative_to(self.project)))
                     self.publish('processing',str(Path(job['destination']).relative_to(self.project)))
                     awake=subprocess.Popen(['/usr/bin/caffeinate','-i','-w',str(os.getpid())],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-                    result=self.project_call(lambda:process(job['destination'],self.project,transfer_time=job.get('started_at'),models_root=ROOT/'models',engine=self.engine,progress=self.progress,progress_event=self.progress_event))
+                    result=self.project_call(lambda:process(job['destination'],self.project,transfer_time=job.get('started_at'),models_root=ROOT/'models',engine=self.engine,progress=self.progress,progress_event=self.progress_event,receipt_files=receipt_files(job,row)))
                     if result['counts']['failed']:
                         message=f'{result["counts"]["failed"]} media file(s) failed; completed files are retained'
                         scope=Path(job['destination']).relative_to(self.project).as_posix()
@@ -526,8 +583,13 @@ class Controller:
                     self.progress_event({'stage':'indexing','current':None})
                     self.snapshot()
                     self.native_progress.update(stage='complete',current=None)
-                    with connect(self.c) as db:db.execute("UPDATE jobs SET state='done',last_error=NULL,finished_at=? WHERE job_id=?",(time.time(),row['job_id']))
-                    self.unverified=[p for p in self.unverified if p!=str(Path(job['destination']).relative_to(self.project))]
+                    label=card_label(self.c,job['destination'])
+                    self.unverified=[p for p in self.unverified if p!=label]
+                    if result.get('incomplete_scopes'):
+                        self.unverified.append(label)
+                        with connect(self.c) as db:db.execute("UPDATE jobs SET state='error',last_error='Check the card in OffShoot.' WHERE job_id=?",(row['job_id'],))
+                    else:
+                        with connect(self.c) as db:db.execute("UPDATE jobs SET state='done',last_error=NULL,finished_at=? WHERE job_id=?",(time.time(),row['job_id']))
                     self.database_attempts=0
                     self.publish('ready')
                 except KeyboardInterrupt:
@@ -649,6 +711,7 @@ def main():
         c=config();verify_volume(c)
         with connect(c):pass
         result=recover(c,ROOT)
+        result['failed']=len(result.pop('failed_folders',[]))
         from ditnotes.primary_routing import read_registry
         state=read_registry(ROOT,c)
         if not state or not state.get('pending_cutover'):start()

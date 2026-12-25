@@ -20,14 +20,14 @@ On the Field Lab laptop, type only:
 Update this laptop’s Field Lab installation from https://github.com/mattb/field-lab-deployed
 ```
 
-Codex follows the repository's [update entry point](docs/UPDATE.md), resolves the newest published release including prereleases and deploys that exact version. Alpha.22 [updates the existing Premiere panel](docs/PREMIERE-UPDATE.md) to 0.1.11 and uses [preservation-only adoption](docs/MULTI-PRIMARY-ADOPTION.md): **your current ingest destination, CCC tasks and Backup binding remain unchanged**. No tag, separate skill-install prompt or long prompt is required. The new multi-volume capabilities are installed without enrolling a primary or cutting over to another drive; those actions need a later explicit request. Old migration instructions are history, not authorization to alter CCC during this update.
+Codex follows the repository's [update entry point](docs/UPDATE.md), resolves the newest published release including prereleases and deploys that exact version. Alpha.23 [updates the existing Premiere panel](docs/PREMIERE-UPDATE.md) to 0.1.12 and uses [preservation-only adoption](docs/MULTI-PRIMARY-ADOPTION.md): **your current ingest destination, CCC tasks and Backup binding remain unchanged**. No tag, separate skill-install prompt or long prompt is required. The new multi-volume capabilities are installed without enrolling a primary or cutting over to another drive; those actions need a later explicit request. Old migration instructions are history, not authorization to alter CCC during this update.
 
 ## Install with Codex
 
 Paste this single prompt into Codex on the Mac you want to set up:
 
 ```text
-Install the field-lab Codex skill from https://github.com/mattb/field-lab-deployed/tree/v0.1.0-alpha.22/.agents/skills/field-lab, then read its SKILL.md directly and start the first-time install process for that same release on this Mac. Continue in this turn rather than waiting for automatic skill discovery. OffShoot Pro and CCC are already installed.
+Install the field-lab Codex skill from https://github.com/mattb/field-lab-deployed/tree/v0.1.0-alpha.23/.agents/skills/field-lab, then read its SKILL.md directly and start the first-time install process for that same release on this Mac. Continue in this turn rather than waiting for automatic skill discovery. OffShoot Pro and CCC are already installed.
 ```
 
 This pins both the skill and application to the same tested release. Codex installs the skill, finds or clones the source checkout, checks the Mac, prepares the local software/models, and guides the drive configuration and acceptance tests. It asks for the ingest destination when the actual drive cannot be established from your session. No API key is needed. CCC task setup follows separately after the second physical drive is chosen.
@@ -48,6 +48,8 @@ Do the [smoke test](docs/SMOKE-TEST.md) on your own disposable footage and a tes
 
 USB cameras that appear in Image Capture instead of as disks can optionally use [MacDroid as an OffShoot folder source](docs/MACDROID-INGEST.md). A MISSION 1 PRO folder was accepted and enumerated; a full verified transfer through this adapter is still pending, and Skydio X10 compatibility is untested. MacDroid is separately installed/licensed and may cache source data. See the procedure for the verification boundary and camera-specific acceptance checks.
 
+New dedicated CCC backups [mirror included folders](docs/BACKUP-ROTATION.md#mirror-new-dedicated-backups). Deleting a file from the primary also removes it from the corresponding backup on the next run. Excluded folders stay protected. Updates leave existing CCC tasks alone.
+
 For a primary drive larger than the backup drives, [date-filter backup rotation](docs/BACKUP-ROTATION.md) uses one dedicated CCC task per disk. Previous tasks explicitly include their assigned date/card folders; the current task excludes all older assignments and automatically includes new ingests. CCC reads the original project folders directly. The [backup skill](.agents/skills/field-lab-backup/SKILL.md) guides planning, supported CCC UI configuration and recovery. A published headless filter configuration API has not been established, so fully autonomous rotation is not claimed.
 
 ## Development
@@ -60,7 +62,7 @@ Source code is MIT licensed. See [THIRD-PARTY.md](THIRD-PARTY.md) for downloaded
 
 See [alpha.8 changes and compatibility](docs/RELEASE-v0.1.0-alpha.8.md) and [read-only static sharing](docs/STATIC-SHARING.md).
 
-The [alpha.22 adoption procedure](docs/MULTI-PRIMARY-ADOPTION.md) preserves the established workflow during an ordinary update. [Backup setup/adoption](docs/BACKUP-ADOPTION.md) remains available for a separately requested configuration change. See [alpha.22 compatibility](docs/RELEASE-v0.1.0-alpha.22.md).
+The [alpha.23 adoption procedure](docs/MULTI-PRIMARY-ADOPTION.md) preserves the established workflow during an ordinary update. [Backup setup/adoption](docs/BACKUP-ADOPTION.md) remains available for a separately requested configuration change. See [alpha.23 compatibility](docs/RELEASE-v0.1.0-alpha.23.md).
 
 ### Additional ingest primaries
 

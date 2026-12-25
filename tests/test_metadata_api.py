@@ -45,6 +45,21 @@ class API(unittest.TestCase):
    link=links[0]['id']
   before=json.loads(self.request('/api/annotations-state')[1]);self.assertFalse(any(a['content_id']=='sha' for a in before['annotations']));self.assertEqual(self.request('/api/link/accept',{'link_id':link})[0],200)
   after=json.loads(self.request('/api/annotations-state')[1]);self.assertTrue(any(a['id']==source and a['source']=='operator' for a in after['annotations']));accepted=next(a for a in after['annotations'] if a['content_id']=='sha');self.assertNotEqual(accepted['source'],'operator');self.assertTrue(accepted['source_id'])
+ def test_tag_removal_when_verification_merges_with_an_earlier_copy(self):
+  catalog=self.project/'_DIT_NOTES/catalog.json'
+  data=json.loads(catalog.read_text())
+  data['assets'].append({'id':'early','content_id':'early','name':'2.mp4','relative_path':'2.mp4'})
+  catalog.write_text(json.dumps(data))
+  post=lambda **edit:self.request('/api/asset-tags',dict(content_id='early',**edit))
+  self.assertEqual(post(tags=['Mistake'],base_revision=0)[0],200)
+  with ProjectStore(self.project/'_DIT_NOTES/project.sqlite3','fixture') as store:
+   store.set_asset_tags('sha',['Keep me'],0)
+   store.bind_content('early','sha')
+  self.assertEqual(post(tags=[],base_revision=1)[0],409)
+  status,body=post(tags=[],base_revision=1,base_content_id='early',base_tags=['Mistake'])
+  self.assertEqual(status,200,body)
+  self.assertEqual([t['name'] for t in json.loads(body)['tags']],['Keep me'])
+  self.assertEqual(post(tags=[],base_revision=1,base_content_id='sha',base_tags=['Keep me'])[0],409)
  def test_clip_scoped_read_copy_undo_and_retry(self):
   catalog=self.project/'_DIT_NOTES/catalog.json'
   data=json.loads(catalog.read_text())
@@ -69,6 +84,40 @@ class API(unittest.TestCase):
   self.assertEqual(self.request('/api/metadata/undo-copy',{'event_id':event})[0],200)
   self.assertFalse(json.loads(self.request('/api/annotations-state?content_id=pending')[1])['annotations'])
   self.assertEqual(len(json.loads(self.request('/api/annotations-state?content_id=sha')[1])['annotations']),1)
+ def test_last_copy_on_destination_survives_navigation_noop_and_binding(self):
+  p=self.project/'_DIT_NOTES/catalog.json'
+  catalog=json.loads(p.read_text())
+  catalog['assets']=[{'id':c,'content_id':c,'name':c+'.mp4','relative_path':c+'.mp4'} for c in 'ABCD']
+  p.write_text(json.dumps(catalog))
+  def post(path,data):
+   status,body=self.request('/api/'+path,data)
+   self.assertEqual(status,200,body)
+   return json.loads(body)
+  def last(key):
+   status,body=self.request('/api/annotations-state?content_id='+key)
+   self.assertEqual(status,200,body)
+   return json.loads(body)['last_copy']
+  for source in 'AB':
+   post('annotation',dict(content_id=source,text='From '+source))
+   post('asset-tags',dict(content_id=source,tags=[source],base_revision=0))
+  outgoing=post('metadata/copy',dict(source='B',targets=['C','D']))
+  incoming=post('metadata/copy',dict(source='A',targets=['B']))
+  self.assertFalse(post('metadata/copy',dict(source='A',targets=['B']))['changed'])
+  self.assertEqual(last('B')['id'],incoming['event_id'])
+  self.assertEqual(last('B')['target'],'B')
+  self.assertIsNone(last('C'))  # one target must not offer undo of a whole batch
+  db=self.project/'_DIT_NOTES/project.sqlite3'
+  with ProjectStore(db,'fixture') as s:s.bind_content('B','bound-B')
+  catalog['assets'][1]['content_id']='bound-B'
+  p.write_text(json.dumps(catalog))
+  event=last('bound-B')
+  self.assertEqual(event['target'],'bound-B')
+  self.assertEqual(post('metadata/undo-copy',dict(event_id=event['id']))['changed'],1)
+  self.assertEqual(last('bound-B')['id'],outgoing['event_id'])
+  with ProjectStore(db,'fixture') as s:
+   for key in ['bound-B','C','D']:
+    self.assertEqual([n['text'] for n in s.annotations(key)],['From B'])
+    self.assertEqual([t['name'] for t in s.asset_tags(key)['tags']],['B'])
  def test_same_origin_and_unknown_clip(self):
   self.assertEqual(self.request('/api/name',{'person_id':self.person,'name':'Other'},origin='https://example.com')[0],403);self.assertEqual(self.request('/api/annotation',{'content_id':'other','text':'No'})[0],400)
 if __name__=='__main__':unittest.main()

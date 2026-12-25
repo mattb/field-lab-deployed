@@ -24,6 +24,8 @@ test('completion replaces just the active token and keeps neighboring tags',()=>
 test('a save response cannot wipe tags entered while that request was in flight',()=>{
  assert.equal(savedDraft('Forest, interview','Forest',[{name:'Forest'}]),'Forest, interview');
  assert.equal(savedDraft('forest','forest',[{name:'Forest'}]),'Forest');
+ assert.equal(savedDraft('','Mistake',[{name:'Earlier'}, {name:'Mistake'}]),'Earlier');
+ assert.equal(savedDraft('Forest, dusk','Forest, Mistake',[{name:'Earlier'}, {name:'Mistake'}]),'Earlier, dusk');
 });
 test('unsaved drafts survive switching assets and failed storage without crossing projects',()=>{
  const key=tagDraftKey('project-one','same-asset'),other=tagDraftKey('project-two','same-asset');
@@ -51,4 +53,23 @@ test('empty and comma-completed tokens do not implicitly accept a suggestion on 
 test('unknown project identity never shares a cross-project draft slot',()=>{
  writeTagDraft(null,{value:'private draft',revision:0});
  assert.equal(readTagDraft(null),null);
+});
+
+test('reopening or copying from a departed clip waits for that clip only',async()=>{
+ const {trackTagSave,waitForTagSaves,flushTags}=await import('../src/asset-tags.js');
+ const key=tagDraftKey('shoot','early');
+ let finish;
+ const write=new Promise(resolve=>{finish=resolve;});
+ trackTagSave(key,write);
+ let reopened=false,copied=false;
+ const reopen=waitForTagSaves('shoot',['verified','early']).then(()=>{reopened=true;});
+ const copy=flushTags('shoot',{id:'early',content_id:'verified'}).then(ok=>{copied=ok;});
+ await waitForTagSaves('other',['early']);
+ await waitForTagSaves('shoot',['unrelated']);
+ assert.equal(reopened,false);
+ assert.equal(copied,false);
+ finish();
+ await Promise.all([reopen,copy]);
+ assert.equal(reopened,true);
+ assert.equal(copied,true);
 });

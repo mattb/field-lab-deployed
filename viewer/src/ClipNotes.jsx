@@ -75,7 +75,6 @@ export function CopyMetadata({catalog,asset,onSave,saving,lastCopy}) {
   const [checked,setChecked] = useState([]);
   const [timed,setTimed] = useState(false);
   const [message,setMessage] = useState('');
-  const [undo,setUndo] = useState(null);
   const [anchor,setAnchor] = useState(null);
   const next = clips.slice(index+1);
   const current = asset.content_id || asset.id;
@@ -92,13 +91,16 @@ export function CopyMetadata({catalog,asset,onSave,saving,lastCopy}) {
     if (!result) return;
     setChecked([]);setAnchor(null);
     setMessage(result.changed ? 'Updated '+result.changed+' clip'+(result.changed===1?'':'s') : 'Already applied');
-    setUndo(result.event_id || null);
   }
   async function undoCopy() {
-    const result=await onSave('/api/metadata/undo-copy',{event_id:undo||lastCopy.id,request_id:crypto.randomUUID()});
-    if (result) {setUndo(null);setMessage('Copy undone');}
+    const result=await onSave('/api/metadata/undo-copy',{event_id:lastCopy.id,request_id:crypto.randomUUID()});
+    if (result) setMessage('Copy undone');
   }
   if (index<0) return null;
+  const target=lastCopy?.target;
+  const destination=target===current?'this clip':target?
+    clips.find(c=>(c.content_id||c.id)===target)?.name:
+    lastCopy?.count && lastCopy.count+' clips';
   return <fieldset className="clip-copy" disabled={saving}>
     {previous&&<button title={previous.name} onClick={()=>copy(previous.content_id||previous.id,[current])}>Copy tags and notes from {previous.name}</button>}
     {next.length>0&&<details onToggle={e=>setOpen(e.currentTarget.open)}><summary>Apply tags and notes to following clips</summary>
@@ -110,6 +112,6 @@ export function CopyMetadata({catalog,asset,onSave,saving,lastCopy}) {
     </details>}
     {(previous || next.length>0)&&<label className="clip-option"><input type="checkbox" checked={timed} onChange={e=>setTimed(e.target.checked)}/>Include timed notes</label>}
     {message && <span role="status">{message}</span>}
-    {(undo||lastCopy)&&<button onClick={undoCopy}>Undo last copy</button>}
+    {destination&&<button onClick={undoCopy}>Undo copy to {destination}</button>}
   </fieldset>;
 }

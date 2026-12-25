@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT))
 from ditnotes import library as lib
 from ditnotes.server import create_server
 from ditnotes.project_store import ProjectStore
+from ditnotes.metadata_api import MetadataAPI
 from tests.test_metadata_api import Backend
 from unittest.mock import patch
 import tempfile, subprocess, threading, time, json
@@ -87,7 +88,19 @@ def main():
         import shutil
 
         shutil.copytree(ROOT / "viewer/dist", test_tool / "viewer/dist")
-        with patch("ditnotes.server.SearchBackend", Backend), patch(
+        mutate = MetadataAPI.mutate
+
+        def verify_while_tagging(api, path, payload):
+            result = mutate(api, path, payload)
+            if path == "/api/asset-tags" and payload.get("tags") == ["Mistake"]:
+                # While the acknowledgement is in flight, verification finds
+                # an earlier copy with tags of its own.
+                with api.store() as store:
+                    store.set_asset_tags("verified-take", ["Other ingest"], 0)
+                    store.bind_content(payload["content_id"], "verified-take")
+            return result
+
+        with patch.object(MetadataAPI, "mutate", verify_while_tagging), patch("ditnotes.server.SearchBackend", Backend), patch(
             "ditnotes.metadata_api.MetadataAPI._loop", return_value=None
         ):
             server = create_server(project, 0, test_tool)
@@ -115,6 +128,7 @@ def main():
                         ]
                         == 1
                     )
+                    assert [t["name"] for t in store.asset_tags("verified-take")["tags"]] == ["Other ingest"]
                     assert len(list(project.rglob("*.MP4"))) == 1939
                     assert list(project.rglob("F095-019.MP4"))
                     assert not list(project.rglob("F096-019.MP4"))

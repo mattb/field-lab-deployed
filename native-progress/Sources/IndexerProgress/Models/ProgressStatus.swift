@@ -20,10 +20,17 @@ struct ProgressStatus: Decodable {
     let phase: String?
     let lastError: String?
     let databaseAction: String?
+    let needsVerification: [String]?
+    var cardAction: String? {
+        guard let cards = needsVerification, let first = cards.first else { return nil }
+        let extra = cards.count > 1 ? " and \(cards.count - 1) more" : ""
+        return "Check \(first)\(extra) in OffShoot."
+    }
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version", stage, current, total, completed, failed, elapsed
         case libraryTotal = "library_total", libraryReady = "library_ready", libraryFailed = "library_failed"
         case bytesRead = "bytes_read", bytesTotal = "bytes_total", bytesPerSecond = "bytes_per_second"
+        case needsVerification = "needs_verification"
         case etaSeconds = "eta_seconds", pending
         case startedAt = "started_at", updatedAt = "updated_at", phase, lastError = "last_error", databaseAction = "database_action"
     }
@@ -33,6 +40,7 @@ struct ProgressStatus: Decodable {
     }
     var code: String { phase == "waiting_for_database" ? "waiting_for_database" : phase == "error" ? "error" : stage ?? phase ?? "waiting" }
     var label: String {
+        if cardAction != nil && ["complete","idle","ready"].contains(code) { return "Check the transfer" }
         switch code {
         case "waiting_for_database": return "Waiting for Library access"
         case "waiting_for_drive": return "Waiting for the ingest drive"

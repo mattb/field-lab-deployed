@@ -1,3 +1,5 @@
+import {clipLocations,clipMatches} from './clip-locations.js';
+
 export const stamp = (value = 0) => {
   const s = Math.max(0, Number(value) || 0), h = Math.floor(s / 3600);
   return `${h ? String(h).padStart(2, '0') + ':' : ''}${String(Math.floor(s % 3600 / 60)).padStart(2, '0')}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
@@ -27,6 +29,30 @@ export function buildDocuments(catalog) {
     speech.forEach((s,i)=>splitWords(s.text).forEach((text,j)=>docs.push({...base,id:`${a.id}:speech:${i}:${j}`,kind:'speech',text,seconds:s.start,end:s.end,stream:s.stream,image:a.poster_url || a.highlights[0]?.image_url || '',embed:true})));
   }
   return docs;
+}
+// Index one copy of each passage before Orama, reranking and the display
+// limit. Keep document IDs intact so existing image and text vectors work.
+// The static details view still needs the complete per-file notes projection.
+export function buildSearchDocuments(catalog, documents = buildDocuments(catalog)) {
+  const index = clipLocations(catalog.assets);
+  if (!index.locations.size) return documents;
+  const originals = [], copies = [];
+  for (const doc of documents) {
+    (index.resolve(doc.assetId) === doc.assetId ? originals : copies).push(doc);
+  }
+  return clipMatches(originals.concat(copies), index).map(doc => {
+    if (doc.kind !== 'file' || !index.locations.has(doc.assetId)) return doc;
+    // A later card may have a different filename. Keep every path searchable
+    // without consuming a result slot or reranking pass per copy.
+    const filePaths = index.locations.get(doc.assetId).map(a => a.relative_path);
+    return {...doc, filePaths, text:filePaths.join(' ')};
+  });
+}
+// Show the matching filename instead of a long list of backup locations.
+export function matchText(doc,query) {
+  if (!doc.filePaths) return doc.text;
+  const wanted = query.toLocaleLowerCase();
+  return doc.filePaths.find(path => path.toLocaleLowerCase().includes(wanted)) || doc.path;
 }
 export function folderOf(path){const i=path.lastIndexOf('/');return i<0?'':path.slice(0,i);}
 export function safeLocalUrl(url){return typeof url==='string' && url.startsWith('/') && !url.startsWith('//') ? url : '';}

@@ -121,10 +121,63 @@ const assert = require("assert/strict");
     await click("Apply to 9 selected clips");
     await txt("Updated 9 clips").waitFor();
     assert.ok(copiedAfterSave,'Apply raced the tag commit');
-    await click("Undo last copy");
+    await click("Undo copy to 9 clips");
     await txt("Copy undone").waitFor();
     console.log("copy undo passed");
+    const inputTags=page.getByPlaceholder('Add tags');
+    const chip=name=>page.locator('.react-tags__tag').filter({hasText:name});
     await cards.nth(1).click();
+    await inputTags.fill("Station");
+    await inputTags.press("Enter");
+    await page.locator('.asset-tags-status').getByText('Saved').waitFor();
+    await click("Apply tags and notes to following clips");
+    for(const i of [0,1])await page.locator(".clip-picker input").nth(i).check();
+    await click("Apply to 2 selected clips");
+    await txt("Updated 2 clips").waitFor();
+    await page.getByRole('button',{name:/Copy tags and notes from/}).click();
+    await txt("Updated 1 clip").waitFor();
+    await click("Transcript");
+    await click("Notes");
+    await click("Undo copy to this clip");
+    await txt("Copy undone").waitFor();
+    await chip("Station").waitFor();
+    await chip("New underwater tag").waitFor({state:"detached"});
+    await saved.waitFor({state:'detached'});
+    for(const i of [2,3]){
+      await cards.nth(i).click();
+      await chip('Station').waitFor();
+    }
+    console.log("Undo after tab change preserved the previous batch");
+    // Hold a tag response after the server has saved it. Reverse the edit,
+    // leave the clip, and return before the first response is acknowledged.
+    await cards.nth(4).click();
+    let releaseTag,committedTag;
+    const held=new Promise(resolve=>{releaseTag=resolve;});
+    const persisted=new Promise(resolve=>{committedTag=resolve;});
+    const edits=[];
+    await page.route("**/api/asset-tags",async route=>{
+      const body=route.request().postDataJSON();
+      edits.push(body.tags);
+      const response=await route.fetch();
+      if(edits.length===1){committedTag();await held;}
+      return route.fulfill({response});
+    });
+    await inputTags.fill('Mistake');
+    await inputTags.press('Enter');
+    await persisted;
+    await chip('Mistake').click();
+    await cards.nth(5).click();
+    await cards.nth(4).click();
+    const removal=page.waitForResponse(r=>r.url().endsWith('/api/asset-tags') && r.request().method()==='POST' && !r.request().postDataJSON().tags.length && r.ok());
+    releaseTag();
+    await removal;
+    await inputTags.waitFor();
+    assert.deepEqual(edits,[['Mistake'],[]]);
+    await chip('Other ingest').waitFor();
+    assert.equal(await chip('Mistake').count(),0);
+    assert.equal(await page.locator('.asset-tags-error').count(),0);
+    await page.unroute("**/api/asset-tags");
+    console.log("Rapid tag reversal persisted while navigating away and back");
     await cards.first().click();
     await saved.waitFor();
     assert.equal(await saved.inputValue(), "Fish under ice at dusk");
@@ -210,22 +263,18 @@ const assert = require("assert/strict");
       copies:[{asset:'a'+i,path:'first/'+i,size:7173000000,available:true,delete:false},
               {asset:'b'+i,path:'repeat/'+i,size:7173000000,delete:i%10===0,premiere:true,available:i%10===0}]
     }));
-    let waiting='queued';
-    const fixture = r=>r.fulfill({json:{groups,paired:true,waiting_for_sync:waiting,checking:56,history:[],unresolved:0}});
+    const fixture = r=>r.fulfill({json:{groups,paired:true,waiting_for_sync:'queued',checking:56,history:[],unresolved:0}});
     await page.route('**/api/duplicates',fixture);
     await click("Duplicates");
     await txt("Delete 7 duplicates permanently · Free 50.21 GB").waitFor();
     const deleteButton=page.getByRole('button',{name:/Delete 7 duplicates/});
-    assert.equal(await deleteButton.isDisabled(),true);
-    await page.getByText(/You can delete these copies once sync finishes/).waitFor();
-    waiting=null;
-    await page.getByText(/You can delete these copies once sync finishes/).waitFor({state:'hidden',timeout:8000});
+    await page.getByText(/You can delete copies with Premiere closed/).waitFor();
     assert.equal(await deleteButton.isEnabled(),true);
     assert.deepEqual(await page.locator('.duplicate-plan tbody td:first-child .duplicate-path').allTextContents(),
       [0,10,20,30,40,50,60].map(i=>'repeat/'+i));
     assert.deepEqual(await page.locator('.duplicate-plan tbody td:nth-child(2) .duplicate-path').allTextContents(),
       [0,10,20,30,40,50,60].map(i=>'first/'+i));
-    assert.doesNotMatch(await page.locator('.duplicate-review').innerText(), /Premiere|repeat\/11\b/);
+    assert.doesNotMatch(await page.locator('.duplicate-review').innerText(), /repeat\/11\b/);
     await page.unroute('**/api/duplicates',fixture);
     await page.reload();
     await click("Duplicates");
@@ -236,7 +285,7 @@ const assert = require("assert/strict");
     const copyUrl=await preview.getAttribute('src');
     assert.ok(keeperUrl && copyUrl && keeperUrl!==copyUrl);
     await page.getByRole("button", {name: /Delete 1 duplicate permanently/}).click();
-    await txt("Deleted 1 duplicate.").waitFor();
+    await page.getByText(/^Deleted 1 duplicate\. Freed /).waitFor();
     await page.reload();
     await page.getByRole('button',{name:'Expand 20261212'}).click();
     await page.getByRole('button',{name:'Expand Card-095'}).click();

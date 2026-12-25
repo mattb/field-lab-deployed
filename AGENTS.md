@@ -1,12 +1,63 @@
 # Field Lab agent instructions
 
-This repository deploys an offline, local media indexer and its OffShoot integration on a filmmaker's Mac. The checkout is source, not the installed application. Read `docs/OPERATIONS.md` and the applicable prompt in `docs/prompts/` before installation or updates.
+Field Lab helps a filmmaker get footage off cards, find and annotate it, back it up and start editing. Assume a long shoot, limited disk space, intermittent internet and an editor who has other work to do. **Make the ordinary workflow easy to finish. Keep the operator's decisions intact. Make the result obvious.**
+
+The checkout contains source. The installed application lives separately. For development, start with [Design for the person on location](#design-for-the-person-on-location). For installation or updates, read `docs/OPERATIONS.md` and the applicable prompt in `docs/prompts/`.
 
 ## Update requests from a repository URL
 
 For a request such as “Update this laptop’s Field Lab installation from https://github.com/mattb/field-lab-deployed”, start at `docs/UPDATE.md`. No large pasted prompt or explicit “adopt backups” phrase is required. Resolve the newest published release INCLUDING prereleases unless a ref is specified, pin it, read its `FIELD-LAB-RELEASE.json`, deploy it and apply its listed workflow migrations. Main-branch code is not itself a published release. Read current repository instructions even when an installed skill is stale.
 
-An unqualified update follows only the selected manifest's scoped migrations. Alpha.22 also updates existing Field Lab Premiere panels under `docs/PREMIERE-UPDATE.md`. Check for an existing installation and stage its CCX before activation. For storage and backups, retain current ingest configuration, existing CCC tasks/filters/endpoints/schedules, Backup binding, registry and assignment records. Do not run historical CCC setup merely because an older migration record is missing/pending. Do not initialize primary ownership or start/finish a cutover during an ordinary update. New primary enrollment and CCC changes require a separate explicit request. Complete independent work and report missing preservation evidence/pending recovery precisely; no expanded pasted prompt is required.
+An unqualified update follows only the selected manifest's scoped migrations. Alpha.23 also updates existing Field Lab Premiere panels under `docs/PREMIERE-UPDATE.md`. Check for an existing installation and stage its CCX before activation. For storage and backups, retain current ingest configuration, existing CCC tasks/filters/endpoints/schedules, Backup binding, registry and assignment records. Do not run historical CCC setup merely because an older migration record is missing/pending. Do not initialize primary ownership or start/finish a cutover during an ordinary update. New primary enrollment and CCC changes require a separate explicit request. Complete independent work and report missing preservation evidence/pending recovery precisely; no expanded pasted prompt is required.
+
+## Design for the person on location
+
+Before changing a workflow, describe what the operator is trying to finish, what they will see when it works and what they can still do if part of it fails. Start from the Desktop shortcut or screen they actually use. Check the last step yourself. Would an editor know the note was saved, the card arrived or the backup finished without asking the developer?
+
+- Give the common case one obvious route. Use the editor's words and the exact labels on screen. Routine work must run locally without Codex, a network connection or a trip to Terminal.
+- Respect the requested scope. A report calls for diagnosis. A review or plan ends before implementation. Bring material tradeoffs about editorial intent, data loss, recurring storage or changed defaults to the user before committing to a design. Never quietly drop a requested capability.
+- **Trust the editor. Repair Field Lab’s understanding of the work.** Moving footage in Finder, reorganizing bins, relinking media and removing clips from Premiere are ordinary editorial decisions. Follow the new location, keep the editor’s arrangement and update Field Lab’s references. If the editor removed a clip from a project, leave it out on the next sync. A disconnected drive can wait until it returns.
+- **Prefer recovery over prevention for reversible problems.** Use what Field Lab already knows to pick up where the editor left off. If one clip is ambiguous, keep working on the others. Ask only when the answer changes what the editor would keep or lose.
+- **Keep the common path simple.** Before adding a hash, signature, repeated check or confirmation, name the realistic loss it prevents. If the only benefit is catching an unlikely, easily repaired mismatch, leave it out. Put that scenario in a test if it teaches us something.
+- Spend effort where a mistake is costly. Compare the selected duplicate with its retained original before deletion. Let unrelated indexing continue. Keep note editing and duplicate cleanup available while the indexer works or Premiere is closed.
+- Treat CPU, battery and disk as production resources. Reuse completed analysis and small previews. Bound background work and cancel obsolete requests. Before adding generated media or caches, account for size, lifetime and cleanup on a multi-terabyte shoot. Never silently render full-size proxies or reprocess a whole shoot to repair one result.
+
+### Show what happened
+
+A click should produce immediate feedback. A slow action should show useful progress. A finished action should report the durable outcome. Preserve the last confirmed result while newer work is pending. Avoid flashing routine polls, indefinite spinners, silent disabled buttons and instructions to refresh repeatedly.
+
+Use calm, specific language. Say what finished, what remains and the easiest next action, if any. Keep filenames or drive names when they help recognition. Keep technical details in diagnostics. Record the failed step and recent outcomes without exposing private paths, transcripts, credentials or operator notes. Never hide a failure to make the screen look reassuring.
+
+| Situation | Example when supported by the evidence |
+| --- | --- |
+| A note is saved locally while Premiere is closed | “Note saved. Premiere will catch up when you open the Field Lab panel.” |
+| Only part of a selection was removed | “Deleted 8 of 10 copies. The other 2 are still selected.” |
+| A server reply was lost | “Checking which copies remain…” Read back the result before offering another action. |
+| A drive is disconnected | “Connect ThunderBlade to play this clip. You can keep browsing.” Use the configured name. |
+
+Label numbers by what they measure. Unique video time should stay constant when extra copies disappear. Time including duplicates should fall. Show pending durations separately. Keep counts, buttons and results scoped to the same selection. A quiet queue alone proves neither a successful backup nor a saved Premiere project.
+
+## Lessons to apply when changing a feature
+
+These are design expectations and regression scenarios. Some came from open findings. Verify the current behavior before claiming a fix.
+
+- **Ingest.** Publish available clips promptly while analysis catches up. Distinguish verified transfers, files discovered, analysis completed and independent backup. Try a failed card arriving after startup, a missing file and a second card arriving during cleanup. Never infer that every file in a folder was verified from one successful receipt.
+- **Editing.** Save the latest intent even if the editor immediately changes clips. Add a tag, remove it before the save returns, switch clips and reopen. Copy B's notes to C and D, copy A's notes to B, leave Notes and return. Undo must identify the operation it reverses and preserve subsequent edits. Keep notes, tags and machine suggestions distinct.
+- **People and search.** Follow an identity through naming, merging, reopening and the next ingest. Apply the same matching policy to migrated and newly named people. Preserve unresolved name conflicts. Distinguish visible people, speakers and mentions. Try “Sam says…”, “Sam without Jordan”, a literal quote and a paraphrase. Collapse repeat hits before limiting results. Keep unverified suggestions out of confirmed matches.
+- **Playback and sound.** Switch from a slow 360° clip to an ordinary video. The newest selection wins. Use an available matching LRF for DJI preview and analysis. Leave OSVs untouched and out of automatic Premiere delivery. Check late microphones, clips spanning cards and empty transcripts. Preserve usable camera sound and editable mic tracks. Mute only reliably isolated timecode.
+- **Premiere.** Treat the project as an editor's working document. Try moved bins, renamed clips, offline media, reopened projects and a crash between import and metadata saves. Reconcile what Premiere actually saved before replaying work. A changed runtime ID alone cannot establish replacement. Preserve edits and pairing. Let unaffected footage through and report exceptions separately.
+- **Cleanup.** Exercise a small selection in a large list during indexing. Check both the removed and retained paths on disk, notes, tags and eventual Premiere relinking. A refresh must never widen a selection. A lost reply must never automatically repeat a destructive action. Recover interrupted work before reporting totals.
+- **Backups.** Trace the Desktop shortcut through the actual Mac commands to the intended CCC task. Test a normal registry with no pending cutover as well as an interrupted handover. Confirm the source, destination, exclusions and restore outcome. A working CLI does not prove a working shortcut. Follow [rotation policy](docs/BACKUP-ROTATION.md) for new dedicated tasks. Preserve existing policies on update.
+
+## Adversarial review before delivery
+
+Scale the review to the change. For work involving originals, persistent edits, integrations or recovery, use independent buddy agents. For a user-facing workflow, give one reviewer only the operator's goal and visible steps. Ask another to trace the code and try to falsify the result. Have them report evidence before converging on a fix. Review findings independently.
+
+1. Reproduce the reported sequence on the affected version when possible. Separate the observed symptom, a reproduced mechanism and the cause confirmed on the field machine. Capture a regression test that fails for the right reason.
+2. Exercise ordinary actions in combination. Navigate before a save returns, add a card while browsing, disconnect and reconnect a drive, or reopen after a partial operation. Choose relevant cases. Use realistic counts and timings with small disposable fixtures and respect the available disk budget.
+3. Test through the real entry point. For UI changes, inspect the built screen and connect the browser to the real local service. For destructive work, check exactly what changed and what survived after restart. For native integrations, exercise the real host when authorized. Keep destructive fault injection confined to approved disposable environments.
+4. Prioritize by likelihood, consequence and recovery effort. Lead with silent loss, misleading success and blocked everyday work. Rare but serious losses deserve attention. Defer contrived races with easy recovery. Remove proposed checks that cost the operator more than they protect. Never turn the test plan into a checklist for the filmmaker.
+5. Repeat the failing workflow after the change and check neighboring features. Run the relevant CI suites, including controller contention and shutdown when changing locks. Report the outcome, evidence, remaining uncertainty and any decision needed. A passing mock, successful HTTP response or green CI run establishes only what it exercised.
 
 ## Scope and storage
 
@@ -23,7 +74,7 @@ An unqualified update follows only the selected manifest's scoped migrations. Al
 - Do not format/eject cards, delete/move original media, change filesystem permissions globally, clear an index, merge people, rename identities, or reset a project as an installation workaround.
 - Metadata, identity labels, audit history and chat live in project SQLite databases. Never overwrite them with fixtures or a database from a release. For a database backup use SQLite's backup API, not a raw copy of a live `.sqlite3` file that omits its WAL.
 - Code rollback does not undo database migrations. Follow the documented compatibility and backup checks; never blindly restore an older metadata database over subsequent operator edits.
-- Keep CCC unchanged during an explicitly software-only update. Alpha.22 normal updates also keep CCC unchanged through preservation-only adoption; do not replay earlier manifest migrations that configured tasks. CCC configuration requires a separate explicit request. Installation does not authorize deleting a backup's files or enabling a mirror's deletion policy.
+- Keep CCC unchanged during an explicitly software-only update. Alpha.23 normal updates also keep CCC unchanged through preservation-only adoption; do not replay earlier manifest migrations that configured tasks. CCC configuration requires a separate explicit request. Installation does not authorize deleting a backup's files or enabling a mirror's deletion policy.
 
 ## Evidence and reporting
 

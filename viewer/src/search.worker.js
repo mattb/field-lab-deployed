@@ -3,7 +3,7 @@ import {selectPrebuilt,selectStaticPrebuilt} from './prebuilt-vectors.js';
 import {gateReranked,gateImages,preserveMetadataMatches} from './search-quality.js';
 import {createLocalInference} from './local-inference.js';
 import {createIndexes,addTextVector,addImageVector,searchText,searchImages} from './search-index.js';
-import {safeLocalUrl} from './data.js';
+import {matchText,safeLocalUrl} from './data.js';
 import {cacheGet,cachePut,contentKey,imageKey} from './cache.js';
 let docs=[],byId=new Map(),indexes=null,pending=null,latest=0,working=false,embed=null,reranker=null,rerankTokenizer=null;
 let clipText=null,clipVision=null,clipTokenizer=null,clipProcessor=null,RawImage=null;
@@ -15,7 +15,7 @@ let revisions={},embeddedCount=0,imageCount=0,localInference=null;
 const queryCache=new Map(),send=(type,data)=>self.postMessage({type,...data}),pause=()=>new Promise(r=>setTimeout(r,0));
 const status=(phase,label,extra={})=>send('status',{phase,label,done:cursor+imageCursor,total:embeddingDocs.length+imageDocs.length,cacheHits,...extra});
 function normalized(data){let length=0;for(const x of data)length+=x*x;length=Math.sqrt(length)||1;return Float32Array.from(data,x=>x/length);}
-function emitResults(job,rows,stage,started){if(job.id!==latest)return;if(job.global){job.global[job.mode==='images'?'images':'text']=rows;rows=mergeGlobalResults(job.global.text,job.global.images);stage='all';}send('results',{id:job.id,stage,results:rows.map(r=>({...byId.get(r.id),...r})),elapsed:performance.now()-started,partial:job.global?cursor<embeddingDocs.length||imageCursor<imageDocs.length:job.mode==='images'?imageCursor<imageDocs.length:cursor<embeddingDocs.length});}
+function emitResults(job,rows,stage,started){if(job.id!==latest)return;if(job.global){job.global[job.mode==='images'?'images':'text']=rows;rows=mergeGlobalResults(job.global.text,job.global.images);stage='all';}send('results',{id:job.id,stage,results:rows.map(r=>{const doc=byId.get(r.id);return {...doc,...r,text:matchText(doc,job.query)};}),elapsed:performance.now()-started,partial:job.global?cursor<embeddingDocs.length||imageCursor<imageDocs.length:job.mode==='images'?imageCursor<imageDocs.length:cursor<embeddingDocs.length});}
 async function cached(key,size){if(!cacheEnabled)return null;try{const v=await cacheGet(key);if(v?.vector?.length===size){cacheHits++;return Float32Array.from(v.vector);}}catch{cacheEnabled=false;send('warning',{message:'The search index cannot be saved in this browser. It still works for this session.'});}return null;}
 async function persist(key,vector){if(cacheEnabled)try{await cachePut(key,{vector:Array.from(vector),saved:Date.now()});}catch{cacheEnabled=false;}}
 async function initialize(message){
@@ -74,7 +74,7 @@ async function runQuery(job){
   const rows=await searchText(indexes.text,job.query,job.filters,vector);
   if(job.id!==latest)return;
   if(!rows.length){emitResults(job,[],'reranked',started);return;}
-  const candidates=rows.slice(0,localInference?160:40),texts=candidates.map(r=>{const d=byId.get(r.id);return d.kind==='file'?`${d.title} ${d.path}`:d.text;});
+  const candidates=rows.slice(0,localInference?160:40),texts=candidates.map(r=>matchText(byId.get(r.id),job.query));
   let scores;if(localInference){scores=await localInference.rerank(job.query,texts);}else{const inputs=rerankTokenizer(texts.map(()=>job.query),{text_pair:texts,padding:true,truncation:true,max_length:256});const {logits}=await reranker(inputs);scores=logits.data;}if(job.id!==latest)return;
   candidates.forEach((r,i)=>r.rerankScore=Number(scores[i]));emitResults(job,preserveMetadataMatches(gateReranked(candidates,MIN_RERANK_LOGIT),lex,docs,job.query),'reranked',started);
  }catch(e){send('warning',{message:`Meaning search paused: ${e.message}. Showing keyword matches.`});emitResults(job,lex,'text',started);}

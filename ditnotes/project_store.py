@@ -224,7 +224,7 @@ class ProjectStore(OperatorEdits,UnifiedPeopleMixin,FaceStoreMixin):
         tags=[dict(r) for r in self.db.execute('''SELECT t.id,t.name FROM asset_tags a
           JOIN tag_vocabulary t ON t.id=a.tag_id WHERE a.content_id=? ORDER BY a.position,t.id''',(content_id,))]
         return {'content_id':content_id,'tags':tags,'vocabulary':self.tag_vocabulary() if vocabulary else [],'revision':row[0] if row else 0}
-    def set_asset_tags(self,content_id,tags,base_revision,*,vocabulary=True):
+    def set_asset_tags(self,content_id,tags,base_revision,*,vocabulary=True,base_content_id=None,base_tags=None):
         content_id=_text(content_id,128)
         if not isinstance(tags,list) or len(tags)>MAX_ASSET_TAGS:raise ValueError('Provide at most 64 tags')
         if isinstance(base_revision,bool) or not isinstance(base_revision,int) or base_revision<0:
@@ -233,9 +233,20 @@ class ProjectStore(OperatorEdits,UnifiedPeopleMixin,FaceStoreMixin):
         for value in tags:
             key,name=normalized_tag(value);requested.setdefault(key,name)
         with self._transaction():
-            content_id=self.resolve_content(content_id)
+            original=content_id
+            content_id=self.resolve_content(original)
             current=self.asset_tags(content_id,vocabulary=vocabulary)
-            if current['revision']!=base_revision:raise TagConflict(current)
+            if original!=content_id and base_content_id==original and isinstance(base_tags,list):
+                # Verification can bind a provisional clip between two keystrokes.
+                # Apply only the user's changes to the tags shared with its other copies.
+                before={normalized_tag(name)[0] for name in base_tags}
+                removed=before-requested.keys()
+                merged=dict(normalized_tag(tag['name']) for tag in current['tags'])
+                for key in removed:merged.pop(key,None)
+                merged.update((key,name) for key,name in requested.items() if key not in before)
+                if len(merged)>MAX_ASSET_TAGS:raise ValueError('Provide at most 64 tags')
+                requested=merged
+            elif current['revision']!=base_revision:raise TagConflict(current)
             wanted_ids=[self._tag_id(key) for key in requested]
             if wanted_ids==[r['id'] for r in current['tags']]:return current
             # Suggestions retain the first project spelling once selected. Their

@@ -183,6 +183,7 @@ class _ProjectServer(ThreadingHTTPServer):
         from .multivolume import MultiVolumeLibrary
         self.diagnostics = Diagnostics()
         self.media_routes = {}
+        self.osmo_states = {}
         self.shoot_library=shoot_library or MultiVolumeLibrary.discover(tool_root)
         offline_bootstrap=False
         self.primary_id=None
@@ -630,7 +631,10 @@ class _Handler(BaseHTTPRequestHandler):
             return serve(self, root, relative, catalog, query, head)
         if Path(relative).suffix.lower() == '.osv' and query.startswith('osmo='):
             from .osmo import serve_preview
-            return serve_preview(self, root, relative, query, head)
+            states = self.server.osmo_states
+            if root not in states:
+                states[root] = _JSONFile(root, '_DIT_NOTES/state.json', {})
+            return serve_preview(self, root, relative, query, head, states[root])
         return self._file(root, relative, head)
 
     def _file(self, root: Path, relative: str, head: bool):
