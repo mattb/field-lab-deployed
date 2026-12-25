@@ -174,3 +174,31 @@ class SupportHistory(unittest.TestCase):
                     d.close()
                 self.assertTrue(d.write_failed)
                 self.assertFalse(d.writer.is_alive())
+
+    def test_duplicate_outcome_survives_refresh_and_restart_without_media_paths(self):
+        with TemporaryDirectory() as temp:
+            runtime = Path(temp)
+            d = Diagnostics()
+            d.start_history(runtime)
+            server = SimpleNamespace(project=runtime, tool_root=runtime, metadata=None, shoot_library=None)
+            request = SimpleNamespace(path='/api/duplicates', command='POST', response_code=409)
+            try:
+                d.begin(request)
+                d.response(request, dict(error='PRIVATE', selected_count=2, removed=1,
+                                        freed_bytes=72, cleanup_issue='storage', path='PRIVATE'),409)
+                d.end(request)
+                d.response(SimpleNamespace(path='/api/duplicates', command='GET'),
+                           dict(groups=[], checking=0, unresolved=0), 200)
+                rows = d.export(server)['duplicate_cleanup']
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]['issue'], 'storage')
+                self.assertEqual((rows[0]['selected_count'],rows[0]['removed'],rows[0]['freed_bytes']), (2,1,72))
+            finally:
+                d.close()
+            again = Diagnostics()
+            again.start_history(runtime)
+            try:
+                self.assertEqual(again.sessions[-1]['cleanup'], rows)
+                self.assertNotIn('PRIVATE', json.dumps(again.sessions))
+            finally:
+                again.close()

@@ -155,9 +155,11 @@ Once Premiere confirms a save, you can edit the sequence. Later metadata changes
 
 The Library shows each verified clip once per drive. Expand **2 locations** under the clip title to see both paths. While the background check runs, new clips can appear separately. Grouping leaves every file on disk.
 
-After transfers, indexing and backups finish, choose the connected drive in the Library and open **Duplicates**. Each row lists the extra file under **Delete** and its original under **Keep**. All eligible copies start checked when you open the list. Uncheck any you want to keep, or choose **Deselect all** and tick individual copies. **Select all** checks the whole list again. Use **Preview** to compare both locations. **Delete … permanently** applies only to checked copies. The count and size update as you choose. Shared storage blocks and snapshots can reduce the space recovered. There is no Trash or Undo.
+After transfers and backups finish, choose the connected drive in the Library and open **Duplicates**. AI indexing can keep running. Each row lists the extra file under **Delete** and its original under **Keep**. All eligible copies start checked when you open the list. Uncheck any you want to keep, or choose **Deselect all** and tick individual copies. **Select all** checks the whole list again. Use **Preview** to compare both locations. **Delete … permanently** applies only to checked copies. The count and size update as you choose. Shared storage blocks and snapshots can reduce the space recovered. There is no Trash or Undo.
 
 Field Lab keeps the earliest OffShoot transfer, using dated folders and card order when transfer times are missing or tied. It compares each later file byte for byte with the retained original, checks the recorded SHA-256 and checks that the original is still present and unchanged immediately before deletion. Missing or changed originals block removal.
+
+Leave the list open while the timer runs. New duplicates found during indexing stay unchecked. When the check finishes, the Library shows how many copies it deleted and their total size. If cleanup stops partway through, it reloads the list and keeps the remaining selections. Check those before trying again.
 
 You can delete verified copies while Premiere is closed, syncing or paused. On the next sync, Field Lab updates the paired project to use the originals. Clips may appear offline until then. Both clips can remain in the project so cuts using either one still work. If Premiere asks about missing media when opening the project, you can leave those clips offline and let the Field Lab panel reconnect them. For a microphone on another drive, connect both drives.
 
@@ -169,7 +171,7 @@ If interrupted, reconnect the drive and start Field Lab AI Progress. The next in
 
 Double-click **Field Lab Library** on the Desktop and choose **Export diagnostics** in the header. If possible, do this while the problem is happening. Send the downloaded JSON to support with the time and what you clicked. If the Library won’t open, take a photo of **Field Lab AI Progress** and include the time.
 
-The report covers the current session and brief summaries of up to three earlier sessions. It includes save outcomes, indexing progress, audio matches, duplicate counts, Osmo previews, Premiere sync, storage and software versions. It leaves out footage, paths, names, note text, transcripts and credentials. The file stays on your laptop until you share it.
+The report covers the current session and brief summaries of up to three earlier sessions. It includes save outcomes, indexing progress, audio matches, duplicate counts and cleanup outcomes, Osmo previews, Premiere sync, storage and software versions. It leaves out footage, paths, names, note text, transcripts and credentials. The file stays on your laptop until you share it.
 
 If Premiere paused while creating a bin, open the paired project and updated Field Lab panel in Premiere. In the Library choose **Premiere → Retry sync** and look for **Last save confirmed**. Keep the existing project and card contents intact.
 

@@ -1,6 +1,6 @@
 """Verify and remove exact recopies on one connected primary."""
 from collections import defaultdict
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
 import ctypes
 import hashlib
 import hmac
@@ -14,6 +14,7 @@ import time
 from urllib.parse import urlsplit
 import uuid
 
+from .project_retry import retry_project, is_project_busy
 from .atomic import atomic_json, fsync_dir
 from .library import MEDIA_EXTENSIONS, NOTES, _analysis_lock, _catalog, _lock, _sha, _stat
 
@@ -60,7 +61,7 @@ def _journal(notes):
 
 def _database(notes, identity, *, writing=False):
     mode = 'rw' if writing else 'ro'
-    db = sqlite3.connect((notes / 'project.sqlite3').as_uri() + '?mode=' + mode, uri=True, timeout=2)
+    db = sqlite3.connect((notes / 'project.sqlite3').as_uri() + '?mode=' + mode, uri=True, timeout=10 if writing else 2)
     try:
         if writing:
             db.execute('BEGIN IMMEDIATE')
@@ -134,12 +135,20 @@ def _redirects(project, records, db):
     return result
 
 
+@contextmanager
+def _cleanup_lock(notes):
+    # Wait for a brief inventory write, never retry an unlink or wait on inference.
+    with ExitStack() as stack:
+        retry_project(lambda: stack.enter_context(_lock(notes)))
+        yield
+
+
 def review(project, *, include_redirects=True):
     notes = _notes(project)
     # A previous attempt may have run out of space after removing a copy.
     # Recover before offering a new plan, even if there's no new ingest.
     if os.path.lexists(notes / '.quarantine' / 'cleanup.json'):
-        with _lock(notes):
+        with _cleanup_lock(notes):
             _settle_cleanup(project)
     info = _read(notes / 'project.json')
     identity = info['id']
@@ -275,12 +284,12 @@ def recover_locked(project):
     return conflicts
 
 
-def change(project, request, check=lambda: None):
+def change(project, request, check=lambda: None, *, outcome=None):
     notes = _notes(project)
     if request['action'] == 'delete':
         raise ValueError('Reload the Library to choose which copies to delete.')
     if request['action'] == 'delete_selected':
-        return _delete(project, request, check)
+        return _delete(project, request, check, outcome)
     with _analysis_lock(notes), _lock(notes):
         check()
         if recover_locked(project):
@@ -355,34 +364,62 @@ def handle(handler, head, post=False):
     if host not in (f'localhost:{server.server_port}', f'127.0.0.1:{server.server_port}'):
         handler._json({'error':'Open the local Library.'}, head, 403)
         return True
+    outcome = {}
+    removed = None
     try:
-        removed = None
         if post:
             if (handler.headers.get('Origin') != 'http://' + host or
                     not hmac.compare_digest(handler.headers.get('X-Field-Lab-CSRF',''), token)):
-                handler._json({'error':'Refresh the Library and retry.'}, head, 403)
+                handler._json({'error':'The Library restarted. Check the selected copies and try again.', 'cleanup_issue':'session'}, head, 403)
                 return True
             size = int(handler.headers.get('Content-Length','0'))
             # A large shoot can have thousands of explicitly selected copy IDs.
-            if not 0 < size <= 1024 * 1024:
+            if not 0 < size <= 8 * 1024 * 1024:
                 raise ValueError('Select fewer copies and try again.')
             request = json.loads(handler.rfile.read(size))
+            if not isinstance(request, dict):
+                raise ValueError('Choose the copies to delete and try again.')
+            if request.get('action') == 'delete_selected':
+                selected = request.get('selected')
+                outcome.update(removed=0, freed_bytes=0,
+                               selected_count=len(selected) if isinstance(selected, list) else 0)
             def check():
                 if hasattr(server, 'library'):
                     server.library.require_profile(server.primary)
                 elif getattr(server, 'check_project', None) is not None:
                     server.check_project()
-            removed = change(server.project, request, check)
-            server.metadata.changed.set()
-        handler._json({**review(server.project), 'token':token, 'removed':removed}, head)
-    except (sqlite3.Error, OSError, KeyError, TypeError):
-        handler._json({'error':'Cleanup paused. Check the drive connection and reopen Duplicates.'}, head, 409)
-    except (RuntimeError, ValueError) as error:
-        message = str(error)
-        if message == 'Another process is updating this project':
-            message = 'Field Lab is indexing footage. Retry when the current ingest finishes.'
-        handler._json({'error':message}, head, 409)
+            try:
+                removed = change(server.project, request, check, outcome=outcome)
+            finally:
+                if removed is not None or outcome.get('removed'):
+                    server.metadata.changed.set()
+        result = review(server.project)
+    except (sqlite3.Error, OSError, KeyError, TypeError, RuntimeError, ValueError) as error:
+        reason, message = _cleanup_error(error)
+        if outcome.get('removed') and outcome['removed'] == outcome['selected_count']:
+            message = 'Reopen Duplicates to see the updated list.'
+        handler._json(dict(error=message, cleanup_issue=reason, **outcome), head, 409)
+    else:
+        handler._json({**result, 'token':token, 'removed':removed, **outcome}, head)
     return True
+
+
+def _cleanup_error(error):
+    if is_project_busy(error) or isinstance(error, sqlite3.OperationalError) and 'locked' in str(error):
+        return 'busy', 'The Library is still updating. Try deleting the remaining copies in a moment.'
+    if isinstance(error, sqlite3.Error):
+        return 'database', 'Reopen the Library to finish updating the list.'
+    if isinstance(error, OSError):
+        return 'storage', 'Check that the ingest drive is connected and writable, then try again.'
+    if isinstance(error, ValueError):
+        message = str(error)
+        if 'file list changed' in message:
+            return 'selection', 'A selected pair changed. Check the remaining selections before deleting.'
+        if 'no longer match' in message or 'file changed' in message:
+            return 'mismatch', 'A file changed. Field Lab kept that pair. Check it in Finder.'
+        if message and not isinstance(error, json.JSONDecodeError):
+            return 'review', message
+    return 'project', 'Open the original project in the Library and try again.'
 
 
 def _unchanged(path, expected, *, moved=False):
@@ -507,7 +544,23 @@ def _settle_cleanup(project, db=None):
     fsync_dir(journal.parent)
 
 
-def _delete(project, request, check):
+def _selected_pairs(snapshot, selected):
+    pairs = {}
+    for group in snapshot['groups']:
+        for copy in group['copies']:
+            asset = copy['asset']
+            if asset not in selected:
+                continue
+            if not copy['delete'] or asset in pairs:
+                raise ValueError('The file list changed. Refresh Duplicates.')
+            pairs[asset] = dict(asset=asset, keep=group['keep'], digest=group['digest'],
+                                keep_path=group['copies'][0]['path'], path=copy['path'], size=group['size'])
+    if pairs.keys() != selected:
+        raise ValueError('The file list changed. Refresh Duplicates.')
+    return pairs
+
+
+def _delete(project, request, check, outcome):
     selection = request.get('selected')
     if not isinstance(selection, list) or not selection or not all(isinstance(x, str) and x for x in selection):
         raise ValueError('Choose at least one duplicate to delete.')
@@ -516,18 +569,24 @@ def _delete(project, request, check):
         raise ValueError('The file list changed. Refresh Duplicates.')
     notes = _notes(project)
     check()
-    # Fail quickly if AI owns the project, before reading gigabytes.
-    with _analysis_lock(notes), _lock(notes):
+    with _cleanup_lock(notes):
+        check()
         if recover_locked(project):
             raise ValueError('Check the interrupted move in Finder.')
         snapshot = review(project, include_redirects=False)
     identity = snapshot['project']
-    if identity != request.get('project') or snapshot['plan'] != request.get('plan'):
-        raise ValueError('The file list changed. Refresh Duplicates.')
-    # Resolve the entire selection before any media comparisons.
-    matches = [c for g in snapshot['groups'] for c in g['copies'] if c['asset'] in selected]
-    if (len(matches) != len(selected) or {c['asset'] for c in matches} != selected
-            or any(not c['delete'] for c in matches)):
+    if identity != request.get('project'):
+        raise ValueError('Project changed. Refresh Duplicates.')
+    pairs = _selected_pairs(snapshot, selected)
+    if 'pairs' in request:
+        offered = request['pairs']
+        if (not isinstance(offered, list) or len(offered) != len(selected)
+                or any(not isinstance(row, dict) or not isinstance(row.get('asset'), str)
+                       or type(row.get('size')) is not int for row in offered)
+                or {row['asset']: row for row in offered} != pairs):
+            raise ValueError('The file list changed. Refresh Duplicates.')
+    elif snapshot['plan'] != request.get('plan'):
+        # A tab opened before the update only knows the whole-list fingerprint.
         raise ValueError('The file list changed. Refresh Duplicates.')
     records = _read(notes / 'state.json')['paths']
     items = []
@@ -555,9 +614,12 @@ def _delete(project, request, check):
     if any(not _unchanged(_source(project,item[field]), records[item[field]]['stat'])
            for item in items for field in ('path','keep')):
         raise ValueError('A file changed. Refresh Duplicates.')
-    with _analysis_lock(notes), _lock(notes):
+    with _cleanup_lock(notes):
         check()
-        if recover_locked(project) or review(project, include_redirects=False)['plan'] != snapshot['plan']:
+        if recover_locked(project):
+            raise ValueError('Check the interrupted move in Finder.')
+        current = review(project, include_redirects=False)
+        if current['project'] != identity or _selected_pairs(current, selected) != pairs:
             raise ValueError('The file list changed. Refresh Duplicates.')
         folder = notes / '.quarantine'
         folder.mkdir(mode=0o700, exist_ok=True)
@@ -572,7 +634,7 @@ def _delete(project, request, check):
                     expected = records[item['keep']]['stat']
                     held = folder / (item['id'] + '.bin')
                     if not _unchanged(source, item['stat']) or not _unchanged(original, expected):
-                        continue
+                        raise ValueError('A file changed. Refresh Duplicates.')
                     # Isolate the exact inode before unlinking. A path replacement
                     # cannot trick us into deleting the incoming file.
                     with original.open('rb') as retained:
@@ -588,8 +650,11 @@ def _delete(project, request, check):
                             if os.path.lexists(held):
                                 _move(held, source)
                             raise
-                        fsync_dir(folder)
                         removed += 1
+                        if outcome is not None:
+                            outcome['removed'] = removed
+                            outcome['freed_bytes'] += item['stat']['size']
+                        fsync_dir(folder)
             except Exception:
                 # A cancelled or interrupted request can have already removed
                 # earlier copies. Publish those and restore any unfinished move.

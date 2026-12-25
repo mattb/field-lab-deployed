@@ -2,6 +2,16 @@
 
 Read the entries after the installed version through the selected target before updating. Version boundaries below were checked against Git commits, remote tag targets and published GitHub release metadata; dates for published releases use America/Los_Angeles. A withdrawn draft is not an install target. Detailed historical documents may describe development evidence rather than recipient-machine acceptance.
 
+## v0.1.0-alpha.22 — 2026-12-24
+
+[Release notes](docs/RELEASE-v0.1.0-alpha.22.md) · [Changes since alpha.21](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.21...v0.1.0-alpha.22)
+
+- Local Chrome testing confirmed two selected copies removed and 108 unchecked copies preserved during simulated indexing. Field laptop verification remains pending. No new model downloads or schema changes. Rolling back cannot restore deleted copies.
+
+- Delete selected duplicates while AI indexing continues. An unrelated card arriving during the check no longer cancels your selection. Field Lab still compares each selected copy byte for byte with its original.
+- The Library shows elapsed time, the number of copies removed and their total size. If cleanup stops, it refreshes the list once, keeps remaining selections and explains what happened. **Export diagnostics** includes recent cleanup outcomes without filenames.
+- Update the Library service and viewer together. Reload any open Library tabs to use the new selection controls. No reindex, Premiere update or changes to OffShoot or CCC are required.
+
 ## v0.1.0-alpha.21 — 2026-12-24
 
 [Release notes](docs/RELEASE-v0.1.0-alpha.21.md) · [Changes since alpha.20](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.20...v0.1.0-alpha.21)

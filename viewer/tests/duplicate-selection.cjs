@@ -19,14 +19,14 @@ function pair(i) {
     const errors=[],posts=[];
     page.on('pageerror',error=>errors.push(String(error)));
     const redirects=[];
-    let waiting="error",revision=1,groups=Array.from({length:110},(_,i)=>pair(i));
+    let shoot=null,failure=null,waiting="error",revision=1,groups=Array.from({length:110},(_,i)=>pair(i));
     await page.route('**/*',route=>{
       const request=route.request(), name=new URL(request.url()).pathname;
       if(name==='/api/premiere/status')return route.fulfill({json:{
         paired:true,state:waiting||'saved',native_project_path:'/test/Example.prproj',
         pending:waiting?[{status:waiting,operation_id:'op',message:'Check the project.'}]:[]
       }});
-      if(name==='/api/catalog') {
+      if(name==='/api/catalog'||name==='/api/shoot/catalog') {
         const etag='"revision-'+revision+'"';
         if(request.headers()['if-none-match']===etag)return route.fulfill({status:304});
         const assets=groups.flatMap(group=>group.copies.map(c=>({
@@ -34,21 +34,36 @@ function pair(i) {
         })));
         return route.fulfill({headers:{ETag:etag},json:{project:{id:'test'},catalog_revision:revision,assets}});
       }
-      if(name==='/api/duplicates') {
-        let removed;
+      if(name.endsWith('/api/duplicates')) {
+        let removed,freed_bytes;
         if(request.method()==='POST') {
           const body=request.postDataJSON();
           posts.push(body);
           const ids=new Set(body.selected);
+          if(failure==='busy'){
+            failure=null;
+            return route.fulfill({status:409,json:{error:'Finishing an ingest. Please try again.',removed:0,freed_bytes:0}});
+          }
+          if(failure==='partial'){
+            failure=null;
+            groups=groups.filter(group=>group.copies[1].asset!=='later-2');
+            revision++;
+            return route.fulfill({status:409,json:{error:'One clip changed.',removed:1,freed_bytes:3e6}});
+          }
+          if(failure==='lost'){
+            failure=null;
+            return route.abort();
+          }
+          freed_bytes=groups.reduce((sum,g)=>sum+(ids.has(g.copies[1].asset)?g.size:0),0);
           for(const {copies} of groups)if(ids.has(copies[1].asset))redirects.push({path:copies[1].path,keep:copies[0].path});
           groups=groups.filter(group=>!ids.has(group.copies[1].asset));
           removed=ids.size;
           revision++;
         }
         return route.fulfill({json:{project:'test',token:'token',plan:'plan-'+revision,
-          groups,paired:true,redirects,waiting_for_sync:waiting,history:[],checking:0,unresolved:0,removed}});
+          groups,paired:true,redirects,waiting_for_sync:waiting,history:[],checking:0,unresolved:0,removed,freed_bytes}});
       }
-      if(name==='/api/shoot')return route.fulfill({status:404});
+      if(name==='/api/shoot')return shoot ? route.fulfill({json:shoot}) : route.fulfill({status:404});
       if(name.startsWith('/api/'))return route.fulfill({json:{}});
       if(name==='/')return route.fulfill({path:path.join(root,'index.html')});
       if(name.startsWith('/assets/'))return route.fulfill({path:path.join(root,name)});
@@ -73,6 +88,9 @@ function pair(i) {
     await remove.click();
     await row(0).waitFor({state:'detached'});
     assert.deepEqual(posts[0].selected,['later-0','later-1']);
+    assert.deepEqual(posts[0].pairs,[0,1].map(i=>({asset:'later-'+i,keep:'original-'+i,keep_path:'day-one/'+i+'.MP4',
+      digest:'content-'+i,path:'day-two/'+i+'.MP4',size:(i+1)*1e6})));
+    assert.match(await panel.innerText(),/Deleted 2 duplicates. Freed 3.00 MB/);
     assert.equal(await boxes.count(),108);
     await panel.locator('summary').first().click();
     assert.match(await panel.locator('details').innerText(),/day-one\/0.MP4/);
@@ -105,6 +123,49 @@ function pair(i) {
     assert.equal(await boxes.count(),106);
     assert.equal(await selected(),0);
     assert.equal(await remove.count(),0);
+    for(const i of [2,4])await row(i).check();
+    failure='busy';
+    await remove.click();
+    await panel.getByText('No copies deleted.').waitFor();
+    await remove.waitFor();
+    assert.equal(await selected(),2);
+    assert.match(await panel.innerText(),/Finishing an ingest/);
+    assert.equal(posts.length,3);
+    failure='partial';
+    await remove.click();
+    await row(2).waitFor({state:'detached'});
+    assert.equal(await selected(),1);
+    assert(await row(4).isChecked());
+    assert.match(await panel.innerText(),/Deleted 1 duplicate. Freed 3.00 MB/);
+    assert.match(await panel.innerText(),/One clip changed/);
+    assert.equal(posts.length,4);
+    failure='lost';
+    await remove.click();
+    await panel.getByText(/couldn’t be confirmed/).waitFor();
+    await remove.waitFor();
+    assert.equal(await selected(),1);
+    assert.equal(posts.length,5);
+    await remove.click();
+    await row(4).waitFor({state:'detached'});
+    assert.deepEqual(posts[5].selected,['later-4']);
+    assert.equal(posts.length,6);
+    // Temporarily disconnect a drive, then reconnect with a newly added pair.
+    shoot={profiles:[{id:'primary',label:'Primary',available:true}]};
+    await page.reload({waitUntil:'domcontentloaded'});
+    await page.getByText('Duplicates',{exact:true}).first().click();
+    await button('Deselect all').click();
+    await row(6).check();
+    shoot.profiles[0].available=false;
+    await page.locator('.topbar .refresh').click();
+    await page.getByText(/Choose a connected volume/).waitFor();
+    groups=[pair(111),...groups];
+    revision++;
+    shoot.profiles[0].available=true;
+    await page.locator('.topbar .refresh').click();
+    await row(111).waitFor();
+    assert.equal(await selected(),1);
+    assert(await row(6).isChecked());
+    assert.equal(posts.length,6);
     assert.deepEqual(errors,[]);
     console.log('Passed 110 pairs, bulk toggles, exclusions, live totals, reordered refresh and exact selected IDs.');
   } finally {await browser.close();}

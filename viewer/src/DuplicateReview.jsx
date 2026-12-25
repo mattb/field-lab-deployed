@@ -3,11 +3,20 @@ import {apiPath} from './multivolume';
 import {CleanVideo,useStereoPreview} from './CleanVideo.jsx';
 import {OsmoPlayer} from './OsmoPlayer.jsx';
 import {duplicatePreview} from './duplicate-preview.js';
+import {checkedPairs,deletion,deletionResult,pairs,size} from './duplicate-selection.js';
 import './duplicates.css';
 
-function size(bytes) {
-  if (bytes >= 1e9) return (bytes / 1e9).toFixed(2) + ' GB';
-  return (bytes / 1e6).toFixed(2) + ' MB';
+function DeleteProgress({count,total}) {
+  const [seconds,setSeconds]=useState(0);
+  useEffect(()=>{
+    const started=Date.now();
+    const timer=setInterval(()=>setSeconds(Math.floor((Date.now()-started)/1000)),1000);
+    return ()=>clearInterval(timer);
+  },[]);
+  return <strong className="duplicate-progress" role="status">
+    Checking and deleting {count} {count===1?'copy':'copies'} · {size(total)}
+    <span aria-hidden="true"> · {Math.floor(seconds/60)}:{String(seconds%60).padStart(2,'0')}</span>
+  </strong>;
 }
 
 function CopyPlayer({media}) {
@@ -46,29 +55,19 @@ function ComparePair({catalog,apiBase,copy,original}) {
   </td></tr>;
 }
 
-function pairs(data) {
-  // Each row corresponds to one physical copy, even in groups of three or more.
-  const candidates = [];
-  for (const group of data?.groups || []) {
-    const original = group.copies.find(copy => copy.asset === group.keep);
-    for (const copy of group.copies) {
-      if (copy.delete) candidates.push({copy, original, bytes:group.size,
-        key:JSON.stringify([data.project, group.digest, group.keep, copy.asset, copy.path])});
-    }
-  }
-  return candidates;
-}
-
 export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}) {
   const [expanded,setExpanded] = useState(null);
   const [data, setData] = useState(null);
-  const [removed,setRemoved] = useState(null);
+  const [outcome,setOutcome] = useState('');
+  const [notice,setNotice] = useState('');
   const [deleting,setDeleting] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [selection,setSelection] = useState(new Set());
+  // A disconnected drive temporarily clears data. Only a new component
+  // (a new project view) should select every copy again.
+  const [selection,setSelection] = useState(null);
   const candidates = pairs(data);
-  const selected = candidates.filter(row => selection.has(row.key));
+  const selected = candidates.filter(row => selection?.has(row.key));
   function toggle(key) {
     setSelection(previous => {
       const next = new Set(previous);
@@ -78,41 +77,73 @@ export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}
     });
   }
   const count = candidates.length;
-  const total = selected.reduce((sum,row) => sum + row.bytes, 0);
+  const total = selected.reduce((sum,row) => sum + row.pair.size, 0);
   const endpoint = apiPath(apiBase, '/api/duplicates');
   const fetched = useRef(null);
-  async function load(action, signal) {
+  const active = useRef(null);
+  async function load(action) {
+    if (active.current) return;
+    const controller = new AbortController();
+    const {signal} = controller;
+    active.current = controller;
     fetched.current = catalog;
-    if (action) { setExpanded(null); setRemoved(null); }
-    setDeleting(action?.action==='delete_selected');
+    const removing=action?.action==='delete_selected';
+    if (action) { setExpanded(null); setOutcome(''); setNotice(''); }
+    setDeleting(removing);
     setBusy(true);
     setError('');
-    try {
-      const options = action ? {method:'POST', headers:{'Content-Type':'application/json','X-Field-Lab-CSRF':data.token},
-        body:JSON.stringify({...action,project:data.project})} : {cache:'no-store',signal};
-      const response = await fetch(endpoint, options);
-      const result = await response.json();
-      if (!response.ok) throw Error(result.error || 'Refresh Duplicates.');
-      if (signal?.aborted) return;
-      // Select the first list by default. Refreshes can only narrow that list.
-      const keys = pairs(result).map(row => row.key);
-      setSelection(previous => new Set(data ? keys.filter(key => previous.has(key)) : keys));
-      if (result.removed != null) setRemoved(result.removed);
+    function showList(result) {
+      setSelection(previous => checkedPairs(result,previous));
       setData(result);
+    }
+    async function request(options) {
+      const response=await fetch(endpoint,options);
+      const result=await response.json();
+      if (!response.ok) throw Object.assign(new Error(),{result});
+      return result;
+    }
+    try {
+      const result=await request(action ? {method:'POST',
+        headers:{'Content-Type':'application/json','X-Field-Lab-CSRF':data.token},
+        body:JSON.stringify({...action,project:data.project})} : {cache:'no-store',signal});
+      if (signal.aborted) return;
+      if (removing) setOutcome(deletionResult(result));
+      showList(result);
       if (action) onChanged();
     } catch (e) {
-      if (!signal?.aborted) setError(e instanceof TypeError ?
-        'Check the ingest drive connection, then refresh the list to see which files remain.' : e.message);
+      if (signal.aborted) return;
+      if (!removing) {
+        setError(e.result?.error || 'Check the ingest drive connection and try again.');
+        return;
+      }
+      // A failed response can follow successful deletions. Reconcile once
+      // using a read only. Never resend the deletion on the editor's behalf.
+      setOutcome(deletionResult(e.result));
+      setNotice(e.result?.error || '');
+      setDeleting(false);
+      try {
+        const current=await request({cache:'no-store',signal});
+        if (!signal.aborted) showList(current);
+      } catch {
+        if (!signal.aborted) setError('Reconnect the ingest drive to see which copies remain.');
+      }
+      if (!signal.aborted) onChanged();
     } finally {
-      if (!signal?.aborted) setBusy(false);
+      if (!signal.aborted) {
+        active.current=null;
+        setBusy(false);
+      }
     }
   }
   useEffect(() => {
-    const controller = new AbortController();
     setData(null);
-    setRemoved(null);
-    if (!readOnly) load(null, controller.signal);
-    return () => controller.abort();
+    setOutcome('');
+    setNotice('');
+    if (!readOnly) load();
+    return () => {
+      active.current?.abort();
+      active.current=null;
+    };
   }, [endpoint,readOnly]);
   useEffect(() => {
     if (readOnly || busy || error || fetched.current === catalog) return;
@@ -121,12 +152,14 @@ export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}
   },[catalog,readOnly,busy,error]);
   if (readOnly) return <p>Choose a connected volume to review duplicates.</p>;
   return <section className="duplicate-review" aria-busy={busy}>
-    <div className="duplicate-row"><h2>Duplicates</h2>
-      {error && !count && <button disabled={busy} onClick={() => load()}>Refresh</button>}</div>
-    {busy && !count && <p role="status">{deleting ? 'Checking copies before removal…' : 'Checking files…'}</p>}
-    {error && <p id="duplicate-error" role="alert">{error}</p>}
+    <h2>Duplicates</h2>
+    {busy && !count && <p role="status">Checking files…</p>}
+    {(outcome||notice||error) && <div className="duplicate-outcome" role="status">
+      {outcome&&<strong>{outcome}</strong>}
+      {notice&&<span>{notice}</span>}
+      {error&&<><span>{error}</span><button disabled={busy} onClick={()=>load()}>Check files again</button></>}
+    </div>}
     {data && <>
-      {removed != null && <p role="status">Deleted {removed} {removed === 1 ? 'duplicate' : 'duplicates'}.</p>}
       {data.redirects?.length>0 && <details>
         <summary>Where to find originals for relinking ({data.redirects.length})</summary>
         <p>In Premiere, choose <strong>Link Media</strong> and locate the original on this drive.</p>
@@ -141,11 +174,11 @@ export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}
         <div className="duplicate-row">
           <button disabled={busy || selected.length===count} onClick={()=>setSelection(new Set(candidates.map(row=>row.key)))}>Select all</button>
           <button disabled={busy || !selected.length} onClick={()=>setSelection(new Set())}>Deselect all</button>
-          <span aria-live="polite">{selected.length} of {count} selected{selected.length>0 && (busy || error) ? ' · '+size(total) : ''}</span>
-          {busy ? <strong role="status">{deleting ? 'Checking and deleting selected copies…' : 'Checking files…'}</strong> :
-            error ? <button key="refresh" aria-describedby="duplicate-error" onClick={()=>load()}>Refresh duplicates</button> :
+          <span aria-live="polite">{selected.length} of {count} selected</span>
+          {busy ? deleting ? <DeleteProgress count={selected.length} total={total}/> : <strong role="status">Checking files…</strong> :
+            error ? null :
             selected.length>0 ? <button key="delete" className="duplicate-delete"
-              onClick={() => load({action:'delete_selected', plan:data.plan, selected:selected.map(row=>row.copy.asset)})}>
+              onClick={() => load(deletion(data,selected))}>
               Delete {selected.length} {selected.length === 1 ? 'duplicate' : 'duplicates'} permanently · Free {size(total)}
             </button> : <span role="status">Select a copy below to delete it.</span>}
         </div>
@@ -157,7 +190,7 @@ export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}
               <tr>
                 <CopyCell file={copy}>
                   <input type="checkbox" aria-label={`Delete later copy ${copy.path}`}
-                    checked={selection.has(key)} disabled={busy} onChange={()=>toggle(key)}/>
+                    checked={selection?.has(key)} disabled={busy} onChange={()=>toggle(key)}/>
                 </CopyCell>
                 <CopyCell file={original}/>
                 <td><button disabled={busy && deleting} aria-expanded={open}

@@ -20,3 +20,5 @@
 .duplicate-file input[type=checkbox] { flex:none; width:1.15rem; height:1.15rem; margin:.1rem 0; cursor:pointer; accent-color:#222; }
 .duplicate-review button:disabled { background:#f1f1f1; color:#666; border-color:#ddd; cursor:not-allowed; }
 .duplicate-review .duplicate-delete:enabled { background:#222; color:white; border-color:#222; }
+.duplicate-outcome { display:flex; gap:.4rem; flex-direction:column; align-items:flex-start; background:#f2f6f4; border-left:3px solid #496657; padding:.75rem 1rem; line-height:1.4; }
+.duplicate-progress { font-variant-numeric:tabular-nums; }

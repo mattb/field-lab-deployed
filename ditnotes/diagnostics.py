@@ -223,6 +223,9 @@ def audio_summary(assets):
     return dict(summary, reasons=dict(reasons), examples=rows, omitted=sum(reasons.values())-len(rows))
 
 
+CLEANUP_ISSUES = ('busy', 'database', 'storage', 'selection', 'mismatch', 'review', 'project', 'session')
+
+
 def prior_session(data):
     # Rebuild from allowed fields even on reload. Never forward arbitrary disk content.
     def clean(row, numbers, options):
@@ -232,6 +235,8 @@ def prior_session(data):
                 result[key] = row[key]
         return result
     result = clean(data, ('started','at'), {})
+    result['cleanup'] = [clean(row, ('at','status','milliseconds','selected_count','removed','freed_bytes'),
+                               {'issue':CLEANUP_ISSUES}) for row in data.get('cleanup', [])[-8:]]
     result['failures'] = [clean(f, ('at','sqlite_code','line','open_files_estimate','file_limit','threads'),
         {'issue':ISSUES,'component':('metadata','indexer','premiere','http')}) for f in data['failures'][-8:]]
     result['edits'] = [clean(e, ('at','status','milliseconds'), {'issue':ISSUES,
@@ -271,6 +276,7 @@ class Diagnostics:
         self.edits = deque(maxlen=20)
         self.premiere = None
         self.duplicates = None
+        self.cleanup = deque(maxlen=8)
         self.audio = None
         self.failures = deque(maxlen=20)
         self.last_change = None
@@ -312,7 +318,7 @@ class Diagnostics:
             self.dirty.clear()
             with self.lock:
                 summary = dict(started=self.started_at, at=int(time.time()), failures=list(self.failures),
-                               edits=list(self.edits), premiere=self.premiere or {}, audio=self.audio or {},
+                               edits=list(self.edits), cleanup=list(self.cleanup), premiere=self.premiere or {}, audio=self.audio or {},
                                progress=self.progress[-1] if self.progress else {})
             try:
                 atomic_json(self.path, self.sessions + [prior_session(summary)])
@@ -366,6 +372,18 @@ class Diagnostics:
                 if not self.premiere or any(self.premiere.get(k) != v for k,v in summary.items() if k != 'at'):
                     self.dirty.set()
                 self.premiere = summary
+        if path == '/api/duplicates' and getattr(request, 'command', None) == 'POST':
+            entry = dict(at=int(time.time()), status=code)
+            for key in ('selected_count','removed','freed_bytes'):
+                if type(value.get(key)) is int:
+                    entry[key] = value[key]
+            if value.get('cleanup_issue') in CLEANUP_ISSUES:
+                entry['issue'] = value['cleanup_issue']
+            with self.lock:
+                if id(request) in self.active:
+                    entry['milliseconds'] = round(1000*(time.monotonic()-self.active[id(request)][2]))
+                self.cleanup.append(entry)
+                self.dirty.set()
         if path == '/api/duplicates' and code == 200 and 'groups' in value:
             targets = [group for group in value['groups'] for copy in group['copies'] if copy['delete']]
             with self.lock:
@@ -445,6 +463,7 @@ class Diagnostics:
             edits = list(self.edits)
             audio = self.audio
             duplicates = self.duplicates
+            cleanup = list(self.cleanup)
             failures = list(self.failures)
             premiere = self.premiere
             changed = self.last_change
@@ -465,7 +484,7 @@ class Diagnostics:
                 report[key+'_free_bytes'] = None
         worker = getattr(server,'premiere_worker',None)
         report.update(schema=2, previous_sessions=self.sessions, history_write_failed=self.write_failed, resources=resources(), recent_edits=edits, failures=failures,
-                      duplicates=duplicates, audio=audio, events=events, last_observed_change_at=changed,
+                      duplicates=duplicates, duplicate_cleanup=cleanup, audio=audio, events=events, last_observed_change_at=changed,
                       workers={key:thread.is_alive() for key,thread in getattr(server,'support_threads',{}).items()})
         published = getattr(getattr(worker,'bridge',None),'support_snapshot',None)
         report['premiere'] = max((p for p in (published,premiere) if p),key=lambda p:p['at'], default=None)

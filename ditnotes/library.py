@@ -551,8 +551,8 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
     from .project_retry import retry_project
     failures = []
     with _analysis_lock(notes):
-        reconcile(project, input_paths=[source], models_root=models_root, options=options, incremental=True,
-                  transfer_times={str(source):transfer_time})
+        retry_project(lambda: reconcile(project, input_paths=[source], models_root=models_root,
+                                       options=options, incremental=True, transfer_times={str(source):transfer_time}))
         identity = _read(notes/'project.json', None)
         files = discover(source, project)
         counts['files'] = len(files)
@@ -568,13 +568,25 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
             # Discovery and preview probes can add clips during a long inference.
             # Merge only the file we own into the latest committed inventory.
             with _lock(notes):
+                if (notes/'.quarantine'/'cleanup.json').exists():
+                    from .duplicates import recover_locked
+                    recover_locked(project)
                 state = _read(notes/'state.json', None)
                 latest = state['paths'].get(relative)
+                # Duplicate cleanup may retire this source while a model is running.
+                # Discard its stale result without recreating the file or recording a failure.
                 if not latest or latest['asset_id'] != record['asset_id']:
+                    if any(record['asset_id'] in row.get('retired_ids', ())
+                           for row in state['paths'].values()):
+                        return None
                     raise RuntimeError('Clip changed during processing. Refresh the Library.')
+                # Restoring a copy after interrupted cleanup changes its ctime.
+                # Keep the newer inventory so it retains the same clip ID.
+                if latest['stat'] != record['stat']:
+                    return None
                 if latest.get('duration') and not record.get('duration'):
                     record['duration'] = latest['duration']
-                for key in ('audio_overrides','audio_alignment'):
+                for key in ('audio_overrides','audio_alignment','retired_ids'):
                     if key in latest:
                         record[key] = latest[key]
                     else:
@@ -602,7 +614,9 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
         try:
             for path in files:
                 relative=path.relative_to(project).as_posix()
-                record = _read(notes/'state.json', None)['paths'][relative]
+                record = _read(notes/'state.json', None)['paths'].get(relative)
+                if record is None:  # Removed since discovery.
+                    continue
                 before = record['stat']
                 previous_audio = record.get('timecode_audio')
                 deep_retry = False
@@ -639,7 +653,8 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
                         with ProjectStore(migrate_store(project), project_id=identity['id']) as store:
                             store.bind_content(record['asset_id'], sha)
                         record['sha256'] = sha
-                        retry_project(lambda: checkpoint(relative, record))
+                        if retry_project(lambda: checkpoint(relative, record)) is None:
+                            continue
                         profile = source_profile(base_profile,record.get('timecode_audio'),path)
                         record['profile_id'] = profile
                     target=notes/'.objects'/sha/profile
@@ -650,6 +665,8 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
                         # deduplicable. Reconciliation picks up a later LRF.
                         record.update(status='library_only', error=None)
                         totals = retry_project(lambda: checkpoint(relative, record))
+                        if totals is None:
+                            continue
                         if progress:
                             progress(relative, 'Library only · matching LRF unavailable')
                         emit('file_complete', current=relative, completed=completed_files,
@@ -687,10 +704,13 @@ def process(input_path,project=None,*,models_root=None,engine=None,options=None,
                     record.update(status='ready',error=None)
                 except Exception as error:
                     failure = _remember_failure({}, record, relative, error, current_stage, project)
-                    failures.append(failure)
                     record.update(status='error', error=failure['error'])
-                    counts['failed'] += 1
                 totals = retry_project(lambda: checkpoint(relative, record, failure))
+                if totals is None:
+                    continue
+                if failure:
+                    failures.append(failure)
+                    counts['failed'] += 1
                 if record['status'] == 'ready':
                     completed_files += 1
                 if progress:

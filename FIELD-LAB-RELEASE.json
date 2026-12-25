@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "tag": "v0.1.0-alpha.21",
+  "tag": "v0.1.0-alpha.22",
   "update_entrypoint": "docs/UPDATE.md",
   "workflow_migrations": [
     {
@@ -17,5 +17,5 @@
     }
   ],
   "changelog": "CHANGELOG.md",
-  "release_notes": "docs/RELEASE-v0.1.0-alpha.21.md"
+  "release_notes": "docs/RELEASE-v0.1.0-alpha.22.md"
 }
