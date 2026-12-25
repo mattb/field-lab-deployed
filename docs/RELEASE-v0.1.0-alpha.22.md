@@ -1,4 +1,4 @@
-# Delete selected duplicates while indexing continues
+# v0.1.0-alpha.22 — Delete selected duplicates while indexing continues
 
 The Library can now remove selected duplicates while AI analysis runs. A new card arriving during cleanup no longer cancels an unrelated selection. Field Lab checks each selected copy byte for byte against the original before removing it.
 
