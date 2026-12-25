@@ -42,6 +42,27 @@ def _legacy_guid_failure(packet):
 
 
 
+def _retryable_snapshot(packet):
+    """Known queue blockers from earlier panels, replayed once by this bridge."""
+    if _legacy_guid_failure(packet):
+        return True
+    message = packet.get('message')
+    if packet.get('status') == 'error' and isinstance(message, str):
+        reason = message.partition('\n')[0].strip().removeprefix('Error: ')
+        if reason.startswith(('Import interrupted. Retry sync to pick up the remaining clips.',
+                              'Import could not be read back:', 'Metadata readback failed for ',
+                              'Native transcript readback failed for ', 'Marker readback failed:')):
+            return True
+    identity = packet.get('identity')
+    if packet.get('status') == 'error' and isinstance(identity, dict):
+        return (identity.get('decision') == 'changed' or
+                (identity.get('decision') == 'mismatch' and identity.get('path_matches') is True
+                 and 'issues' not in identity and not packet.get('readback')))
+    return (packet.get('status') == 'conflict' and isinstance(message, str)
+            and (message in ('Your Premiere edits are unchanged.', 'Premiere edits need review')
+                 or message.startswith('Native Search Bin membership needs validation:')))
+
+
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
 
@@ -86,14 +107,123 @@ def _baseline(row):
     # The native manifest owns conflict detection. For large libraries only
     # pass the GUID and identities needed to detect a replaced/missing source.
     if readback and len(row['receipt']) > 256 * 1024:
-        return dict(native_project_guid=readback.get('native_project_guid'),
-                    assets=[dict(asset_id=a['asset_id'],path=a['path']) for a in readback['assets']])
+        # A skipped master is not evidence of identity, but neither is it
+        # a new import. Preserve this distinction after compacting a large save.
+        return {key: readback[key] for key in ('native_project_guid', 'skipped_assets', 'skipped_aliases', 'imported_assets', 'skipped_bins')
+                if key in readback} | {'assets': [dict(asset_id=a['asset_id'], path=a['path'])
+                                                 for a in readback['assets']]}
     return readback
 
 
-def _summary(assets, revision, saved_at):
-    return {'clips':len(assets),'tag_bins':len({t['id'] for a in assets for t in a['tags']}),
-            'saved_at':saved_at,'revision':revision}
+def _latest_baseline(db, saved):
+    # A pass with no verified masters can still have imported new footage.
+    # Keep the last verified identities and overlay the latest exceptions.
+    baseline = _baseline(saved)
+    held = db.execute("""SELECT receipt FROM premiere_bridge_operations
+        WHERE status='unchanged' AND revision>? ORDER BY revision DESC LIMIT 1""",
+        (saved['revision'] if saved else 0,)).fetchone()
+    if held:
+        current = _baseline(held)
+        if baseline is None:
+            if current.get('imported_assets'):
+                return current
+            # A second metadata-only retry may leave the first import intact.
+            baseline = _baseline(db.execute("""SELECT receipt FROM premiere_bridge_operations
+                WHERE status='unchanged' AND json_array_length(receipt,'$.readback.imported_assets')>0
+                ORDER BY revision DESC LIMIT 1""").fetchone())
+            if not baseline:
+                return None
+        for key in ('skipped_assets', 'skipped_aliases', 'skipped_bins'):
+            baseline[key] = current.get(key, [])
+        if current.get('imported_assets'):
+            baseline['imported_assets'] = current['imported_assets']
+    return baseline
+
+
+def _snapshot_exceptions(readback, projected_assets, *, is_snapshot, unchanged=False):
+    """Account for deliberate exceptions separately from verified native clips."""
+    skipped = set()
+    for key in ('skipped_assets', 'skipped_aliases'):
+        rows = readback.get(key, [])
+        if not isinstance(rows, list):
+            raise ValueError('Invalid Premiere exception list')
+        if not rows:
+            continue
+        if (not is_snapshot or not isinstance(readback.get('native_project_guid'), str)
+                or not readback['native_project_guid'].strip()):
+            raise ValueError('Only a Premiere snapshot can leave clips unchanged')
+        allowed = projected_assets if key == 'skipped_assets' else {
+            alias['asset_id'] for a in projected_assets.values() for alias in a.get('native_aliases', [])}
+        seen = set()
+        for row in rows:
+            if (not isinstance(row, dict) or not isinstance(row.get('asset_id'), str)
+                    or row['asset_id'] not in allowed or row['asset_id'] in seen
+                    or row.get('reason') not in ('missing', 'path', 'duplicate', 'owner', 'edited',
+                                                 'ambiguous', 'offline', 'metadata', 'alias', 'import')):
+                raise ValueError('Unexpected Premiere clip exception')
+            seen.add(row['asset_id'])
+        if key == 'skipped_assets':
+            skipped = seen
+    imports = readback.get('imported_assets', [])
+    if (not isinstance(imports, list) or any(not isinstance(i, str) or i not in projected_assets for i in imports)
+            or len(set(imports)) != len(imports) or (imports and not is_snapshot)):
+        raise ValueError('Unexpected Premiere import list')
+    bins = readback.get('skipped_bins', [])
+    if not isinstance(bins, list) or any(not isinstance(b, dict) or not isinstance(b.get('name'), str) for b in bins):
+        raise ValueError('Unexpected Premiere bin list')
+    if unchanged and (not skipped or len(skipped) != len(projected_assets)):
+        raise ValueError('An unchanged snapshot must account for every skipped clip')
+    if skipped and len(skipped) == len(projected_assets) and not unchanged:
+        raise ValueError('No Premiere clips were confirmed')
+    return skipped
+
+
+def _summary(assets, revision, saved_at, readback, offline=()):
+    skipped = {a['asset_id'] for a in readback.get('skipped_assets', [])}
+    skipped_bins = {b['name'] for b in readback.get('skipped_bins', [])}
+    result = {'clips': len(assets) - len(skipped),
+              'tag_bins': len({t['id'] for a in assets if a['asset_id'] not in skipped for t in a['tags'] if t['name'] not in skipped_bins}),
+              'saved_at': saved_at, 'revision': revision}
+    for key in ('skipped_assets', 'skipped_aliases'):
+        if readback.get(key):
+            sources = assets if key == 'skipped_assets' else [
+                alias for a in assets for alias in a.get('native_aliases', [])]
+            paths = {a['asset_id']: a['relative_path'] for a in sources}
+            result[key] = [dict(asset_id=r['asset_id'], reason=r['reason'], name=paths[r['asset_id']])
+                           for r in readback[key]]
+    if offline:
+        result.setdefault('skipped_assets', []).extend(offline)
+    for key in ('skipped_bins', 'imported_assets'):
+        if readback.get(key):
+            result[key] = readback[key]
+    return result
+
+
+CHECK_CLIP = ('Open the clip in Premiere and check its link. In the Library, choose '
+              'Update Premiere, then try opening the result again.')
+
+
+def _unavailable(readback):
+    # Changed notes or markers still identify a navigable source.
+    return {item['asset_id'] for item in (readback or {}).get('skipped_assets', [])
+            if item['reason'] != 'edited'}
+
+
+def _cancel_unavailable_commands(db, readback, revision, now):
+    unavailable = _unavailable(readback)
+    if not unavailable:
+        return
+    # A command behind another snapshot will see that snapshot’s results.
+    for op, kind, ranges in db.execute("""SELECT operation_id,operation_kind,json_extract(payload,'$.command.ranges')
+            FROM premiere_bridge_operations WHERE revision>? AND status='queued' ORDER BY revision""",
+            (revision,)).fetchall():
+        if kind == 'snapshot':
+            break
+        if kind != 'command' or not any(r['asset_id'] in unavailable for r in json.loads(ranges)):
+            continue
+        db.execute("UPDATE premiere_bridge_operations SET status='cancelled',updated_at=? WHERE operation_id=?", (now,op))
+        db.execute("""INSERT INTO premiere_bridge_events(operation_id,event_type,payload,created_at)
+            VALUES(?,'cancelled',?,?)""", (op, canonical(dict(operation_id=op,reason=CHECK_CLIP,code='source_unavailable',cancelled_at=now)), now))
 
 
 def _record_sources(db, assets):
@@ -147,7 +277,7 @@ def _retire_stale_requests(db, catalog, project):
             if (Path(mic[0] if mic else project) / item['relative_path']).is_file():
                 retired.remove(item['id'])
     pending = db.execute("""SELECT operation_id,operation_kind,payload FROM premiere_bridge_operations
-        WHERE status NOT IN ('saved','cancelled') ORDER BY revision""").fetchall()
+        WHERE status NOT IN ('saved','cancelled','unchanged') ORDER BY revision""").fetchall()
     imported = None
     unavailable = set(retired)
     for op, kind, payload in pending:
@@ -292,6 +422,7 @@ def build_snapshot(project, catalog, store):
     people = {p['id']: p for p in all_people if not p['merged_into']}
     faces = {p['id']: p for p in store.faces() if not p['merged_into']}
     assets = []
+    offline = []
     seen = set()
     keepers = {a.get('content_id') for a in source_assets
                if a.get('copy_rank') == 0 and a.get('duration') and not a.get('provisional')}
@@ -319,7 +450,11 @@ def build_snapshot(project, catalog, store):
         duration = _seconds(item['duration'], float('inf'))
         linked_mic = getattr(catalog, 'microphones', {}).get(asset_id)
         source_root = linked_mic[0] if linked_mic else project
-        path = _local_path(source_root, item['relative_path'])
+        try:
+            path = _local_path(source_root, item['relative_path'])
+        except (FileNotFoundError, PermissionError, NotADirectoryError):
+            offline.append(dict(asset_id=asset_id, name=item['relative_path'], reason='offline'))
+            continue
         notes = []
         markers = []
         for note in store.annotations(content_id):
@@ -403,6 +538,8 @@ def build_snapshot(project, catalog, store):
                 target.setdefault('native_aliases', []).append(linked)
     snapshot = {'project_id': store.project_id, 'project_root': str(project),
                 'projection_version': PREMIERE_PROJECTION_VERSION, 'assets': sorted(assets, key=lambda a: a['asset_id'])}
+    if offline:
+        snapshot['offline_assets'] = offline
     takes = _synced_takes(source_assets, assets)
     if takes:
         from .combined_transcript import project_combined_transcripts
@@ -536,7 +673,7 @@ class PremiereBridge:
         with self._store() as store, store._transaction():
             db = store.db
             config = self._config(store)
-            if not config or db.execute("SELECT 1 FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled')").fetchone():
+            if not config or db.execute("SELECT 1 FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled','unchanged')").fetchone():
                 raise ValueError('Open the paired project with Field Lab sync on. Let sync finish, then try again.')
             last = db.execute("SELECT receipt FROM premiere_bridge_operations WHERE status='saved' AND operation_kind='snapshot' ORDER BY revision DESC LIMIT 1").fetchone()
             guid = json.loads(last[0])['readback'].get('native_project_guid') if last else None
@@ -559,7 +696,7 @@ class PremiereBridge:
             raise
         return key
 
-    def queue_snapshot(self, *, retry_take=None, base_revision=None):
+    def queue_snapshot(self, *, retry_take=None, base_revision=None, retry_skipped=False):
         """Commit desired state first. Repeat unchanged state is a no-op."""
         catalog = self.catalog()
         with self._store() as store:
@@ -572,12 +709,14 @@ class PremiereBridge:
                 config = self._config(store)
                 if not config:
                     raise ValueError('Pair a Premiere project first')
-                if store.db.execute("SELECT 1 FROM premiere_bridge_operations WHERE operation_kind='relink' AND status NOT IN ('saved','cancelled')").fetchone():
+                if store.db.execute("SELECT 1 FROM premiere_bridge_operations WHERE operation_kind='relink' AND status NOT IN ('saved','cancelled','unchanged')").fetchone():
                     raise ValueError('Premiere is checking links. Try again when cleanup finishes.')
                 desired = build_snapshot(self.project, catalog, store)
                 if not desired['assets'] and catalog.get('assets'):
                     if all(a.get('projection')=='dji-dual-fisheye' for a in catalog['assets']):
                         raise ValueError('View Osmo 360 clips in the Library. Other footage syncs to Premiere.')
+                    if desired.get('offline_assets'):
+                        raise ValueError('Reconnect the footage drive. Field Lab will try again automatically.')
                     raise ValueError('Waiting for the first clip duration. Sync will retry automatically.')
                 desired['native_project_path'] = config['native_project_path']
                 desired_hash = digest(desired)
@@ -591,7 +730,7 @@ class PremiereBridge:
                     if retry_take is not None:
                         latest = store.db.execute("SELECT max(revision) FROM premiere_bridge_operations").fetchone()[0]
                         if (type(base_revision) is not int or latest != base_revision
-                                or store.db.execute("SELECT 1 FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled')").fetchone()):
+                                or store.db.execute("SELECT 1 FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled','unchanged')").fetchone()):
                             raise ValueError('Premiere is updating. Check the take after the next save.')
                         if (not isinstance(retry_take,str) or retry_take not in desired['take_labels']
                                 or retry_take not in known and retry_take not in failed):
@@ -601,12 +740,12 @@ class PremiereBridge:
                     scheduled = {r[0] for r in store.db.execute('''
                         SELECT json_extract(t.value,'$.id')
                         FROM premiere_bridge_operations o, json_each(o.payload,'$.synced_takes') t
-                        WHERE o.operation_kind='snapshot' AND o.status NOT IN ('saved','cancelled')''')}
+                        WHERE o.operation_kind='snapshot' AND o.status NOT IN ('saved','cancelled','unchanged')''')}
                     desired['synced_takes'] = [t for t in takes if t['id'] == retry_take
-                                               or (t['id'] not in known and t['id'] not in failed
+                                               or (t['id'] not in known and failed.get(t['id']) in (None, 'source')
                                                    and t['id'] not in scheduled)]
                 baseline = store.db.execute("SELECT revision, receipt FROM premiere_bridge_operations WHERE status='saved' AND operation_kind='snapshot' ORDER BY revision DESC LIMIT 1").fetchone()
-                desired['base_readback'] = _baseline(baseline)
+                desired['base_readback'] = _latest_baseline(store.db, baseline)
                 encoded = canonical(desired)
                 previous_revision = store.db.execute('SELECT max(revision) FROM premiere_bridge_operations').fetchone()[0]
             finally:
@@ -634,7 +773,12 @@ class PremiereBridge:
                 refresh = store.db.execute("SELECT value FROM premiere_bridge_meta WHERE key='identity_refresh'").fetchone()
                 if refresh:
                     store.db.execute("DELETE FROM premiere_bridge_meta WHERE key='identity_refresh'")
-                if (retry_take is not None or not row or row['status']=='cancelled' or row['desired_hash'] != desired_hash
+                # An explicit Update Premiere can retry clips after manual changes
+                # in Premiere. Automatic polling must not resubmit unchanged data.
+                retry_clips = (retry_skipped and row and (row['status'] == 'unchanged' or
+                               (row['status'] == 'saved' and any(desired['base_readback'].get(key)
+                                for key in ('skipped_assets', 'skipped_aliases', 'skipped_bins')))))
+                if (retry_clips or retry_take is not None or not row or row['status']=='cancelled' or row['desired_hash'] != desired_hash
                         or (refresh and row['revision'] < int(refresh[0]))):
                     operation_id = 'op_' + uuid.uuid4().hex
                     now = time.time()
@@ -667,7 +811,12 @@ class PremiereBridge:
             raise ValueError('Invalid command request ID')
         with self._store() as store:
             refresh = store.db.execute("SELECT 1 FROM premiere_bridge_meta WHERE key='redirect_snapshot'").fetchone()
-        if refresh:
+            # A user may click a newly arrived clip before the worker sees
+            # its card. Deliver the import before the navigation command.
+            new_source = any(isinstance(r, dict) and isinstance(r.get('asset_id'), str)
+                             and not store.db.execute('SELECT 1 FROM premiere_sources WHERE asset=?',
+                                                      (r['asset_id'],)).fetchone() for r in ranges)
+        if refresh or new_source:
             self.queue_snapshot()
         catalog = self.catalog()
         with self._store() as store:
@@ -680,7 +829,7 @@ class PremiereBridge:
                 prior = store.db.execute("SELECT 1 FROM premiere_bridge_operations WHERE operation_kind='snapshot' AND status='saved' LIMIT 1").fetchone()
                 if not prior:
                     raise ValueError('Save the initial Premiere library synchronization before opening results')
-                if store.db.execute("SELECT 1 FROM premiere_bridge_operations WHERE operation_kind='relink' AND status NOT IN ('saved','cancelled')").fetchone():
+                if store.db.execute("SELECT 1 FROM premiere_bridge_operations WHERE operation_kind='relink' AND status NOT IN ('saved','cancelled','unchanged')").fetchone():
                     raise ValueError('Premiere is checking links. Try again when cleanup finishes.')
                 desired = build_snapshot(self.project, catalog, store)
                 desired.pop('synced_takes', None)
@@ -713,8 +862,11 @@ class PremiereBridge:
                     desired['native_project_path'] = config['native_project_path']
                     desired['command'] = command
                     desired_hash = digest(desired)
-                    baseline = store.db.execute("SELECT receipt FROM premiere_bridge_operations WHERE status='saved' AND operation_kind='snapshot' ORDER BY revision DESC LIMIT 1").fetchone()
-                    desired['base_readback'] = _baseline(baseline)
+                    baseline = store.db.execute("SELECT revision,receipt FROM premiere_bridge_operations WHERE status='saved' AND operation_kind='snapshot' ORDER BY revision DESC LIMIT 1").fetchone()
+                    desired['base_readback'] = _latest_baseline(store.db, baseline)
+                    unavailable = _unavailable(desired['base_readback'])
+                    if any(r['asset_id'] in unavailable for r in validated):
+                        raise ValueError(CHECK_CLIP)
                     operation_id = 'op_' + uuid.uuid4().hex
                     now = time.time()
                     cursor = store.db.execute("""INSERT INTO premiere_bridge_operations
@@ -742,12 +894,12 @@ class PremiereBridge:
 
     @staticmethod
     def _recover_identity(store):
-        """Retry the old pre-write identity error once, preserving its evidence."""
+        """Retry known failures once, preserving the original receipt."""
         db = store.db
         row = db.execute("""SELECT operation_id,receipt,status,operation_kind,revision
-            FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled')
+            FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled','unchanged')
             ORDER BY revision LIMIT 1""").fetchone()
-        if not row or row['status'] != 'error' or not row['receipt']:
+        if not row or row['status'] not in ('error', 'conflict') or not row['receipt']:
             return
         receipt = json.loads(row['receipt'])
         config = PremiereBridge._config(store)
@@ -759,7 +911,10 @@ class PremiereBridge:
                 or receipt.get('native_project_path') != config['native_project_path']
                 or receipt.get('operation_id') != row['operation_id']):
             return
-        if row['operation_kind'] in ('command', 'relink') and (legacy or rejected):
+        missing_source = (row['operation_kind'] == 'command' and str(receipt.get('message'))
+                          .split('\n', 1)[0].removeprefix('Error: ') == 'The native source item is missing or changed')
+        changed = isinstance(identity, dict) and identity.get('decision') == 'changed'
+        if row['operation_kind'] in ('command', 'relink') and (legacy or rejected or missing_source or changed):
             # Never replay a time-sensitive command or deletion approval.
             with store._transaction():
                 op, now = row['operation_id'], time.time()
@@ -773,26 +928,27 @@ class PremiereBridge:
                     db.execute("INSERT OR REPLACE INTO premiere_bridge_meta VALUES('identity_refresh',?)",
                                (row['revision'],))
             return
-        if row['operation_kind'] != 'snapshot' or not legacy:
+        if row['operation_kind'] != 'snapshot' or not _retryable_snapshot(receipt):
             return
         # Read evidence outside the write lock. An error during initial pairing
         # has no saved project to recover. Never treat it as a previous owner.
         previous = db.execute("""SELECT receipt FROM premiere_bridge_operations
             WHERE revision<? AND status='saved' AND operation_kind='snapshot'
             ORDER BY revision DESC LIMIT 1""", (row['revision'],)).fetchone()
-        if not previous or not (_baseline(previous) or {}).get('native_project_guid'):
+        if legacy and (not previous or not (_baseline(previous) or {}).get('native_project_guid')):
             return
         with store._transaction():
             op = row['operation_id']
+            event = 'identity_retry' if legacy else 'snapshot_retry'
             if db.execute("""SELECT 1 FROM premiere_bridge_events
-                WHERE operation_id=? AND event_type='identity_retry'""", (op,)).fetchone():
+                WHERE operation_id=? AND event_type=?""", (op, event)).fetchone():
                 return
             now = time.time()
             if db.execute("""UPDATE premiere_bridge_operations SET status='queued', updated_at=?
-                WHERE operation_id=? AND status='error' AND receipt=? AND desired_hash=?""",
-                          (now, op, row['receipt'], receipt.get('desired_hash'))).rowcount:
+                WHERE operation_id=? AND status=? AND receipt=? AND desired_hash=?""",
+                          (now, op, row['status'], row['receipt'], receipt.get('desired_hash'))).rowcount:
                 db.execute("""INSERT INTO premiere_bridge_events(operation_id,event_type,payload,created_at)
-                    VALUES(?,'identity_retry',?,?)""", (op, canonical({'revision': row['revision']}), now))
+                    VALUES(?,?,?,?)""", (op, event, canonical({'revision': row['revision']}), now))
 
     @staticmethod
     def _delivery(store, row):
@@ -802,16 +958,21 @@ class PremiereBridge:
         if row['operation_kind'] == 'relink':
             return request
         retry = (row['operation_kind'] == 'snapshot' and row['receipt']
-                 and _legacy_guid_failure(json.loads(row['receipt'])))
+                 and _retryable_snapshot(json.loads(row['receipt'])))
         # A queued command or later snapshot can predate an earlier save. Use
         # the newly confirmed project identity at delivery, keeping the desired
         # content immutable. Legacy retries can also have a sparse command base.
-        previous = store.db.execute("""SELECT CASE WHEN ? OR updated_at>=? THEN receipt END AS receipt
+        previous = store.db.execute("""SELECT revision, CASE WHEN ? OR updated_at>=? THEN receipt END AS receipt
             FROM premiere_bridge_operations WHERE revision<? AND status='saved'
             AND operation_kind='snapshot' ORDER BY revision DESC LIMIT 1""",
             (bool(retry), row['created_at'], row['revision'])).fetchone()
-        if previous and previous['receipt']:
-            baseline = _baseline(previous)
+        if (previous and previous['receipt']) or store.db.execute(
+                "SELECT 1 FROM premiere_bridge_operations WHERE status='unchanged' AND updated_at>=?",
+                (row['created_at'],)).fetchone():
+            if previous and not previous['receipt']:
+                previous = store.db.execute("SELECT revision,receipt FROM premiere_bridge_operations WHERE revision=?",
+                                            (previous['revision'],)).fetchone()
+            baseline = _latest_baseline(store.db, previous)
             if baseline and baseline.get('native_project_guid'):
                 request['base_readback'] = baseline
         redirects = any(alias.get('redirect') for a in request['assets'] for alias in a.get('native_aliases', []))
@@ -829,7 +990,7 @@ class PremiereBridge:
             raise ValueError('Open the paired Premiere project before syncing')
         with self._store() as store:
             self._recover_identity(store)
-            row = store.db.execute("SELECT * FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled') ORDER BY revision LIMIT 1").fetchone()
+            row = store.db.execute("SELECT * FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled','unchanged') ORDER BY revision LIMIT 1").fetchone()
             return self._delivery(store, row)
 
     def acknowledge(self, receipt, token=None):
@@ -840,7 +1001,7 @@ class PremiereBridge:
         if not isinstance(receipt, dict) or len(encoded_receipt.encode()) > MAX_RECEIPT_BYTES:
             raise ValueError('Invalid Premiere receipt')
         required = {'protocol', 'project_id', 'operation_id', 'desired_hash', 'native_project_path', 'status'}
-        if not required <= receipt.keys() or receipt['protocol'] != PROTOCOL or receipt['status'] not in ('saved', 'applied', 'conflict', 'error'):
+        if not required <= receipt.keys() or receipt['protocol'] != PROTOCOL or receipt['status'] not in ('saved', 'applied', 'conflict', 'error', 'unchanged'):
             raise ValueError('Invalid Premiere receipt')
         with self._store() as store:
             with store._transaction():
@@ -855,14 +1016,14 @@ class PremiereBridge:
                 stale_legacy = (_legacy_guid_failure(receipt) and store.db.execute(
                     "SELECT 1 FROM premiere_bridge_events WHERE operation_id=? AND event_type='identity_retry'",
                     (row['operation_id'],)).fetchone())
-                if row['status'] in ('cancelled', 'saved') or stale_legacy:
+                if row['status'] in ('cancelled', 'saved', 'unchanged') or stale_legacy:
                     # Preserve even a late attempt as evidence without changing
                     # a terminal decision or pretending cancellation is a save.
                     if not seen:
                         store.db.execute('INSERT INTO premiere_bridge_receipts(receipt_hash,operation_id,received_at,receipt) VALUES(?,?,?,?)',
                                          (receipt_hash, receipt['operation_id'], time.time(), encoded_receipt))
                     return self._status(store)
-                earlier = store.db.execute("SELECT 1 FROM premiere_bridge_operations WHERE revision<? AND status NOT IN ('saved','cancelled') LIMIT 1", (row['revision'],)).fetchone()
+                earlier = store.db.execute("SELECT 1 FROM premiere_bridge_operations WHERE revision<? AND status NOT IN ('saved','cancelled','unchanged') LIMIT 1", (row['revision'],)).fetchone()
                 if earlier:
                     raise ValueError('An earlier operation is not saved')
                 if seen or row['receipt'] == encoded_receipt:
@@ -870,7 +1031,7 @@ class PremiereBridge:
                     # Delayed file/network delivery of any previously consumed
                     # receipt must not put that retry back into an old error.
                     return self._status(store)
-                if receipt['status'] in ('applied', 'saved'):
+                if receipt['status'] in ('applied', 'saved', 'unchanged'):
                     readback = receipt.get('readback')
                     if not isinstance(readback, dict) or not isinstance(readback.get('assets'), list):
                         raise ValueError('Native asset readback is required before acknowledging changes')
@@ -902,11 +1063,15 @@ class PremiereBridge:
                     if any(not isinstance(asset, dict) for asset in actual):
                         raise ValueError('Invalid native asset readback')
                     ids = [asset.get('asset_id') for asset in actual]
-                    if len(ids) != len(expected) or set(ids) != set(expected):
+                    skipped = _snapshot_exceptions(
+                        readback, projected_assets,
+                        is_snapshot=row['operation_kind'] == 'snapshot', unchanged=receipt['status']=='unchanged')
+                    if (not all(isinstance(key, str) for key in ids) or len(ids) + len(skipped) != len(expected)
+                            or set(ids) != expected.keys() - skipped):
                         raise ValueError('Native readback must account for every projected asset exactly once')
                     if any(asset.get('path') != expected[asset['asset_id']] for asset in actual):
                         raise ValueError('Native readback source path differs from the projected asset')
-                    if row['operation_kind'] == 'snapshot' and projected.get('synced_takes'):
+                    if receipt['status'] != 'unchanged' and row['operation_kind'] == 'snapshot' and projected.get('synced_takes'):
                         # An alpha.15 receipt can arrive after the upgrade. It proves
                         # the save but lacks channel routing and source out points.
                         if 'take_labels' not in projected and any(
@@ -917,6 +1082,13 @@ class PremiereBridge:
                             projected['take_labels'] = {t['id']:paths[t['camera_id']] for t in projected['synced_takes']}
                         else:
                             deferred = _take_results(projected['synced_takes'], readback)
+                            for take in projected['synced_takes']:
+                                if take['camera_id'] in skipped or any(mic['asset_id'] in skipped for mic in take['mics']):
+                                    if take['id'] not in deferred:
+                                        raise ValueError('Premiere has not confirmed every source for this take')
+                                    # The panel never attempted this sequence. Retry
+                                    # it when its sources can be checked again.
+                                    deferred[take['id']] = 'source'
                     if projected.get('projection_version', 0) >= 3 and not projected.get('command'):
                         for asset in actual:
                             transcript = projected_assets[asset['asset_id']].get('transcript_json')
@@ -931,12 +1103,16 @@ class PremiereBridge:
                             if type(summary.get('word_count')) is not int:
                                 raise ValueError('Native transcript word count must be an integer')
                             expected_summary = transcript_summary(transcript)
-                            for key in ('word_count', 'first_text', 'last_text'):
-                                if summary.get(key) != expected_summary[key]:
-                                    raise ValueError('Native transcript word readback differs from projected text')
-                            for key in ('first_start', 'last_end'):
+                            # The panel compares trimmed words and allows 50ms
+                            # each on start and duration. End combines both.
+                            if (summary['word_count'] != expected_summary['word_count'] or
+                                    any(not isinstance(summary.get(key), str) or
+                                        summary[key].strip() != expected_summary[key].strip()
+                                        for key in ('first_text', 'last_text'))):
+                                raise ValueError('Native transcript word readback differs from projected text')
+                            for key, tolerance in (('first_start', .05), ('last_end', .10)):
                                 value = summary.get(key)
-                                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or abs(value - expected_summary[key]) > .05:
+                                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or abs(value - expected_summary[key]) > tolerance:
                                     raise ValueError('Native transcript timing readback differs from source timing')
 
                 store.db.execute('INSERT INTO premiere_bridge_receipts(receipt_hash,operation_id,received_at,receipt) VALUES(?,?,?,?)',
@@ -959,7 +1135,21 @@ class PremiereBridge:
                                               ('deferred_takes',canonical(failed))])
                     store.db.execute("INSERT OR REPLACE INTO premiere_bridge_meta VALUES('take_labels',?)",
                                      (canonical(projected.get('take_labels', {})),))
-                    summary = _summary(projected['assets'],row['revision'],saved_at)
+                    _cancel_unavailable_commands(store.db, readback, row['revision'], saved_at)
+                    summary = _summary(projected['assets'], row['revision'], saved_at, readback, projected.get('offline_assets'))
+                    store.db.execute("INSERT OR REPLACE INTO premiere_bridge_meta VALUES('summary',?)",
+                                     (canonical(summary),))
+                elif receipt['status'] == 'unchanged':
+                    # A completed pass with no verified masters is not a save.
+                    # Leave the last save intact and let the next card through.
+                    previous = self._status(store)['snapshot_summary']
+                    summary = _summary(projected['assets'], 0, None, readback, projected.get('offline_assets'))
+                    summary['unchanged'] = True
+                    if readback.get('imported_assets'):
+                        summary['imports_saved_at'] = saved_at
+                    if previous:
+                        summary.update({key:previous[key] for key in ('revision','saved_at','clips','tag_bins')})
+                    _cancel_unavailable_commands(store.db, readback, row['revision'], saved_at)
                     store.db.execute("INSERT OR REPLACE INTO premiere_bridge_meta VALUES('summary',?)",
                                      (canonical(summary),))
                 store.db.execute('UPDATE premiere_bridge_operations SET status=?,receipt=?,updated_at=? WHERE operation_id=?',
@@ -977,7 +1167,7 @@ class PremiereBridge:
                     raise ValueError('Unknown operation')
                 if row['status'] == 'cancelled':
                     raise ValueError('A cancelled request cannot be retried; create a new request')
-                if row['status'] != 'saved':
+                if row['status'] not in ('saved','unchanged'):
                     store.db.execute("UPDATE premiere_bridge_operations SET status='queued',updated_at=? WHERE operation_id=?", (time.time(), operation_id))
         self.publish()
         return self.status()
@@ -1035,20 +1225,21 @@ class PremiereBridge:
             CASE WHEN status='saved' AND length(receipt)>262144
             THEN json_remove(receipt,'$.readback.assets','$.readback.bins','$.readback.synced_takes') ELSE receipt END AS receipt,
             operation_kind,updated_at
-            FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled') OR revision IN
+            FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled','unchanged') OR revision IN
             (SELECT max(revision) FROM premiere_bridge_operations GROUP BY status) OR revision =
             (SELECT max(revision) FROM premiere_bridge_operations WHERE receipt IS NOT NULL)
             ORDER BY revision""").fetchall()
         saved = max((r['revision'] for r in rows if r['status'] == 'saved'), default=0)
         applied = max((r['revision'] for r in rows if r['status'] in ('saved', 'applied')), default=0)
         pending = [{'revision': r['revision'], 'operation_id': r['operation_id'], 'status': r['status'], 'operation_kind': r['operation_kind'],
-                    'message': (json.loads(r['receipt']) if r['receipt'] else {}).get('message', '')} for r in rows if r['status'] not in ('saved', 'cancelled')]
+                    'message': (json.loads(r['receipt']) if r['receipt'] else {}).get('message', '')} for r in rows if r['status'] not in ('saved', 'cancelled', 'unchanged')]
         cached = store.db.execute("SELECT value FROM premiere_bridge_meta WHERE key='summary'").fetchone()
         summary = json.loads(cached[0]) if cached else None
         if not cached:
-            snapshot = store.db.execute("SELECT revision,payload,updated_at FROM premiere_bridge_operations WHERE operation_kind='snapshot' AND status='saved' ORDER BY revision DESC LIMIT 1").fetchone()
+            snapshot = store.db.execute("SELECT revision,payload,updated_at,receipt FROM premiere_bridge_operations WHERE operation_kind='snapshot' AND status='saved' ORDER BY revision DESC LIMIT 1").fetchone()
             if snapshot:
-                summary = _summary(json.loads(snapshot['payload'])['assets'],snapshot['revision'],snapshot['updated_at'])
+                summary = _summary(json.loads(snapshot['payload'])['assets'], snapshot['revision'],
+                                   snapshot['updated_at'], json.loads(snapshot['receipt'])['readback'])
         latest_receipt = next((json.loads(r['receipt']) for r in reversed(rows) if r['receipt']), None)
         diagnostic = {key: latest_receipt[key] for key in ('operation_id', 'status', 'message', 'readback', 'plugin_build') if key in latest_receipt} if latest_receipt else None
         if latest_receipt and isinstance(latest_receipt.get('identity'), dict):
@@ -1065,7 +1256,7 @@ class PremiereBridge:
                 'desired_revision': max((r['revision'] for r in rows), default=0),
                 'applied_revision': applied, 'saved_revision': saved, 'pending': pending,
                 'last_saved_at': max((r['updated_at'] for r in rows if r['status'] == 'saved'), default=None),
-                'state': pending[0]['status'] if pending else ('cancelled' if rows and rows[-1]['status'] == 'cancelled' else 'saved' if saved else 'unpaired' if not config else 'ready')}
+                'state': pending[0]['status'] if pending else (rows[-1]['status'] if rows and rows[-1]['status'] in ('cancelled','unchanged') else 'saved' if saved else 'unpaired' if not config else 'ready')}
 
     def status(self):
         with self._store() as store:
@@ -1095,7 +1286,7 @@ class PremiereBridge:
                     for parent in (self.notes, self.notes / 'editorial', self.exchange):
                         if parent.is_symlink():
                             raise ValueError('Bridge exchange directory cannot be a symlink')
-                    row = store.db.execute("SELECT * FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled') ORDER BY revision LIMIT 1").fetchone()
+                    row = store.db.execute("SELECT * FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled','unchanged') ORDER BY revision LIMIT 1").fetchone()
                     payload = self._delivery(store, row)
                     status = self._status(store)
                     generation = store.db.execute("SELECT value FROM premiere_bridge_meta WHERE key='generation'").fetchone()[0]
@@ -1201,7 +1392,7 @@ class PremiereJournalWorker:
         # The first tick after acknowledgement collects all later arrivals.
         if self.bridge.catalog().get('inventory_revision'):
             with self.bridge._store() as store:
-                if store.db.execute("SELECT 1 FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled') LIMIT 1").fetchone():
+                if store.db.execute("SELECT 1 FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled','unchanged') LIMIT 1").fetchone():
                     return
         signature = self._input_signature()
         if signature != self._source_signature or 'identity_refresh' in versions or 'redirect_snapshot' in versions:

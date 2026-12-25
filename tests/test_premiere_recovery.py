@@ -166,6 +166,251 @@ class IdentityRecovery(unittest.TestCase):
         self.bridge.acknowledge(failed(next_op))
         self.assertEqual(self.poll()['identity_request'], next_op)
 
+    def add_second_clip(self):
+        (self.project/'second.mp4').write_bytes(b'other fixture')
+        self.cat['assets'].append(dict(id='second', relative_path='second.mp4', duration=10, kind='video'))
+        self.write_catalog()
+
+    def test_partial_save_after_legacy_identity_error_survives_restart_and_compaction(self):
+        self.add_second_clip()
+        op = self.stuck()
+        worker = PremiereJournalWorker(self.project)
+        worker.tick()
+        self.assertEqual(self.poll()['identity_request'], op)
+        receipt = saved(op, 'recovered')
+        kept = receipt['readback']['assets'].pop()
+        kept['large'] = 'x' * 270000
+        skips = [dict(asset_id='asset-1', reason='edited')]
+        receipt['readback'].update(assets=[kept], skipped_assets=skips)
+        (self.bridge.exchange/'receipt.json').write_text(json.dumps(receipt))
+        worker.tick()
+        self.assertIsNone(self.poll())
+        state = PremiereBridge(self.project).status()
+        self.assertEqual(state['saved_revision'], 3)
+        self.assertEqual(state['snapshot_summary']['clips'], 1)
+        self.assertEqual(state['snapshot_summary']['tag_bins'], 0)
+        self.assertEqual(state['snapshot_summary']['skipped_assets'], [dict(skips[0], name='clip.mp4')])
+        self.assertEqual(state['last_receipt']['readback']['skipped_assets'], skips)
+        self.assertNotIn('assets', state['last_receipt']['readback'])
+        worker.tick()
+        self.assertIsNone(self.request())
+        retry = self.bridge.queue_snapshot(retry_skipped=True)
+        self.assertEqual(retry['revision'], 4)
+        self.assertEqual(retry['desired_hash'], op['desired_hash'])
+        self.assertEqual(retry['base_readback']['skipped_assets'], skips)
+        self.assertEqual(retry['base_readback']['native_project_guid'], 'recovered')
+        self.assertNotIn('large', retry['base_readback']['assets'][0])
+        self.assertEqual(self.bridge.queue_snapshot(retry_skipped=True), retry)
+        self.bridge.acknowledge(saved(retry,'recovered'))
+        self.assertEqual(self.bridge.queue_snapshot(retry_skipped=True)['revision'], 4)
+        self.assertNotIn('skipped_assets', self.bridge.status()['snapshot_summary'])
+
+    def test_invalid_exceptions_cannot_mask_unverified_saves(self):
+        self.add_second_clip()
+        op = self.snapshot('First')
+        skipped = dict(asset_id='second', reason='path')
+        receipt = saved(op)
+        first, second = receipt['readback']['assets']
+        for changes in (
+                dict(skipped_assets=[skipped, skipped]), dict(skipped_assets='second'),
+                dict(skipped_assets=[dict(skipped, asset_id='other')]), dict(skipped_assets=[dict(skipped, reason='?')]),
+                dict(skipped_assets=[dict(skipped, asset_id='asset-1')]), dict(native_project_guid=''),
+                dict(assets=[]), dict(assets=[], skipped_assets=[skipped, dict(skipped, asset_id='asset-1')]),
+                dict(skipped_aliases=[skipped]), dict(assets=[dict(first, path='/difference')]),
+                dict(assets=[first, second])):
+            receipt['readback'] = dict(assets=[first], skipped_assets=[skipped], native_project_guid='guid') | changes
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.bridge.acknowledge(receipt)
+        self.assertEqual(self.bridge.status()['saved_revision'], 0)
+        receipt['readback'] = dict(assets=[first], skipped_assets=[skipped], native_project_guid='guid')
+        applied = self.bridge.acknowledge(receipt | dict(status='applied'))
+        self.assertEqual((applied['applied_revision'], applied['saved_revision']), (1, 0))
+        self.assertIsNone(applied['snapshot_summary'])
+        self.bridge.acknowledge(receipt)
+        command = self.bridge.queue_command('reveal', [dict(asset_id='asset-1', start=0, end=1)])
+        response = saved(command)
+        response['readback']['skipped_assets'] = [skipped]
+        with self.assertRaises(ValueError):
+            self.bridge.acknowledge(response)
+
+    def test_alias_exceptions_do_not_replace_or_discount_primary_clips(self):
+        with self.bridge._store() as store, store._transaction():
+            store.db.execute("INSERT INTO premiere_aliases VALUES('old','sha','archive/copy.mp4')")
+        op = self.snapshot('Alias')
+        receipt = saved(op)
+        skipped = dict(asset_id='old', reason='alias')
+        receipt['readback']['skipped_aliases'] = [skipped]
+        state = self.bridge.acknowledge(receipt)
+        self.assertEqual(state['snapshot_summary']['clips'], 1)
+        self.assertEqual(state['snapshot_summary']['skipped_aliases'], [dict(skipped, name='archive/copy.mp4')])
+        self.assertEqual(self.bridge.queue_snapshot()['revision'], 1)
+        self.assertEqual(self.bridge.queue_snapshot(retry_skipped=True)['revision'], 2)
+
+    def test_source_deferred_take_is_retried_with_repaired_clips(self):
+        (self.project/'mic.wav').write_bytes(b'audio fixture')
+        self.cat['assets'][0].update(synced_audio=[dict(asset_id='mic', start=0, end=10, offset_seconds=0)])
+        self.cat['assets'].append(dict(id='mic', relative_path='mic.wav', duration=10, kind='audio'))
+        self.write_catalog()
+        op = self.snapshot('First')
+        receipt = saved(op)
+        receipt['readback']['assets'].pop()
+        key = op['synced_takes'][0]['id']
+        receipt['readback'].update(skipped_assets=[dict(asset_id='mic', reason='missing')],
+                                   synced_takes=[], deferred_takes=[dict(id=key, reason='review')])
+        state = self.bridge.acknowledge(receipt)
+        self.assertEqual(state['deferred_takes'][0]['reason'], 'source')
+        self.assertEqual(self.bridge.queue_snapshot()['revision'], 1)
+        self.assertEqual(self.bridge.queue_snapshot(retry_skipped=True)['synced_takes'], op['synced_takes'])
+
+    def test_unchanged_advances_queue_and_retains_saved_project_evidence(self):
+        self.bridge.acknowledge(saved(self.snapshot('First')))
+        pending = self.snapshot('Hold')
+        self.add_second_clip()
+        queued = self.snapshot('New card')
+        result = packet(pending, status='unchanged', readback=dict(native_project_guid='new',
+                        assets=[], skipped_assets=[dict(asset_id='asset-1', reason='edited')]))
+        state = self.bridge.acknowledge(result)
+        self.assertEqual([item['revision'] for item in state['pending']], [3])
+        self.assertEqual(state['saved_revision'], 1)
+        self.assertTrue(state['snapshot_summary']['unchanged'])
+        self.assertEqual(state['snapshot_summary']['skipped_assets'][0]['name'], 'clip.mp4')
+        self.assertEqual(self.request()['operation_id'], queued['operation_id'])
+        self.assertEqual(self.request()['base_readback']['native_project_guid'], 'original')
+        self.assertEqual(self.request()['base_readback']['assets'], saved(pending)['readback']['assets'])
+        self.bridge.acknowledge(saved(queued))
+        self.assertEqual(self.bridge.acknowledge(result)['saved_revision'], 3)
+        self.assertFalse(self.bridge.status()['snapshot_summary'].get('unchanged'))
+
+    def test_first_import_checkpoint_and_next_ingest(self):
+        self.cat['inventory_revision'] = 1
+        self.write_catalog()
+        worker = PremiereJournalWorker(self.project)
+        worker.tick()
+        pending = self.request()
+        result = packet(pending, status='unchanged', readback=dict(native_project_guid='new',
+                        assets=[], imported_assets=['asset-1'],
+                        skipped_assets=[dict(asset_id='asset-1', reason='metadata')]))
+        (self.bridge.exchange/'receipt.json').write_text(json.dumps(result))
+        worker.tick()
+        self.assertIsNone(self.request())
+        state = self.bridge.status()
+        self.assertEqual(state['state'], 'unchanged')
+        self.assertEqual((state['saved_revision'], state['pending']), (0, []))
+        self.assertIsNone(state['snapshot_summary']['saved_at'])
+        self.assertGreater(state['snapshot_summary']['imports_saved_at'], 0)
+        worker = PremiereJournalWorker(self.project)
+        worker.tick()
+        self.assertIsNone(self.request())
+        second = self.bridge.queue_snapshot(retry_skipped=True)
+        self.bridge.acknowledge(packet(second, status='unchanged', readback=dict(
+            native_project_guid='new', assets=[], skipped_assets=[dict(asset_id='asset-1', reason='metadata')])))
+        self.cat['inventory_revision'] += 1
+        self.add_second_clip()
+        worker.tick()
+        request = self.request()
+        self.assertEqual(request['base_readback']['imported_assets'], ['asset-1'])
+        self.assertEqual(request['revision'], 3)
+        self.assertEqual(self.bridge.acknowledge(saved(request))['saved_revision'], 3)
+
+    def test_rejected_import_and_failed_bin_can_retry(self):
+        self.add_second_clip()
+        op = self.snapshot('Separate cards')
+        result = saved(op)
+        result['readback']['assets'].pop()
+        result['readback'].update(skipped_assets=[dict(asset_id='second',reason='import')],
+                                  skipped_bins=[dict(name='Interview')])
+        summary = self.bridge.acknowledge(result)['snapshot_summary']
+        self.assertEqual((summary['clips'], summary['tag_bins']), (1,1))
+        self.assertEqual(summary['skipped_bins'], [dict(name='Interview')])
+        self.assertEqual(self.bridge.queue_snapshot()['revision'], 1)
+        self.assertEqual(self.bridge.queue_snapshot(retry_skipped=True)['revision'], 2)
+
+    def test_missing_source_only_defers_that_source(self):
+        self.add_second_clip()
+        (self.project / 'clip.mp4').unlink()
+        op = self.snapshot('Another card')
+        self.assertEqual([a['asset_id'] for a in op['assets']], ['second'])
+        summary = self.bridge.acknowledge(saved(op))['snapshot_summary']
+        self.assertEqual(summary['skipped_assets'], [dict(asset_id='asset-1', name='clip.mp4', reason='offline')])
+        (self.project / 'clip.mp4').write_bytes(b'synthetic fixture media')
+        self.assertEqual(len(self.bridge.queue_snapshot()['assets']), 2)
+
+    def test_preview_requested_before_new_card_poll_waits_for_import(self):
+        self.bridge.acknowledge(saved(self.snapshot('First')))
+        self.cat['inventory_revision'] = 2
+        self.add_second_clip()
+        command = self.bridge.queue_command('reveal', [dict(asset_id='second', start=0, end=1)])
+        self.assertNotIn('command', self.request())
+        self.bridge.acknowledge(saved(self.request()))
+        self.assertEqual(self.request()['operation_id'], command['operation_id'])
+        self.bridge.acknowledge(failed(command, message='Error: The native source item is missing or changed\n at test'))
+        self.assertEqual(self.bridge.operation_status(command['operation_id'])['status'], 'cancelled')
+        PremiereJournalWorker(self.project).tick()
+        self.assertNotIn('command', self.request())
+
+    def test_old_identity_retry_does_not_prevent_search_bin_repair(self):
+        op = self.stuck()
+        worker = PremiereJournalWorker(self.project)
+        worker.tick()
+        self.bridge.acknowledge(packet(op, status='conflict',
+                                      message='Native Search Bin membership needs validation: Wildlife'))
+        self.assertEqual(self.request()['identity_request']['operation_id'], op['operation_id'])
+        self.assertEqual(self.bridge.acknowledge(saved(op))['saved_revision'], 3)
+
+    def test_legacy_queue_blockers_replay_once_on_restart(self):
+        for fields in [dict(message='Error: Import could not be read back: Camera 2.mov\n at test'),
+                       dict(status='conflict',message='Native Search Bin membership needs validation: Wildlife'),
+                       dict(status='conflict',message='Your Premiere edits are unchanged.'),
+                       dict(status='conflict',message='Premiere edits need review'),
+                       dict(identity=dict(decision='changed'), message='Return to the paired project and retry sync.'),
+                       dict(identity=dict(decision='mismatch',path_matches=True,matched=637,total=789))]:
+            with self.subTest(fields=fields):
+                op = self.snapshot(str(fields))
+                receipt = failed(op, **fields)
+                with patch.object(self.bridge, '_recover_identity'):
+                    self.bridge.acknowledge(receipt)
+                self.assertIsNone(self.request())
+                PremiereJournalWorker(self.project).tick()
+                self.assertEqual(self.request()['identity_request']['operation_id'], op['operation_id'])
+                self.bridge.acknowledge(receipt)
+                self.assertEqual(self.request()['identity_request']['operation_id'], op['operation_id'])
+                self.bridge.acknowledge(saved(op))
+                self.assertIsNone(self.request())
+
+    def test_no_successes_conflict_retains_previous_baseline(self):
+        first = self.snapshot('First')
+        self.bridge.acknowledge(saved(first))
+        later = self.snapshot('Changed note')
+        receipt = saved(later, 'recovered')
+        receipt['readback'].update(assets=[], skipped_assets=[dict(asset_id='asset-1', reason='edited')])
+        state = self.bridge.acknowledge(receipt | dict(status='conflict'))
+        self.assertEqual(state['state'], 'conflict')
+        self.assertEqual(state['saved_revision'], 1)
+        self.bridge.retry(later['operation_id'])
+        self.assertEqual(self.poll()['base_readback']['native_project_guid'], 'original')
+
+    def test_held_clip_does_not_block_unrelated_commands_or_future_sync(self):
+        self.add_second_clip()
+        self.bridge.acknowledge(saved(self.snapshot('First')))
+        op = self.snapshot('Second')
+        bad = [dict(asset_id='second', start=0, end=1)]
+        blocked = self.bridge.queue_command('reveal', bad)
+        good = self.bridge.queue_command('reveal', [dict(asset_id='asset-1', start=0, end=1)])
+        receipt = saved(op)
+        receipt['readback']['assets'].pop()
+        receipt['readback']['skipped_assets'] = [dict(asset_id='second', reason='path')]
+        self.bridge.acknowledge(receipt)
+        status = self.bridge.operation_status(blocked['operation_id'])
+        self.assertEqual(status['status'], 'cancelled')
+        self.assertIn('Update Premiere', status['message'])
+        self.assertEqual(self.poll()['operation_id'], good['operation_id'])
+        with self.assertRaisesRegex(ValueError, 'Update Premiere'):
+            self.bridge.queue_command('reveal', bad)
+        self.bridge.acknowledge(saved(good))
+        self.assertIsNone(self.poll())
+        self.bridge.acknowledge(saved(self.bridge.queue_snapshot(retry_skipped=True)))
+        self.bridge.queue_command('reveal', bad)
+
 
 class HTTPIdentityRecovery(unittest.TestCase):
     setUp = http_fixture.PremiereHTTPTests.setUp
@@ -189,3 +434,21 @@ class HTTPIdentityRecovery(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(result['identity_request'], second)
         self.assertEqual(self.request('/api/premiere/receipt', saved(second,'new'), auth)[1]['saved_revision'], 2)
+
+    def test_manual_update_retries_unchanged_partial_save_but_poll_does_not(self):
+        path = self.project/'_DIT_NOTES/catalog.json'
+        cat = json.loads(path.read_text())
+        (self.project/'second.mp4').write_bytes(b'other media')
+        cat['assets'].append(dict(id='second', relative_path='second.mp4', duration=10, kind='video'))
+        path.write_text(json.dumps(cat))
+        pairing, _ = http_fixture.PremiereHTTPTests.pair_and_queue(self)
+        auth = {'Authorization':'Bearer '+pairing['token']}
+        url = '/api/premiere/request?' + urlencode({'native_project_path':self.native})
+        _, op = self.request(url, headers=auth)
+        response = saved(op)
+        response['readback']['assets'].pop()
+        response['readback']['skipped_assets'] = [dict(asset_id='second', reason='offline')]
+        self.assertEqual(self.request('/api/premiere/receipt', response, auth)[0], 200)
+        self.assertEqual(self.request(url, headers=auth), (200, None))
+        self.assertEqual(self.request('/api/premiere/queue', {})[1]['desired_revision'], 2)
+        self.assertEqual(self.request(url, headers=auth)[1]['revision'], 2)

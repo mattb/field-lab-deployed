@@ -789,7 +789,9 @@ class ProductionTranscriptBridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'timing readback'):
             self.bridge.acknowledge(receipt)
         self.assertEqual(self.bridge.status()['saved_revision'], 0)
-        asset['transcript_summary']['last_end'] = 2
+        # Premiere accepts small changes in both word start and duration.
+        asset['transcript_summary'].update(first_start=1.03, last_end=2.06,
+                                           first_text='Hello. ', last_text='Hello. ')
         self.assertEqual(self.bridge.acknowledge(receipt)['saved_revision'], 1)
 
     def test_idle_worker_does_not_rebuild_or_rewrite_large_unchanged_word_projection(self):

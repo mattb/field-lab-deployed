@@ -14,11 +14,35 @@ import time
 from urllib.parse import urlsplit
 
 
+CLIP_REASONS = ('missing', 'path', 'duplicate', 'owner', 'edited', 'ambiguous', 'offline', 'metadata', 'alias', 'import')
+
+
+def clip_issues(values):
+    """Export aggregate reasons and a short sample of opaque IDs. No paths or clip names."""
+    if not isinstance(values, dict):
+        return {}
+    raw = values.get('counts')
+    counts = {key: raw[key] for key in CLIP_REASONS
+              if isinstance(raw, dict) and type(raw.get(key)) is int and 0 < raw[key] < 2**53}
+    issues = []
+    rows = values.get('issues')
+    if isinstance(rows, list):
+        for row in rows[:24]:
+            if not isinstance(row, dict) or row.get('reason') not in CLIP_REASONS:
+                continue
+            sample = {'reason': row['reason']}
+            asset = row.get('asset_id')
+            if isinstance(asset, str) and re.fullmatch(r'(?:[a-f0-9]{32}::)?(?:[a-f0-9]{32}|[a-f0-9]{12})', asset):
+                sample['asset_id'] = asset.split('::')[-1][:12]
+            issues.append(sample)
+    return {k: v for k, v in (('counts', counts), ('issues', issues)) if v}
+
+
 def identity_summary(values):
     """Keep the two Premiere GUIDs, never project paths, operation IDs or media names."""
     if not isinstance(values, dict):
         return {}
-    result = {}
+    result = clip_issues(values)
     for key in ('expected', 'observed'):
         value = values.get(key)
         if key in values and value is None:
@@ -113,7 +137,7 @@ def premiere_summary(status):
     result.update(at=int(time.time()), paired=bool(status.get('paired')), pending_count=len(pending),
                   issue=problem(failure), last_receipt_issue=problem(receipt.get('message')))
     for key, value, allowed in (
-        ('state', status.get('state'), ('ready','unpaired','queued','saved','cancelled','applied','error','conflict')),
+        ('state', status.get('state'), ('ready','unpaired','queued','saved','cancelled','unchanged','applied','error','conflict')),
         ('operation', first.get('operation_kind'), ('command','snapshot','relink')),
         ('failure_step', 'create_bin' if 'at ensureBin' in str(failure) else None, ('create_bin',))):
         if value in allowed:
@@ -123,6 +147,20 @@ def premiere_summary(status):
         result['osmo'] = osmo_summary(journal.get('osmo'))
     if identity := identity_summary(receipt.get('identity')):
         result['identity'] = identity
+    snapshot = status.get('snapshot_summary')
+    if not snapshot or receipt.get('status') == 'conflict':
+        snapshot = receipt.get('readback')
+    if isinstance(snapshot, dict):
+        for key in ('imported_assets', 'skipped_bins'):
+            if isinstance(snapshot.get(key), list):
+                result[key + '_count'] = len(snapshot[key])
+        for key in ('skipped_assets', 'skipped_aliases'):
+            rows = snapshot.get(key)
+            if isinstance(rows, list) and rows:
+                counts = Counter(row['reason'] for row in rows
+                                 if isinstance(row, dict) and row.get('reason') in CLIP_REASONS)
+                if counts:
+                    result[key] = clip_issues(dict(counts=counts, issues=rows))
     build = receipt.get('plugin_build')
     if isinstance(build,dict):
         result['plugin_build'] = {k:v for k,v in build.items() if k in ('native','main','commands','plugin_version')
@@ -199,10 +237,14 @@ def prior_session(data):
     result['edits'] = [clean(e, ('at','status','milliseconds'), {'issue':ISSUES,
         'category':('people','people/name','people/note','people/combine','people/combine-many','people/detach',
                     'people/undo','metadata','asset-tags','annotation')}) for e in data['edits'][-8:]]
-    result['premiere'] = clean(data['premiere'], ('at','desired_revision','applied_revision','saved_revision','paired'),
+    result['premiere'] = clean(data['premiere'], ('at','desired_revision','applied_revision','saved_revision','paired',
+                               'imported_assets_count','skipped_bins_count'),
                                {'issue':ISSUES,'last_receipt_issue':ISSUES,'failure_step':('create_bin',)})
     if identity := identity_summary(data['premiere'].get('identity')):
         result['premiere']['identity'] = identity
+    for key in ('skipped_assets', 'skipped_aliases'):
+        if summary := clip_issues(data['premiere'].get(key)):
+            result['premiere'][key] = summary
     if 'osmo' in data['premiere']:
         result['premiere']['osmo'] = osmo_summary(data['premiere']['osmo'])
     result['progress'] = clean(data['progress'], ('at','pending','errors','library_total','library_ready',

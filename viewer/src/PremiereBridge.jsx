@@ -1,6 +1,6 @@
 import React,{useEffect,useState} from 'react';
 import {apiPath} from './multivolume.js';
-import {premiereStatus} from './premiere-status.js';
+import {premiereStatus,unchangedClips,unchangedConflict,needsClipCheck} from './premiere-status.js';
 
 function guidance(message){
  if(/paired project was replaced by a different Premiere project/i.test(message))return 'Open the paired project and the updated Field Lab panel in Premiere. Keep automatic sync on while Field Lab checks your clips.';
@@ -14,6 +14,29 @@ function conflictValue(value){
  if(typeof value==='string')return value;
  if(value.comments!==undefined)return value.comments;
  return JSON.stringify(value);
+}
+
+function UnchangedClips({summary,blocked=false,takes=[]}){
+ const groups=unchangedClips(summary);
+ const bins=summary?.skipped_bins||[];
+ const check=needsClipCheck(summary);
+ if(!groups.length&&!bins.length)return null;
+ return <div className="premiere-unchanged">
+  {!!groups.length&&<strong>{check?'Clips to check in Premiere':'Clips left unchanged in Premiere'}</strong>}
+  {!!bins.length&&<details><summary>Tag bins skipped ({bins.length})</summary>
+   <ul>{bins.map((bin,i)=><li key={i}>{bin.name}</li>)}</ul>
+  </details>}
+  {groups.map(([reason,rows])=><details key={reason}>
+   <summary>{reason} ({rows.length})</summary>
+   <ul>{rows.map(row=><li key={row.asset_id}>{row.name||'Clip'}</li>)}</ul>
+  </details>)}
+  {takes.length>0&&<details><summary>Synced takes waiting for these clips ({takes.length})</summary>
+   <ul>{takes.map(take=><li key={take.id}>{take.name}</li>)}</ul>
+  </details>}
+  {blocked?<p>Check the clips in Premiere, then choose <strong>Retry after review</strong> to resume sync.</p>:
+   (check||bins.length)?<p>You can keep editing. Choose <strong>Update Premiere</strong> to retry.</p>:
+   <p>If these changes are yours, you can keep editing. After relinking or correcting a clip, choose <strong>Update Premiere</strong> to check again.</p>}
+ </div>;
 }
 
 function TakeAction({takes,retry,busy,restore=false}) {
@@ -53,6 +76,8 @@ export function PremiereBridge({apiBase=''}){
  }catch(e){setError(e.message);}finally{setBusy(false);}}
  const retryTake=id=>action('retry-take',{id,base_revision:state.desired_revision});
  const display=premiereStatus(state,pollError);
+ const blocked=unchangedConflict(state);
+ const held=state?.state==='unchanged'||state?.snapshot_summary?.unchanged;
  const pending=state?.pending?.[0],receipt=state?.last_receipt;
  return <section className="premiere-bridge" aria-label="Premiere synchronization">
   <button className="premiere-status-button" aria-expanded={open} onClick={()=>setOpen(v=>!v)}>
@@ -61,13 +86,17 @@ export function PremiereBridge({apiBase=''}){
    {display.next&&<span>{display.next}</span>}
   </button>
   {open&&<div className="premiere-controls">
-   {state?.paired?<><p>{state.native_project_path}</p><p>Saved revision {state.saved_revision} · requested revision {state.desired_revision}</p>
-    {state.snapshot_summary&&<p>{state.snapshot_summary.clips} clips · {state.snapshot_summary.tag_bins} tag bins · saved {new Date(state.snapshot_summary.saved_at*1000).toLocaleTimeString()}</p>}
-    {!pending&&<TakeAction takes={state.deferred_takes} busy={busy} retry={retryTake}/>}
+   {state?.paired?<><p>{state.native_project_path}</p>{!held&&<p>Saved revision {state.saved_revision} · requested revision {state.desired_revision}</p>}
+    {state.snapshot_summary?.saved_at>0&&!held&&<p>{state.snapshot_summary.clips} clips · {state.snapshot_summary.tag_bins} tag bins · saved {new Date(state.snapshot_summary.saved_at*1000).toLocaleTimeString()}</p>}
+    {!pending&&<UnchangedClips summary={state.snapshot_summary} takes={state.deferred_takes?.filter(t=>t.reason==='source')}/>}
+    {!pending&&<TakeAction takes={state.deferred_takes?.filter(t=>t.reason!=='source')} busy={busy} retry={retryTake}/>}
     {!pending&&<button disabled={busy} onClick={()=>action('queue')}>Update Premiere</button>}
-    {pending&&['error','conflict'].includes(pending.status)&&<><p>{guidance(pending.message)}</p>{pending.status==='conflict'&&<p>Both versions are retained. Reconcile the note in Premiere before retrying. Retry does not merge or choose a version.</p>}<button disabled={busy} onClick={()=>action('retry',{operation_id:pending.operation_id})}>{pending.status==='conflict'?'Retry after review':'Retry sync'}</button></>}
+    {pending&&['error','conflict'].includes(pending.status)&&<><p>{guidance(pending.message)}</p>{blocked?<UnchangedClips summary={blocked} blocked/>:pending.status==='conflict'&&<p>Both versions are retained. Reconcile the note in Premiere before retrying. Retry does not merge or choose a version.</p>}<button disabled={busy} onClick={()=>action('retry',{operation_id:pending.operation_id})}>{pending.status==='conflict'?'Retry after review':'Retry sync'}</button></>}
     {pending?.operation_kind==='command'&&['queued','error','conflict'].includes(pending.status)&&<><p>Cancelling keeps any partial output already created in Premiere.</p><button disabled={busy} onClick={()=>action('cancel',{operation_id:pending.operation_id,reason:'Operator cancelled the request and kept Premiere changes'})}>Cancel request; keep Premiere changes</button></>}
-    {receipt?.readback?.conflicts?.map((c,i)=><div className="premiere-conflict" key={i}><strong>{c.native?.name||c.requested?.name||c.field||'Premiere edit'}</strong><p>{c.message}</p><p>Premiere: {conflictValue(c.native)}</p><p>Field Lab: {conflictValue(c.requested)}</p></div>)}
+    {!!receipt?.readback?.conflicts?.length&&<details open={!blocked}>
+     <summary>Compare edits</summary>
+     {receipt.readback.conflicts.map((c,i)=><div className="premiere-conflict" key={i}><strong>{c.native?.name||c.requested?.name||c.field||'Premiere edit'}</strong><p>{c.message}</p><p>Premiere: {conflictValue(c.native)}</p><p>Field Lab: {conflictValue(c.requested)}</p></div>)}
+    </details>}
     {pending?.status==='queued'&&<p>Open the Field Lab panel in Premiere and leave automatic sync on.</p>}
     {!pending&&<TakeAction takes={state.delivered_takes} busy={busy} retry={retryTake} restore/>}
     {state.exchange_directory&&<details><summary>Connection details</summary><p>{state.exchange_directory}</p></details>}

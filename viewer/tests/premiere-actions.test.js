@@ -19,7 +19,8 @@ test('only explicit saved or cancelled state is terminal; missing or applied sta
  assert.deepEqual(nativeCommandState(null),{terminal:false,message:'Awaiting Premiere confirmation'});
  assert.deepEqual(nativeCommandState({status:'applied'}),{terminal:false,message:'Applied in Premiere; not saved'});
  assert.deepEqual(nativeCommandState({status:'saved'},true),{terminal:true,message:'Selects saved in Premiere — switch to Premiere to view them'});
- assert.deepEqual(nativeCommandState({status:'cancelled'},true),{terminal:true,message:'Request cancelled; Premiere changes kept'});
+ assert.deepEqual(nativeCommandState({status:'cancelled'},true),{terminal:true,message:'Request cancelled. Your edits are safe.'});
+ assert.deepEqual(nativeCommandState({status:'cancelled',message:'Check the clip link and try again.'}),{terminal:true,message:'Check the clip link and try again.'});
  assert.equal(nativeCommandState({status:'error',message:'Keep edited sequence'}).message,'Keep edited sequence');
  assert.equal(nativeCommandState({status:'conflict'}).terminal,false);
 });

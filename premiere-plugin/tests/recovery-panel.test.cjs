@@ -245,3 +245,141 @@ for(const http of [true,false])test('deliver a deferred relink through '+(http?'
  assert.equal(p.calls[0].op.assets[0].native_aliases[0].asset_id,'later');
  assert.equal(p.receipts[0].status,'saved');
 });
+
+for(const http of [false,true])test('the 637/789 recovery keeps skipped clips visible after idle '+(http?'HTTP':'folder')+' polls',async()=>{
+ const op=wrapped();
+ const rows=Array.from({length:152},(_,i)=>({asset_id:i.toString(16).padStart(32,'0'),reason:i?'missing':'path'}));
+ const names=rows.map((row,i)=>({...row,name:'DAY01/CARD 1/Interview '+i+'.MOV'}));
+ op.identity_request.assets=names;
+ const p=await panel(op,async(_,approval,progress)=>{
+  assert.equal(approval,null);
+  const identity={expected,observed,decision:'continuity',matched:637,total:789,path_matches:true,
+   issues:names,counts:{path:1,missing:151,PRIVATE:1}};
+  await progress('identity',0,0,identity);
+  return {status:'saved',identity,readback:{assets:Array(637).fill({}),imported_assets:["new"],skipped_assets:rows}};
+ },{http});
+ const verify=()=>{
+  assert.match(p.elements.status.textContent,/637 clips synced · 152 left unchanged/);
+  assert.match(p.elements.details.textContent,/Interview 0.MOV — Linked to a different file/);
+  assert.match(p.elements.details.textContent,/Interview 151.MOV — Moved or removed in Premiere/);
+ };
+ verify();
+ assert.equal(p.receipts[0].readback.skipped_assets.length,152);
+ assert.equal(p.receipts[0].identity.issues.length,24);
+ assert.deepEqual(p.receipts[0].identity.counts,{path:1,missing:151});
+ if(!http){
+  const body=JSON.stringify(p.files['activity.json']);
+  assert.ok(Buffer.byteLength(body)<4096);
+  assert.doesNotMatch(body,/PRIVATE|CARD 1|Interview|Ingests/);
+ }
+ p.files['request.json']=null;
+ p.files['status.json']={native_project_path:path,state:'saved',saved_revision:3,
+  snapshot_summary:{clips:637,skipped_assets:names}};
+ for(let i=0;i<10;i++)await p.poll(2000);
+ verify();
+ p.files['status.json'].state='cancelled';
+ p.files['status.json'].cancel_event={code:'source_unavailable',reason:'Open the clip in Premiere and check its link.'};
+ await p.poll(2000);
+ verify();
+ p.files['status.json'].state='saved';
+ p.files['status.json'].snapshot_summary={clips:789};
+ await p.poll(2000);
+ assert.doesNotMatch(p.elements.status.textContent,/unchanged/);
+ assert.doesNotMatch(p.elements.details.textContent,/Interview/);
+});
+
+test('manual exception details identify an alias without exposing technical codes',async()=>{
+ const op=request();
+ op.assets=[{asset_id:'one',name:'Original.wav',native_aliases:[{asset_id:'two',relative_path:'Day2/Copy.wav'}]}];
+ const p=await panel(op,async()=>({status:'saved',readback:{assets:[{}],skipped_aliases:[{asset_id:'two',reason:'edited'}]}}));
+ assert.match(p.elements.status.textContent,/1 clip synced · 1 left unchanged/);
+ assert.equal(p.elements.details.textContent,'Clips left unchanged in Premiere\n\nDay2/Copy.wav — Edited in Premiere');
+});
+
+test('if every clip needs review the panel explains why without claiming a save',async()=>{
+ const op=request();
+ op.assets=[{asset_id:'one',relative_path:'Day1/Interview.mov'}];
+ const p=await panel(op,async()=>({status:'conflict',readback:{assets:[],skipped_assets:[{asset_id:'one',reason:'offline'}]}}));
+ assert.equal(p.receipts[0].readback.skipped_assets[0].name,'Day1/Interview.mov');
+ p.files['request.json']=null;
+ p.files['status.json']={native_project_path:path,state:'conflict',saved_revision:2,last_receipt:p.receipts[0]};
+ await p.poll(2000);
+ assert.match(p.elements.status.textContent,/edits are unchanged/);
+ assert.doesNotMatch(p.elements.status.textContent,/Saved/);
+ assert.match(p.elements.details.textContent,/Day1\/Interview.mov — Media is offline/);
+});
+
+for(const http of [false,true]){
+ const mode=http?'HTTP':'folder';
+ test(mode+' resumes a mid-sync project switch on the next poll of the paired project',async()=>{
+  let changed=true;
+  const p=await panel(wrapped(),async()=>{
+   if(changed)throw problem('PROJECT_CHANGED',{decision:'changed',path_matches:false});
+   return {status:'saved'};
+  },{http});
+  assert.equal(p.receipts.length,0);
+  assert.match(p.elements.status.textContent,/resume.*Paired.prproj/);
+  p.host.project={path:'/Other.prproj'};
+  for(let i=0;i<12;i++)await p.poll(2000);
+  assert.equal(p.calls.length,1);
+  assert.equal(p.receipts.length,0);
+  assert.equal(p.elements['confirm-project'].style.display,'none');
+  if(!http)assert.equal(p.files['activity.json'].identity.decision,'changed');
+  changed=false;
+  p.host.project={path,guid:expected};
+  await p.poll(2000);
+  assert.equal(p.calls.length,2);
+  assert.equal(p.calls[1].approval,null);
+  assert.deepEqual(p.receipts.map(r=>[r.status,r.operation_id]),[['saved','op_3']]);
+ });
+
+ for(const added of [false,true])test(mode+' distinguishes held edits from saved imports, added='+added,async()=>{
+  const op=request();
+  op.assets=[{asset_id:'a',relative_path:'Day2/Camera.mov'}];
+  const readback={assets:[],skipped_assets:[{asset_id:'a',reason:added?'metadata':'import'}],imported_assets:added?['a']:[]};
+  const p=await panel(op,async()=>({status:'unchanged',readback}),{http});
+  const verify=()=>{
+   assert.match(p.elements.status.textContent,/1 clip to check/);
+   if(added)assert.match(p.elements.status.textContent,/Saved to Premiere · 1 new clip/);
+   else {
+    assert.doesNotMatch(p.elements.status.textContent,/saved|paused/i);
+    assert.match(p.elements.details.textContent,/couldn’t import/);
+   }
+   assert.match(p.elements.details.textContent,/Day2\/Camera.mov/);
+  };
+  verify();
+  if(!http){
+   for(let i=0;i<20;i++)await p.poll(2000);
+   assert.equal(p.calls.length,1);
+  }
+  p.files['request.json']=null;
+  p.files['status.json']={native_project_path:path,state:'unchanged',snapshot_summary:{
+   ...readback,clips:789,skipped_assets:[{...readback.skipped_assets[0],name:'Day2/Camera.mov'}]}};
+  await p.poll(2000);
+  verify();
+  assert.doesNotMatch(p.elements.status.textContent,/789/);
+  const state=p.files['status.json'];
+  state.state='cancelled';
+  state.cancel_event={code:'source_unavailable'};
+  Object.assign(state.snapshot_summary,{unchanged:true,saved_at:10,imports_saved_at:added?20:null});
+  await p.poll(2000);
+  verify();
+  assert.doesNotMatch(p.elements.summary.textContent,/789/);
+  assert.equal(p.elements.summary.textContent.includes('saved'),added);
+  assert.equal(p.receipts.length,1);
+ });
+
+ test(mode+' skipped tag bins remain visible after save and idle polls',async()=>{
+  const readback={assets:[{}],skipped_bins:[{name:'Interview'}]};
+  const p=await panel(request(),async()=>({status:'saved',readback}),{http});
+  const verify=()=>{
+   assert.match(p.elements.status.textContent,/1 clip synced · 1 tag bin skipped/);
+   assert.match(p.elements.details.textContent,/Update Premiere.*\n\nInterview/);
+  };
+  verify();
+  p.files['request.json']=null;
+  p.files['status.json']={native_project_path:path,state:'saved',snapshot_summary:{clips:1,skipped_bins:readback.skipped_bins}};
+  await p.poll(2000);
+  verify();
+ });
+}

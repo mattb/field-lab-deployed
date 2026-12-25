@@ -1,5 +1,5 @@
 'use strict';
-const BUILD_ID='main-c9680c27970a';
+const BUILD_ID='main-491e9c744887';
 const ppro=require('premierepro');
 const {storage,xmp,host}=require('uxp');
 const version=String(host?.version||'0').split('.').map(Number);
@@ -15,7 +15,77 @@ function show(value){el('details').textContent=typeof value==='string'?value:JSO
 function status(value){el('status').textContent=String(value).split('\n')[0].split(' {')[0].slice(0,220);}
 function error(error){status(error?.message||error);show(String(error?.stack||error));}
 function projectLabel(request){if(request?.project_root){el('project-label').textContent=request.project_root.split('/').filter(Boolean).pop();el('folder').textContent='Change project';}}
-function summary(state){const saved=state.snapshot_summary||state.last_saved_snapshot_summary;const queued=(state.pending||[]).filter(op=>op.status==='queued'||op.status==='applied').length;const text=[];if(saved)text.push((saved.asset_count??saved.clips??0)+' clips · '+(saved.tag_bin_count??saved.tag_bins??0)+' tag bins');if(saved?.saved_at){const date=new Date(saved.saved_at*1000);text.push('saved '+String(date.getHours()).padStart(2,'0')+':'+String(date.getMinutes()).padStart(2,'0'));}if(queued)text.push(queued+' queued');el('summary').textContent=text.join(' · ');}
+const reasonLabels=new Map([
+ ['missing','Moved or removed in Premiere'],['path','Linked to a different file'],
+ ['duplicate','More than one clip has this ID'],['owner','Belongs to a different project or has no label'],
+ ['edited','Edited in Premiere'],['ambiguous','Several clips could match'],
+ ['offline','Media is offline'],['metadata','Clip details are unavailable'],
+ ['alias','Could not identify the original clip'],['import','Premiere couldn’t import this file']
+]);
+function summary(state){
+ const saved=state.snapshot_summary||state.last_saved_snapshot_summary;
+ const queued=(state.pending||[]).filter(op=>op.status==='queued'||op.status==='applied').length;
+ const text=[];
+ const unchanged=state.state==='unchanged'||saved?.unchanged;
+ if(saved&&!unchanged)text.push((saved.asset_count??saved.clips??0)+' clips · '+(saved.tag_bin_count??saved.tag_bins??0)+' tag bins');
+ const savedAt=unchanged?saved?.imports_saved_at:saved?.saved_at;
+ if(savedAt){const date=new Date(savedAt*1000);text.push('saved '+String(date.getHours()).padStart(2,'0')+':'+String(date.getMinutes()).padStart(2,'0'));}
+ if(queued)text.push(queued+' queued');
+ el('summary').textContent=text.join(' · ');
+}
+function clipLabels(request){
+ const labels=new Map();
+ for(const a of request?.assets||[]){
+  labels.set(a.asset_id,a.relative_path||a.name);
+  for(const alias of a.native_aliases||[])labels.set(alias.asset_id,alias.relative_path||a.name);
+ }
+ return labels;
+}
+function explainClips(rows,request){
+ const labels=clipLabels(request);
+ return rows.map(({asset_id,name,reason})=>{
+  const label=String(name||labels.get(asset_id)||'Clip').replace(/[\r\n]/g,' ');
+  return label+' — '+(reasonLabels.get(reason)||'Could not confirm the match');
+ }).join('\n');
+}
+function showHeld(receipt,request){
+ if(receipt?.status!=='conflict')return false;
+ const report=receipt.readback;
+ const rows=[...(report?.skipped_assets||[]),...(report?.skipped_aliases||[])];
+ if(!rows.length||report.assets?.length)return false;
+ if(request){
+  // Conflict receipts have no saved summary. Keep labels local to this project.
+  const labels=clipLabels(request);
+  for(const row of rows)row.name=labels.get(row.asset_id);
+ }
+ status('Your Premiere edits are unchanged. See Details to check the clips before syncing again.');
+ show('Clips left unchanged in Premiere\n\n'+explainClips(rows));
+ return true;
+}
+function showOutcome(report,request,unchanged){
+ const rows=[...(report?.skipped_assets||[]),...(report?.skipped_aliases||[])];
+ const bins=report?.skipped_bins||[];
+ if(!unchanged&&!rows.length&&!bins.length)return false;
+ const synced=report?.clips??report?.assets?.length??0;
+ const added=report?.imported_assets?.length||0;
+ const message=[],details=[];
+ if(!unchanged)message.push('Saved to Premiere',synced+' '+(synced===1?'clip':'clips')+' synced');
+ else if(added)message.push('Saved to Premiere',added+' new '+(added===1?'clip':'clips'));
+ else if(rows.length&&rows.every(row=>row.reason==='import'))message.push('No new clips added');
+ else message.push('Your Premiere edits are unchanged');
+ if(rows.length){
+  const check=rows.some(row=>['import','metadata'].includes(row.reason));
+  message.push(rows.length+(check?(rows.length===1?' clip to check':' clips to check'):' left unchanged'));
+  details.push((check?'Clips to check in Premiere':'Clips left unchanged in Premiere')+'\n\n'+explainClips(rows,request));
+ }
+ if(bins.length){
+  message.push(bins.length+' tag '+(bins.length===1?'bin':'bins')+' skipped');
+  details.push('Choose Update Premiere in the Library to retry these tag bins\n\n'+bins.map(b=>b.name).join('\n'));
+ }
+ status(message.join(' · ')+(details.length?'. See Details.':'.'));
+ show(details.join('\n\n'));
+ return true;
+}
 async function probe(){const project=await ppro.Project.getActiveProject();const report={plugin_build:buildInfo(),host:host?.version||ppro.app?.version||'Premiere',project:project?{name:project.name,path:project.path,guid:String(project.guid)}:null,marker_comment_constant:ppro.Marker?.MARKER_TYPE_COMMENT,capabilities:{bins:!!ppro.FolderItem,markers:!!ppro.Markers,metadata:!!ppro.Metadata,transcript:!!ppro.Transcript?.importFromJSON}};show(report);return report;}
 function service(){const base=el('endpoint').value.trim();if(!/^http:\/\/127\.0\.0\.1:\d+$/.test(base))throw Error('Use a loopback local service');return base;}
 async function requestJSON(path,body){const headers={Authorization:'Bearer '+el('token').value.trim()};if(body)headers['Content-Type']='application/json';const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),8000);try{const response=await fetch(service()+path,{method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined,signal:controller.signal});const value=await response.json();if(!response.ok)throw Error(value?.error||'Local service request failed');return value;}finally{clearTimeout(timeout);}}
@@ -73,7 +143,19 @@ function offerConfirmation(info=null,recheck=false){
 }
 function diagnostic(info){
  const {expected,observed,path_matches,matched,total,decision,confirmable}=info;
- return {expected,observed,path_matches,matched,total,decision,confirmable,
+ // Keep activity.json within the reader's 4 KiB limit, even on large shoots.
+ const counts={},issues=[];
+ for(const code of reasonLabels.keys()){
+  const n=info.counts?.[code];
+  if(Number.isSafeInteger(n)&&n>0)counts[code]=n;
+ }
+ for(const row of info.issues||[]){
+  if(issues.length===24)break;
+  if(!reasonLabels.has(row.reason))continue;
+  const id=String(row.asset_id||'').split('::').pop();
+  issues.push({reason:row.reason,...(/^[0-9a-f]{32}$/.test(id)?{asset_id:id.slice(0,12)}:{})});
+ }
+ return {expected,observed,path_matches,matched,total,decision,confirmable,counts,issues,
   retries:waitingForProject?.attempts||0,host_version:String(host?.version||ppro.app?.version||'')};
 }
 function defer(request){
@@ -96,7 +178,13 @@ async function sync(automatic=false,approval=null){
   if(!request){
    lastSaved=waitingForProject=null;
    el('native-label').textContent=state.native_project_path?'Paired with '+state.native_project_path.split('/').pop():'';
-   show(state);summary(state);status(statusMessage(state));
+   summary(state);
+   if(state.state==='conflict'&&showHeld(state.last_receipt))return;
+   if(['saved','unchanged'].includes(state.state)||(state.state==='cancelled'&&state.cancel_event?.code==='source_unavailable')){
+    const report=state.snapshot_summary||state.last_saved_snapshot_summary||state.last_receipt?.readback;
+    if(showOutcome(report,null,state.state==='unchanged'||report?.unchanged))return;
+   }
+   show(state);status(statusMessage(state));
    return;
   }
   projectLabel(request);
@@ -107,21 +195,32 @@ async function sync(automatic=false,approval=null){
   if(automatic&&waitingForProject&&Date.now()<waitingForProject.until)return;
   offerConfirmation();
   const progress=progressFor(request,local);
-  await progress('project');
+  // Keep the last diagnostic while the editor is working in another project.
+  if(waitingForProject?.switched!==true)await progress('project');
   let active,path;
   try{active=await ppro.Project.getActiveProject();path=active?.path;}catch{}
   if(automatic&&!timer)return;
   const name=request.native_project_path.split('/').pop();
   el('native-label').textContent=path?'Premiere: '+path.split('/').pop():'Premiere: no project open';
+  function waitForProject(switched=false){
+   waitingForProject={id:request.operation_id,attempts:0,until:Date.now()+1500,switched:switched||waitingForProject?.switched};
+   status(timer?'Sync will resume when you return to '+name+'.':'Open '+name+' and choose Start sync.');
+   show('Your changes are queued for '+request.native_project_path);
+  }
   if(!path||path!==request.native_project_path){
-   defer(request);
-   status('Open '+name+' to sync');
+   waitForProject();
    return;
   }
   status('Syncing revision '+request.revision);
   let result;
   try{result=await adapter.apply(request,progress,active,approval);}
   catch(reason){
+   if(reason.code==='PROJECT_CHANGED'){
+    // Keep the operation queued. The next poll checks the active path before replay.
+    await progress('identity',0,0,reason.identity);
+    waitForProject(true);
+    return;
+   }
    if(reason.code==='PROJECT_CONFIRM'&&(request.command||request.relink)){
     // Only a full sync has the evidence needed to confirm a recovered project.
     await progress('identity',0,0,reason.identity);
@@ -131,7 +230,7 @@ async function sync(automatic=false,approval=null){
     const info=reason.identity;
     defer(request);
     await progress('identity',0,0,info);
-    show(diagnostic(info));
+    show(info.issues?.length?'Clips to check in Premiere\n\n'+explainClips(info.issues,request):diagnostic(info));
     offerConfirmation(info.confirmable?info:null,true);
     if(info.confirmable)status('Check '+name+'. '+info.matched+' of '+info.total+' clips match. If this is your project, choose Use this project.');
     else if(waitingForProject.attempts<3)status('Waiting for Premiere to finish opening your project. Sync will resume automatically.');
@@ -143,10 +242,13 @@ async function sync(automatic=false,approval=null){
   if(result.identity)result.identity=diagnostic(result.identity);
   waitingForProject=null;
   const receipt={plugin_build:buildInfo(),receipt_id:'receipt_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2),protocol:1,project_id:request.project_id,operation_id:request.operation_id,desired_hash:request.desired_hash,native_project_path:request.native_project_path,...result};
+  const held=showHeld(receipt,request);
   await progress('receipt');
   await sendReceipt(receipt);
-  lastSaved=result.status==='saved'?request.operation_id:null;
+  const complete=result.status==='saved'||result.status==='unchanged';
+  lastSaved=complete?request.operation_id:null;
   await progress('finished');
+  if(held||(complete&&showOutcome(result.readback,request,result.status==='unchanged')))return;
   show(receipt);
   status(result.status==='saved'?'Saved to Premiere · revision '+request.revision:syncIssue(result.message)||result.status);
  }finally{busy=false;}

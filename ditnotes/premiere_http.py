@@ -80,7 +80,7 @@ def handle(handler, head=False):
                 operation = api.queue_snapshot(retry_take=value['id'], base_revision=value.get('base_revision'))
                 result = api.status() | {'operation_id': operation['operation_id']}
             elif path == 'queue':
-                operation = api.queue_snapshot()
+                operation = api.queue_snapshot(retry_skipped=True)
                 result = api.status() | {'operation_id': operation['operation_id']}
             elif path in ('reveal', 'selects'):
                 operation = api.queue_command(path, value['ranges'], value.get('name'), value.get('request_id'))

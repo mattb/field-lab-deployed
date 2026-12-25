@@ -249,7 +249,7 @@ class PremiereCleanup:
                 return
             markers = dict(db.execute("SELECT key,value FROM premiere_bridge_meta WHERE key IN ('redirect_refresh','redirect_snapshot','remote_redirects')"))
             pending = db.execute("""SELECT 1 FROM premiere_bridge_operations
-                WHERE operation_kind='snapshot' AND status NOT IN ('saved','cancelled')
+                WHERE operation_kind='snapshot' AND status NOT IN ('saved','cancelled','unchanged')
                 AND instr(payload, '"redirect":true') LIMIT 1""").fetchone()
         local = pending or 'redirect_refresh' in markers or 'redirect_snapshot' in markers
         if not local and not any(

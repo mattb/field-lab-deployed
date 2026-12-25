@@ -12,6 +12,7 @@
 .voice-face-heading{display:flex;align-items:center;gap:14px}.voice-face-heading img{width:90px;height:90px;object-fit:contain}
 
  .premiere-bridge{margin-bottom:18px;color:#444;font:14px Helvetica,Arial,sans-serif}.premiere-controls{padding:12px 0;border-bottom:1px solid #ddd}.premiere-controls p{margin:8px 0;overflow-wrap:anywhere}.premiere-controls input{display:block;width:min(600px,100%);padding:9px;margin:6px 0}.premiere-controls button{margin:6px 10px 6px 0;padding:8px 12px;border:1px solid #bbb;background:white;color:#222}.premiere-conflict{padding:10px;border:1px solid #bbb;margin:10px 0}
+.premiere-unchanged{margin:12px 0;line-height:1.5}.premiere-unchanged summary{cursor:pointer;padding:4px 0}.premiere-unchanged ul{margin:0;padding-left:20px;max-height:22vh;overflow:auto;overflow-wrap:anywhere}.premiere-unchanged li{padding:3px 0}
  .premiere-action{display:inline-flex;align-items:center;gap:12px;margin:4px 14px 12px 0;font-size:13px;color:#555}.premiere-action .text-button{border:1px solid #bbb;padding:7px 10px;color:#222;background:#fff}
 
 .asset-tags{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 22px 16px;font:14px Helvetica,Arial,sans-serif}

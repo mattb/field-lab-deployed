@@ -18,7 +18,7 @@ export function timedSelects(results,assets){
 export function nativeCommandState(operation,selects=false){
  switch(operation?.status){
   case 'saved':return {terminal:true,message:selects?'Selects saved in Premiere — switch to Premiere to view them':'Preview opened and saved — switch to Premiere to view it'};
-  case 'cancelled':return {terminal:true,message:'Request cancelled; Premiere changes kept'};
+  case 'cancelled':return {terminal:true,message:operation.message||'Request cancelled. Your edits are safe.'};
   case 'applied':return {terminal:false,message:'Applied in Premiere; not saved'};
   case 'queued':return {terminal:false,message:'Waiting for Premiere — open the paired project and start Field Lab sync'};
   case 'conflict':return {terminal:false,message:operation.message||'Premiere changes need review'};

@@ -2,6 +2,18 @@
 
 Read the entries after the installed version through the selected target before updating. Version boundaries below were checked against Git commits, remote tag targets and published GitHub release metadata; dates for published releases use America/Los_Angeles. A withdrawn draft is not an install target. Detailed historical documents may describe development evidence rather than recipient-machine acceptance.
 
+## v0.1.0-alpha.21 — 2026-12-24
+
+[Release notes](docs/RELEASE-v0.1.0-alpha.21.md) · [Changes since alpha.20](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.20...v0.1.0-alpha.21)
+
+- Premiere panel 0.1.11 saved two revisions automatically in a local 789-clip recovery test. Confirm a fresh save after updating the field laptop.
+
+- New footage saves in Premiere before notes, transcripts, tag bins and synced takes. One unavailable recording or a slow Search Bin can no longer hold up the rest of a card.
+- Keep the bins and clips you moved or renamed, frame-level changes to markers and corrections to transcripts. Switching projects pauses delivery until you return. A pass that leaves every clip unchanged frees the queue for the next ingest.
+- Recovered Premiere projects now check for Field Lab clips across the project. A changed project ID and a few moved or relinked clips no longer stop an otherwise recognizable shoot from syncing. Existing queued snapshots resume with automatic sync on.
+- Save the clips that can sync, preserve editorial changes and list exceptions in Premiere and the Library. Recheck with **Update Premiere** after reconnecting media. Diagnostics include counts and anonymized examples.
+- Update both the Library and existing panel together. Keep the pairing and queue. See [Premiere recovery](docs/PREMIERE-UPDATE.md).
+
 ## v0.1.0-alpha.20 — 2026-12-24
 
 [Release notes](docs/RELEASE-v0.1.0-alpha.20.md) · [Changes since alpha.19](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.19...v0.1.0-alpha.20)

@@ -58,6 +58,35 @@ class SupportHistory(unittest.TestCase):
         self.assertEqual(previous['premiere']['identity'], dict(expected=safe['expected'], confirmable=False))
         self.assertNotIn('PRIVATE', json.dumps(previous))
 
+    def test_partial_save_exports_only_bounded_clip_reasons_and_anonymous_ids(self):
+        from ditnotes.diagnostics import premiere_summary, prior_session
+        rows = [dict(asset_id=f'{n:032x}', reason='missing' if n else 'path',
+                     name=f'PRIVATE/{n}.MOV') for n in range(152)]
+        identity = dict(matched=637, total=789, decision='continuity', issues=rows,
+                        counts=dict(missing=151, path=1, PRIVATE=2, ambiguous=False, alias=-1))
+        counts = premiere_summary(dict(snapshot_summary=dict(imported_assets=['PRIVATE'],
+            skipped_bins=[dict(name='PRIVATE')], skipped_assets=[dict(reason='import')])))
+        self.assertEqual((counts['imported_assets_count'], counts['skipped_bins_count']), (1, 1))
+        self.assertEqual(counts['skipped_assets']['counts'], {'import': 1})
+        self.assertNotIn('PRIVATE', str(counts))
+        receipt = dict(identity=identity, readback=dict(skipped_assets=rows))
+        for status in (dict(last_receipt=receipt),
+                       dict(last_receipt=receipt, snapshot_summary=dict(skipped_assets=rows))):
+            packet = premiere_summary(status)
+            self.assertEqual(packet['skipped_assets']['counts'], dict(missing=151, path=1))
+            self.assertEqual(len(packet['skipped_assets']['issues']), 24)
+            self.assertEqual(packet['skipped_assets']['issues'][0], dict(asset_id='0'*12, reason='path'))
+            self.assertEqual(packet['identity']['issues'], packet['skipped_assets']['issues'])
+            self.assertEqual(packet['identity']['counts'], packet['skipped_assets']['counts'])
+            self.assertNotIn('PRIVATE', json.dumps(packet))
+            packet['skipped_assets']['issues'][0].update(name='PRIVATE', asset_id='PRIVATE')
+            packet['skipped_assets']['counts'].update(PRIVATE=1, owner=True)
+            previous = prior_session(dict(premiere=packet, progress={}, audio={}, edits=[], failures=[]))
+            self.assertNotIn('PRIVATE', json.dumps(previous))
+            self.assertEqual(previous['premiere']['skipped_assets']['counts'], dict(missing=151, path=1))
+        self.assertNotIn('skipped_assets', premiere_summary(dict(snapshot_summary=dict(
+            skipped_assets=[None, {}, dict(reason=[]), dict(reason='PRIVATE')]))))
+
     def test_osmo_wait_counts_survive_restart_without_paths(self):
         from ditnotes.diagnostics import premiere_summary,prior_session
         safe = dict(pending=7,failed=2,low_space=True,rendering=False)
