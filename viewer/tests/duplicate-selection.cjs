@@ -18,9 +18,14 @@ function pair(i) {
     page.setDefaultTimeout(7000);
     const errors=[],posts=[];
     page.on('pageerror',error=>errors.push(String(error)));
-    let revision=1,groups=Array.from({length:110},(_,i)=>pair(i));
+    const redirects=[];
+    let waiting="error",revision=1,groups=Array.from({length:110},(_,i)=>pair(i));
     await page.route('**/*',route=>{
       const request=route.request(), name=new URL(request.url()).pathname;
+      if(name==='/api/premiere/status')return route.fulfill({json:{
+        paired:true,state:waiting||'saved',native_project_path:'/test/Example.prproj',
+        pending:waiting?[{status:waiting,operation_id:'op',message:'Check the project.'}]:[]
+      }});
       if(name==='/api/catalog') {
         const etag='"revision-'+revision+'"';
         if(request.headers()['if-none-match']===etag)return route.fulfill({status:304});
@@ -35,12 +40,13 @@ function pair(i) {
           const body=request.postDataJSON();
           posts.push(body);
           const ids=new Set(body.selected);
+          for(const {copies} of groups)if(ids.has(copies[1].asset))redirects.push({path:copies[1].path,keep:copies[0].path});
           groups=groups.filter(group=>!ids.has(group.copies[1].asset));
           removed=ids.size;
           revision++;
         }
         return route.fulfill({json:{project:'test',token:'token',plan:'plan-'+revision,
-          groups,history:[],checking:0,unresolved:0,removed}});
+          groups,paired:true,redirects,waiting_for_sync:waiting,history:[],checking:0,unresolved:0,removed}});
       }
       if(name==='/api/shoot')return route.fulfill({status:404});
       if(name.startsWith('/api/'))return route.fulfill({json:{}});
@@ -51,41 +57,54 @@ function pair(i) {
     await page.goto('http://127.0.0.1:9999/',{waitUntil:'domcontentloaded'});
     await page.getByText('Duplicates',{exact:true}).first().click();
     const panel=page.locator('.duplicate-review');
-    const boxes=panel.locator('tbody input[type=checkbox]');
-    const row=i=>panel.locator('tbody tr').filter({hasText:'day-two/'+i+'.MP4'}).getByRole('checkbox');
-    const selected=()=>panel.locator('tbody input[type=checkbox]:checked').count();
+    const boxes=panel.locator('table[aria-label="Copies to review"] tbody input[type=checkbox]');
+    const row=i=>panel.locator('table[aria-label="Copies to review"] tbody tr').filter({hasText:'day-two/'+i+'.MP4'}).getByRole('checkbox');
+    const selected=()=>panel.locator('table[aria-label="Copies to review"] tbody input[type=checkbox]:checked').count();
     const remove=panel.getByRole('button',{name:/^Delete\b/});
     const button=name=>panel.getByRole('button',{name,exact:true});
     await boxes.nth(109).waitFor();
     assert.equal(await selected(),110);
     await button('Deselect all').click();
     assert.equal(await selected(),0);
-    assert(await remove.isDisabled());
+    assert.equal(await remove.count(),0);
+    for(const i of [0,1])await row(i).check();
+    assert.match(await panel.innerText(),/Premiere closed/);
+    assert(await remove.isEnabled());
+    await remove.click();
+    await row(0).waitFor({state:'detached'});
+    assert.deepEqual(posts[0].selected,['later-0','later-1']);
+    assert.equal(await boxes.count(),108);
+    await panel.locator('summary').first().click();
+    assert.match(await panel.locator('details').innerText(),/day-one\/0.MP4/);
+    assert.equal(await selected(),0);
+    waiting='queued';
+    assert.match(await panel.innerText(),/Select a copy below/);
     await button('Select all').click();
-    for(const i of [0,57,109])await row(i).uncheck();
-    assert.equal(await selected(),107);
-    assert.match(await remove.innerText(),/107.*5\.94 GB/);
+    for(const i of [2,57,109])await row(i).uncheck();
+    assert.equal(await selected(),105);
+    assert.match(await remove.innerText(),/105.*5\.93 GB/);
     await button('Deselect all').click();
-    for(const i of [1,55,108])await row(i).check();
-    assert.match(await remove.innerText(),/3 duplicates.*167\.00 MB/);
+    for(const i of [3,55,108])await row(i).check();
+    assert.match(await remove.innerText(),/3 duplicates.*169\.00 MB/);
     // Reorder every pair and introduce a newly available copy while reviewing.
     groups=[pair(110),...groups.reverse()];
     revision++;
     await page.locator('.topbar .refresh').click();
     await row(110).waitFor();
+    assert.match(await panel.innerText(),/Deleted 2 duplicates/);
     assert.equal(await selected(),3);
-    for(const i of [1,55,108])assert(await row(i).isChecked());
-    assert.deepEqual(posts,[]);
-    await remove.click();
-    await row(1).waitFor({state:'detached'});
+    for(const i of [3,55,108])assert(await row(i).isChecked());
     assert.equal(posts.length,1);
-    assert.equal(posts[0].action,'delete_selected');
-    assert.equal(posts[0].plan,'plan-2');
-    assert.equal(posts[0].project,'test');
-    assert.deepEqual([...posts[0].selected].sort(),['later-1','later-108','later-55']);
-    assert.equal(await boxes.count(),108);
+    await remove.click();
+    await row(3).waitFor({state:'detached'});
+    assert.equal(posts.length,2);
+    assert.equal(posts[1].action,'delete_selected');
+    assert.equal(posts[1].plan,'plan-3');
+    assert.equal(posts[1].project,'test');
+    assert.deepEqual([...posts[1].selected].sort(),['later-108','later-3','later-55']);
+    assert.equal(await boxes.count(),106);
     assert.equal(await selected(),0);
-    assert(await remove.isDisabled());
+    assert.equal(await remove.count(),0);
     assert.deepEqual(errors,[]);
     console.log('Passed 110 pairs, bulk toggles, exclusions, live totals, reordered refresh and exact selected IDs.');
   } finally {await browser.close();}

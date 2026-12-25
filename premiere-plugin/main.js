@@ -1,5 +1,5 @@
 'use strict';
-const BUILD_ID='main-cff17f66e573';
+const BUILD_ID='main-c9680c27970a';
 const ppro=require('premierepro');
 const {storage,xmp,host}=require('uxp');
 const version=String(host?.version||'0').split('.').map(Number);
@@ -86,7 +86,7 @@ async function sync(automatic=false,approval=null){
  try{
   const local=await bridgeFolder();
   const {request:packet,state}=await readQueue(local);
-  const request=packet?.identity_request||packet;
+  const request=packet?.redirect_request||packet?.identity_request||packet;
   if(waitingForProject?.id!==request?.operation_id){
    waitingForProject=null;
    offerConfirmation();
@@ -169,5 +169,5 @@ bind('confirm-project',()=>confirmation&&sync(false,confirmation));
 bind('recheck',()=>sync(false));
 bind('audit',async()=>{const local=await bridgeFolder();if(!local)throw Error('Choose a Field Lab project first');const paired=JSON.parse(await (await local.getEntry('status.json')).read()),active=await ppro.Project.getActiveProject();if(!active||active.path!==paired.native_project_path)throw Error('Open the paired Premiere project to audit');const report={...await adapter.audit(),plugin_build:buildInfo()};const temp=await local.createFile('audit.pending.json',{overwrite:true});await temp.write(JSON.stringify(report,null,2));await temp.moveTo(local,{newName:'audit.json',overwrite:true});show(report);status('Premiere audit saved');});bind('columns',async()=>{const result=await adapter.showColumns();localStorage.setItem('fieldlab-previous-columns',localStorage.getItem('fieldlab-previous-columns')||result.previous);show(result);status('Field Lab metadata columns added');});bind('probe',probe);bind('folder',choose);bind('connect',connect);bind('sync',sync);bind('start',()=>timer?pause():start());
 el('endpoint').value=localStorage.getItem('fieldlab-endpoint')||'http://127.0.0.1:8766';el('token').value=localStorage.getItem('fieldlab-token')||'';
-bridgeFolder().then(async local=>{if(local){try{const request=JSON.parse(await (await local.getEntry('request.json')).read());projectLabel(request?.identity_request||request);}catch{}}
+bridgeFolder().then(async local=>{if(local){try{const request=JSON.parse(await (await local.getEntry('request.json')).read());projectLabel(request?.redirect_request||request?.identity_request||request);}catch{}}
  if((local||localStorage.getItem('fieldlab-token'))&&localStorage.getItem('fieldlab-autosync')==='1')start();}).catch(error);

@@ -236,3 +236,12 @@ for(const operation of [{command:{kind:'reveal'}},{command:{kind:'selects'}},{re
     assert.equal(p.elements['confirm-project'].style.display,'none');
   });
 }
+
+for(const http of [true,false])test('deliver a deferred relink through '+(http?'HTTP':'the project folder'),async()=>{
+ const op=request();
+ op.assets=[{asset_id:'keep',native_aliases:[{asset_id:'later',redirect:true,relative_path:'card/shot.mp4'}]}];
+ const p=await panel({...wrapped(),identity_request:undefined,redirect_request:op},async()=>({status:'saved'}),{http});
+ assert.equal(p.calls.length,1);
+ assert.equal(p.calls[0].op.assets[0].native_aliases[0].asset_id,'later');
+ assert.equal(p.receipts[0].status,'saved');
+});

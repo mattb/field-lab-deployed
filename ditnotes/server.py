@@ -206,16 +206,21 @@ class _ProjectServer(ThreadingHTTPServer):
         self.search_backend=SearchBackend(self.tool_root,self.resolve_image,warm_start=True)
         super().__init__(('127.0.0.1', port), _Handler)
         from .premiere_bridge import PremiereJournalWorker
+        if self.shoot_library:
+            from .multivolume import PremiereCleanup
+            library,primary=self.shoot_library,self.primary_id
+            cleanup = PremiereCleanup(library, None if offline_bootstrap else primary)
+            class VerifiedPremiereWorker(PremiereJournalWorker):
+                def tick(worker):
+                    cleanup.tick()
+                    if not offline_bootstrap:
+                        library.require_profile(primary)
+                        return super().tick()
         if self.shoot_library and not offline_bootstrap:
             # Root compatibility APIs share the same identity-guarded metadata
             # context as scoped requests, including its background publisher.
             from .multivolume import primary_context
             self.metadata=primary_context(self.shoot_library,self.primary_id,self).metadata
-            library,primary=self.shoot_library,self.primary_id
-            class VerifiedPremiereWorker(PremiereJournalWorker):
-                def tick(worker):
-                    library.require_profile(primary)
-                    return super().tick()
             from .premiere_audio import inventory_provider
             provider = inventory_provider(self.catalog.inventory, library, primary)
             self.premiere_worker=VerifiedPremiereWorker(self.project, provider).start()
@@ -230,7 +235,10 @@ class _ProjectServer(ThreadingHTTPServer):
                         return super().tick()
                 self.premiere_worker=MountedPremiereWorker(self.project,self.catalog.inventory,allow_unmounted=True).start()
             elif not offline_bootstrap:self.premiere_worker=PremiereJournalWorker(self.project,self.catalog.inventory).start()
-        if self.shoot_library:self.shoot_library.refresh()
+        if self.shoot_library:
+            self.shoot_library.refresh()
+            if offline_bootstrap:
+                self.cleanup_worker = VerifiedPremiereWorker(self.project).start()
         self.chat_init_lock=threading.Lock()
         self.backup_action_lock=threading.Lock();self.backup_status_lock=threading.Lock()
         self.backup_csrf=secrets.token_urlsafe(32)
@@ -251,8 +259,9 @@ class _ProjectServer(ThreadingHTTPServer):
         # The daemon stop command bounds the whole shutdown and can terminate its
         # process group; service.lock remains held until all writers are done.
         super().server_close()
-        if self.shoot_library:self.shoot_library.close()
         if hasattr(self,'premiere_worker'):self.premiere_worker.close()
+        if hasattr(self,'cleanup_worker'):self.cleanup_worker.close()
+        if self.shoot_library:self.shoot_library.close()
         if hasattr(self,'chat'):self.chat.close()
         if hasattr(self,'metadata'):self.metadata.close()
         if hasattr(self,'search_backend'):self.search_backend.close()

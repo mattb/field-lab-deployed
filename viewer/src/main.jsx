@@ -142,7 +142,11 @@ function App(){
  const browseCatalog=useMemo(()=>({...catalog,assets}),[catalog,assets]);
  const duplicateCatalog=useMemo(()=>catalog&&volumeId?scopedCatalog(catalog,volumeId):catalog,[catalog,volumeId]);
  const profileCatalog=useMemo(()=>volumeId?scopedCatalog(browseCatalog,volumeId):browseCatalog,[browseCatalog,volumeId]);
- const bridgeScope=selectedScope?.apiBase||(volumeId?'/primaries/'+volumeId:'');
+ const reviewingDuplicates=searchMode==='duplicates';
+ const bridgeAsset=reviewingDuplicates?null:selected;
+ const bridgeScope=(bridgeAsset&&selectedScope?.apiBase)||(volumeId?'/primaries/'+volumeId:'');
+ const showBridge=catalog?.assets?.length>0&&(!shoot||
+  (bridgeAsset||volume)?.available!==false&&!!bridgeScope);
  const filtered=useMemo(()=>assets.filter(a=>assetOnVolume(a,volumeId)&&(kind==='all'||a.kind===kind)&&(selection.type==='asset'?a.id===locations.resolve(selection.id):selection.type==='tags'&&!selection.id?browse.tags.some(t=>t.contents.includes(a.content_id||a.id)):matchesBrowse(selection.type==='files'?navAsset(a):a,selection,browse))).sort((a,b)=>compareEntries(sort)({id:a.id,name:a.name,created_at:browse.asset_times?.[a.id],count:0},{id:b.id,name:b.name,created_at:browse.asset_times?.[b.id],count:0})),[catalog,volumeId,selection,browse,kind,sort]);
  useEffect(()=>{if(query.trim()||searchMode!=='all')return;if(!filtered.some(a=>a.id===locations.resolve(selectedId))){setSelectedId(filtered[0]?.id||'none');setJump(null);}},[selection,browse,kind,catalog,selectedId,query,searchMode,volumeId]);
  const byId=useMemo(()=>new Map(assets.map(a=>[a.id,a])),[catalog]);
@@ -187,7 +191,7 @@ function App(){
  const statusReady=indexState.phase==='ready',statusLoading=['loading','indexing','starting'].includes(indexState.phase);
  const resultLabel={all:'Matches',text:'Text',hybrid:'Text',reranked:'Text',images:'Images', 'images-pending':'Loading images', 'images-unavailable':'Image search unavailable'}[searchState.stage]||'Text matches';
  return <div className="app-shell">
-  <header className="topbar"><LibraryTitle catalog={catalog}/><div className="topbar-actions">{catalog?.assets?.length>0&&(!shoot||(selected?selected.available!==false:volume?.available!==false)&&(selectedScope||volumeId))&&<PremiereBridge key={catalog.project.id+bridgeScope} apiBase={bridgeScope}/>}<DiagnosticsLink/><button className="icon-button refresh" onClick={()=>setRevision(x=>x+1)} title="Refresh" aria-label="Refresh library"><Icon name="refresh"/></button></div></header>
+  <header className="topbar"><LibraryTitle catalog={catalog}/><div className="topbar-actions">{showBridge&&<PremiereBridge key={catalog.project.id+bridgeScope} apiBase={bridgeScope}/>}<DiagnosticsLink/><button className="icon-button refresh" onClick={()=>setRevision(x=>x+1)} title="Refresh" aria-label="Refresh library"><Icon name="refresh"/></button></div></header>
   <div className="global-layout">{navigation}<main>
    <IngestProgress status={ingestStatus} assets={catalog?.assets||[]}/>
    {shoot&&<div className="volume-bar"><label>Browse volume<select aria-label="Browse volume" value={volumeId} onChange={e=>{setVolumeId(e.target.value);setSelection({type:'files',id:'',name:'Files'});setQuery('');setSearchMode('all');}}><option value="">All volumes</option>{profiles.map(profile=><option key={profile.id} value={profile.id}>{volumeLabel(profile)}</option>)}</select></label><span>Ingest: {profiles.find(p=>p.id===shoot.active_primary)?.label||'Not selected'}</span>{shoot.pending_cutover&&<span role="status">Primary cutover pending</span>}{volume&&<BackupSets key={volume.id} shoot={shoot} primary={volume}/>}{profiles.filter(p=>p.metadata_error&&(!volumeId||p.id===volumeId)).map(p=><span role="alert" key={p.id}>{p.label}: showing the last saved Library. Check the drive connection and export diagnostics if this continues.</span>)}</div>}

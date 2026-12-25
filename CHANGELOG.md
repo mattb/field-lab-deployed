@@ -2,6 +2,15 @@
 
 Read the entries after the installed version through the selected target before updating. Version boundaries below were checked against Git commits, remote tag targets and published GitHub release metadata; dates for published releases use America/Los_Angeles. A withdrawn draft is not an install target. Detailed historical documents may describe development evidence rather than recipient-machine acceptance.
 
+## v0.1.0-alpha.20 — 2026-12-24
+
+[Release notes](docs/RELEASE-v0.1.0-alpha.20.md) · [Changes since alpha.19](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.19...v0.1.0-alpha.20)
+
+- Tests covered interruptions, reconnected drives and synced takes. Live Premiere reconnected two test clips after cleanup with the bridge disconnected. Verify panel 0.1.10 and a new save on the recipient laptop.
+
+- Delete selected, verified copies even when Premiere is closed or sync is paused. The next sync uses the retained files for imports and reconnects existing Field Lab clips. The Library lists old and current paths for manual relinking.
+- Update both the Library and the Premiere panel together. Older panels cannot apply the new relinking requests. Preserve existing pairings, media, edits and cleanup history. See [duplicate cleanup](docs/OPERATIONS.md) for offline clips and interrupted requests.
+
 ## v0.1.0-alpha.19 — 2026-12-23
 
 [Release notes](docs/RELEASE-v0.1.0-alpha.19.md) · [Changes since alpha.18](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.18...v0.1.0-alpha.19)

@@ -18,3 +18,5 @@
 .duplicate-review summary { cursor:pointer; }
 .duplicate-file { display:flex; align-items:flex-start; gap:.6rem; }
 .duplicate-file input[type=checkbox] { flex:none; width:1.15rem; height:1.15rem; margin:.1rem 0; cursor:pointer; accent-color:#222; }
+.duplicate-review button:disabled { background:#f1f1f1; color:#666; border-color:#ddd; cursor:not-allowed; }
+.duplicate-review .duplicate-delete:enabled { background:#222; color:white; border-color:#222; }

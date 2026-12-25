@@ -708,3 +708,172 @@ test('unexpected Search Bin member prevents refresh and save even when counts ma
  assert.deepEqual(refreshes,[]);
  assert.equal(f.project.saved,0);
 });
+
+async function redirected(count=2,{mic=false}={}){
+ const f=shoot(count);
+ f.e.project_root='/test';
+ for(const a of f.e.assets){
+  a.content_id='a'.repeat(64);
+  if(mic){
+   a.asset_id='B::'+a.asset_id;
+   a.content_id='B::'+a.content_id;
+   a.kind='audio';
+   a.name=a.name.replace('.mp4','.wav');
+   a.relative_path='card/'+a.name;
+   a.microphone_root='/Volumes/Annex/Ingests';
+   a.path=a.microphone_root+'/'+a.relative_path;
+  }
+ }
+ f.e.base_readback=(await f.adapter.apply(f.e)).readback;
+ const removed=f.e.assets.pop(),keeper=f.e.assets[0];
+ keeper.native_aliases=[{asset_id:removed.asset_id,relative_path:removed.relative_path,redirect:true}];
+ const copy=f.clips.at(-1),changes=[];
+ Object.assign(copy,{isOffline:async()=>copy.path!==keeper.path,canChangeMediaPath:async()=>true,
+  changeMediaFilePath:async path=>{changes.push(path);copy.path=path;return true;}});
+ return {f,keeper,removed,copy,changes};
+}
+test('offline duplicate cleanup reconnects only the retired master, once across a failed save and replay',async()=>{
+ const {f,keeper,copy,changes}=await redirected();
+ f.project.saveOK=false;
+ assert.equal((await f.adapter.apply(f.e)).status,'applied');
+ f.project.saveOK=true;
+ const result=await f.adapter.apply(f.e);
+ assert.equal(result.status,'saved');
+ assert.equal(f.clips[1],copy);
+ assert.equal(f.clips.length,2);
+ assert.deepEqual(changes,[keeper.path]);
+ assert.equal(result.readback.assets.length,1);
+});
+test('an optional redirect for an unimported duplicate never manufactures another master',async()=>{
+ const f=shoot(1),a=f.e.assets[0];
+ f.e.project_root='/test';a.content_id='b'.repeat(64);
+ a.native_aliases=[{asset_id:'gone',relative_path:'card/other.mp4',redirect:true}];
+ assert.equal((await f.adapter.apply(f.e)).status,'saved');
+ assert.equal(f.clips.length,1);
+});
+test('a recovered project confirms identity from remaining assets before relinking an offline clip',async()=>{
+ const {f,keeper,changes}=await redirected(3);
+ f.project.guid=recoveredGuid;f.adapter=nativeAdapter(f.ppro,{XMPMeta});
+ const result=await f.adapter.apply(f.e);
+ assert.equal(result.identity.decision,'continuity');
+ assert.equal(result.identity.matched,2);
+ assert.deepEqual(changes,[keeper.path]);
+});
+test('changed GUID with one remaining asset waits for approval before relink',async()=>{
+ const {f,keeper,changes}=await redirected();
+ f.project.guid=recoveredGuid;f.adapter=nativeAdapter(f.ppro,{XMPMeta});
+ let evidence;
+ await assert.rejects(f.adapter.apply(f.e),e=>{evidence=e.identity;return e.code==='PROJECT_CONFIRM'&&e.identity.confirmable;});
+ assert.deepEqual(changes,[]);
+ assert.equal((await f.adapter.apply(f.e,undefined,undefined,evidence)).status,'saved');
+ assert.deepEqual(changes,[keeper.path]);
+});
+test('manual links to a different file keep the editor’s metadata and timeline source',async()=>{
+ const {f,keeper,copy,changes,removed}=await redirected();
+ copy.path='/edit/my-choice.mov';copy.isOffline=async()=>false;
+ const before=copy.metadata;
+ keeper.notes=[{id:'new',text:'After deletion'}];
+ const result=await f.adapter.apply(f.e);
+ assert.equal(result.status,'saved');
+ assert.deepEqual(result.readback.manual_links,[{asset_id:removed.asset_id,keeper_id:keeper.asset_id}]);
+ assert.equal(copy.metadata,before);
+ assert.deepEqual(changes,[]);
+ copy.path=keeper.path;
+ assert.equal((await f.adapter.apply(f.e)).status,'saved');
+ assert.deepEqual(changes,[]);
+ assert.match(copy.metadata,/After deletion/);
+});
+test('an editor-moved master is relinked without moving it back',async()=>{
+ const {f,keeper,copy,changes}=await redirected();
+ const card=f.all.find(i=>i.name==='card');
+ card.items.splice(card.items.indexOf(copy),1);
+ f.all[0].items.push(copy);
+ assert.equal((await f.adapter.apply(f.e)).status,'saved');
+ assert.ok(f.all[0].items.includes(copy));
+ assert.deepEqual(changes,[keeper.path]);
+});
+test('repeated cleanup follows a prior relink to a keeper that is now retired',async()=>{
+ const {f,keeper,copy,changes}=await redirected();
+ keeper.native_aliases.push({asset_id:'intermediate',relative_path:'old/intermediate.mp4',redirect:true});
+ copy.path='/test/old/intermediate.mp4';
+ assert.equal((await f.adapter.apply(f.e)).status,'saved');
+ assert.deepEqual(changes,[keeper.path]);
+});
+test('cross-volume microphone relinks against its own root and accepts an empty offline path',async()=>{
+ for(const empty of [false,true]){
+  const {f,keeper,copy,changes}=await redirected(2,{mic:true});
+  if(empty)copy.path='';
+  assert.equal((await f.adapter.apply(f.e)).status,'saved');
+  assert.deepEqual(changes,[keeper.path]);
+ }
+});
+test('an out-of-scope redirect cannot change a source or save the project',async()=>{
+ const {f,keeper,changes}=await redirected();
+ keeper.native_aliases[0].relative_path='../outside.mp4';
+ await assert.rejects(f.adapter.apply(f.e),/Refresh the Library/);
+ assert.deepEqual(changes,[]);
+ assert.equal(f.project.saved,1);
+});
+test('a refused link gives a manual path without a false saved receipt',async()=>{
+ const {f,keeper,copy,changes}=await redirected();
+ copy.canChangeMediaPath=async()=>false;
+ await assert.rejects(f.adapter.apply(f.e),e=>e.message.includes('Link Media')&&e.message.includes(keeper.path));
+ assert.deepEqual(changes,[]);
+ assert.equal(f.project.saved,1);
+});
+
+async function takeAfterCleanup({late=false}={}){
+ const f=syncFixture();
+ f.e.project_root='/test';
+ const take=f.e.synced_takes[0];
+ const first={...take,mics:late?take.mics.slice(0,3):take.mics};
+ const result=await f.adapter.apply({...f.e,synced_takes:[first]});
+ assert.equal(result.readback.synced_takes.length,1);
+ const [sequence]=await f.project.getSequences();
+ sequence.name='Editor keeps this';
+ const before=sequence.tracks.slice();
+ for(const i of [0,1]){
+  const asset=f.e.assets[i],clip=f.clips.find(c=>c.path===asset.path);
+  const id='kept-'+asset.asset_id;
+  asset.native_aliases=[{asset_id:asset.asset_id,relative_path:asset.path.slice('/test/'.length),redirect:true}];
+  asset.asset_id=id;
+  asset.content_id='f'.repeat(64);
+  asset.relative_path='first/'+asset.name;
+  asset.path='/test/'+asset.relative_path;
+  Object.assign(clip,{isOffline:async()=>clip.path!==asset.path,canChangeMediaPath:async()=>true,
+   changeMediaFilePath:async path=>{clip.path=path;return true;}});
+  if(i===0)take.camera_id=id;
+  else take.mics[0].asset_id=id;
+ }
+ take.id='c'.repeat(20);
+ f.e.base_readback=result.readback;
+ return {...f,sequence,before,take};
+}
+test('relinked camera and microphone reuse the existing sequence even if the new files sort differently',async()=>{
+ const {adapter,e,project,sequence,before,take}=await takeAfterCleanup();
+ take.mics.reverse();
+ for(let pass=0;pass<2;pass++){
+  const result=await adapter.apply(e);
+  assert.equal(result.readback.synced_takes[0].name,'Editor keeps this');
+  assert.equal(result.readback.synced_takes[0].mics[0].asset_id,'kept-TX01');
+  assert.equal((await project.getSequences()).length,1);
+  before.forEach((track,i)=>assert.equal(sequence.tracks[i],track));
+ }
+});
+test('cleanup leaves edited takes alone without creating a replacement or falsely confirming old timing',async()=>{
+ const {adapter,e,project,sequence}=await takeAfterCleanup();
+ const edited=sequence.tracks[10].getTrackItems()[0];
+ edited.start+=.5;
+ const result=await adapter.apply(e);
+ assert.equal(result.readback.deferred_takes[0].reason,'review');
+ assert.equal(edited.start,.5);
+ assert.equal((await project.getSequences()).length,1);
+});
+test('a late microphone extends a take after its camera and first mic were relinked',async()=>{
+ const {adapter,e,project,sequence,before}=await takeAfterCleanup({late:true});
+ const result=await adapter.apply(e);
+ assert.equal(result.readback.synced_takes[0].extended,true);
+ assert.deepEqual(result.readback.synced_takes[0].added,['TX04']);
+ assert.equal((await project.getSequences()).length,1);
+ before.forEach((track,i)=>assert.equal(sequence.tracks[i],track));
+});

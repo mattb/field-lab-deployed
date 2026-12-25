@@ -52,6 +52,48 @@ class MultiVolumeTests(unittest.TestCase):
         thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         def cleanup():server.shutdown();server.server_close();thread.join(3)
         self.addCleanup(cleanup);return server
+    def test_reconnect_previous_paired_drive_only_for_cleanup(self):
+        from ditnotes.multivolume import PremiereCleanup
+        from ditnotes.premiere_bridge import PremiereBridge
+        import sqlite3
+        from contextlib import closing
+        project = self.project('old')
+        notes = project/'_DIT_NOTES'
+        (notes/'current.json').unlink()
+        asset = dict(id='first', name='clip.mp4', relative_path='clip.mp4',
+                     duration=8, content_id='a'*64, kind='video', retired_ids=['second'])
+        (notes/'catalog.json').write_text(json.dumps(dict(project=dict(id='old-project'),assets=[asset])))
+        self.library.refresh()
+        monitor = PremiereCleanup(self.library, 'annex')
+        monitor.tick()
+        self.assertFalse(monitor.workers)
+        bridge = PremiereBridge(project)
+        bridge.prepare(project/'Field.prproj')
+        monitor.tick()
+        self.assertFalse((bridge.exchange/'request.json').exists())
+        with closing(sqlite3.connect(notes/'project.sqlite3')) as db:
+            db.execute('CREATE TABLE premiere_redirects(asset TEXT,content TEXT,relative_path TEXT,keeper TEXT)')
+            db.execute('INSERT INTO premiere_redirects VALUES(?,?,?,?)',('second', 'a'*64, 'copy.mp4', 'first'))
+            db.execute("INSERT INTO premiere_bridge_meta VALUES('redirect_refresh','1')")
+            db.commit()
+        self.connected['old'] = False
+        monitor.tick()
+        self.assertFalse((bridge.exchange/'request.json').exists())
+        self.connected['old'] = True
+        monitor.tick()
+        self.assertFalse(self.library.errors)
+        op = json.loads((bridge.exchange/'request.json').read_text())['redirect_request']
+        self.assertEqual(op['assets'][0]['native_aliases'], [
+            dict(asset_id='second',relative_path='copy.mp4',redirect=True)])
+        receipt = {k:op[k] for k in ('protocol','project_id','operation_id','desired_hash','native_project_path')}
+        receipt.update(status='saved',readback=dict(native_project_guid='old-guid',
+            assets=[dict(asset_id='first',path=str(project/'clip.mp4'))]))
+        (bridge.exchange/'receipt.json').write_text(json.dumps(receipt))
+        PremiereCleanup(self.library, 'annex').tick()
+        self.assertFalse(self.library.errors)
+        self.assertEqual(bridge.status()['saved_revision'], 1)
+        self.assertEqual(self.library.registry()['active_primary'],'annex')
+
     def test_cross_primary_transcript_search_and_scoped_chat(self):
         from ditnotes.multivolume import _chat_speech
         self.library.refresh()

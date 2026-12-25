@@ -16,7 +16,6 @@ import uuid
 
 from .atomic import atomic_json, fsync_dir
 from .library import MEDIA_EXTENSIONS, NOTES, _analysis_lock, _catalog, _lock, _sha, _stat
-from .premiere_bridge import RELINK_TIMEOUT
 
 DIGEST = re.compile('[0-9a-f]{64}')
 OPERATION = re.compile('[0-9a-f]{32}')
@@ -113,8 +112,35 @@ def rank_copies(assets, times):
                                                      (a['id'],*a.get('retired_ids', []))})
 
 
-def review(project):
+def _redirects(project, records, db):
+    """Show manual relink destinations only while the verified originals are available."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='premiere_redirects'").fetchone():
+        return []
+    paths = {(row['asset_id'], row.get('sha256')): path for path, row in records.items()}
+    available, result = {}, []
+    for relative, keeper, digest in db.execute(
+            'SELECT relative_path,keeper,content FROM premiere_redirects ORDER BY relative_path'):
+        keep = paths.get((keeper, digest))
+        if not keep or relative in records or os.path.lexists(project / relative):
+            continue
+        if keep not in available:
+            try:
+                source = _source(project, keep)
+                available[keep] = source.is_file() and _stat(source) == records[keep]['stat']
+            except (ValueError, OSError):
+                available[keep] = False
+        if available[keep]:
+            result.append(dict(path=relative, keep=keep))
+    return result
+
+
+def review(project, *, include_redirects=True):
     notes = _notes(project)
+    # A previous attempt may have run out of space after removing a copy.
+    # Recover before offering a new plan, even if there's no new ingest.
+    if os.path.lexists(notes / '.quarantine' / 'cleanup.json'):
+        with _lock(notes):
+            _settle_cleanup(project)
     info = _read(notes / 'project.json')
     identity = info['id']
     times = info.get('transfer_times', {})
@@ -129,13 +155,9 @@ def review(project):
             checking += 1
     groups = []
     with closing(_database(notes, identity)) as db:
-        references = _references(db) if any(len(m)>1 for m in by_hash.values()) else set()
+        redirects = _redirects(project, records, db) if include_redirects else []
         paired = (db.execute("SELECT 1 FROM sqlite_master WHERE name='premiere_bridge_config'").fetchone()
                   and db.execute('SELECT 1 FROM premiere_bridge_config WHERE id=1').fetchone())
-        # An outstanding snapshot may already have reached Premiere. Wait for
-        # its acknowledgement before spending time comparing large files.
-        waiting = db.execute("SELECT status FROM premiere_bridge_operations "
-                             "WHERE status NOT IN ('saved','cancelled') ORDER BY revision LIMIT 1").fetchone() if paired else None
         for digest, members in by_hash.items():
             if len(members) < 2:
                 continue
@@ -147,8 +169,7 @@ def review(project):
                     linked = source.stat().st_nlink != 1 or source.stat().st_dev != notes.stat().st_dev
                 except (OSError, ValueError):
                     unchanged, linked = False, False
-                protected = record['asset_id'] in references or str(project / relative) in references
-                copies.append(dict(path=relative, asset=record['asset_id'], premiere=protected,
+                copies.append(dict(path=relative, asset=record['asset_id'],
                                    size=record['stat']['size'] if unchanged else None,
                                    available=unchanged and not linked))
             # A stale digest must never advertise unequal sizes as a match.
@@ -161,7 +182,7 @@ def review(project):
                 continue
             keeper = copies[0]
             for copy in copies:
-                copy['delete'] = copy is not keeper and copy['available'] and (bool(paired) or not copy['premiere'])
+                copy['delete'] = copy is not keeper and copy['available']
             count = db.execute('SELECT count(*) FROM annotations WHERE content_id=?', (digest,)).fetchone()[0]
             groups.append(dict(digest=digest, size=keeper['size'],
                                copies=copies, keep=keeper['asset'], notes=count))
@@ -171,7 +192,8 @@ def review(project):
     candidates = [(g['digest'], g['keep'], c['asset'], c['path'], g['size'])
                   for g in groups for c in g['copies'] if c['delete']]
     plan = hashlib.sha256(json.dumps(sorted(candidates)).encode()).hexdigest()
-    return dict(project=identity, paired=bool(paired), waiting_for_sync=waiting[0] if waiting else None, plan=plan, groups=groups, checking=checking, history=history, unresolved=unresolved)
+    return dict(project=identity, paired=bool(paired), waiting_for_sync=None, redirects=redirects,
+                plan=plan, groups=groups, checking=checking, history=history, unresolved=unresolved)
 
 
 def _move(source, destination):
@@ -399,6 +421,7 @@ def _settle_cleanup(project, db=None):
     state = _read(notes / 'state.json')
     changed = set()
     removed = []
+    redirects = []
     for item in batch['items']:
         if not OPERATION.fullmatch(item['id']):
             raise ValueError('Check the interrupted cleanup in Finder.')
@@ -418,18 +441,34 @@ def _settle_cleanup(project, db=None):
             if restored != record['stat'] and _sha(source) == item['digest'] and _stat(source) == restored:
                 record['stat'] = restored
                 changed.add(relative)
-        if not os.path.lexists(source):
-            changed.add(relative)
-            # A retry after state publication must also rebuild the survivor.
-            changed.add(item['keep'])
-            if record and record['asset_id'] == item['asset'] and record.get('sha256') == item['digest']:
-                keeper = state['paths'].get(item['keep'])
-                if keeper and keeper.get('sha256') == item['digest']:
-                    keeper['retired_ids'] = sorted({*keeper.get('retired_ids', []), record['asset_id'],
-                                                    *record.get('retired_ids', [])})
-                    if record.get('audio_overrides'):
-                        removed.append((record, keeper))
-                del state['paths'][relative]
+        keeper = state['paths'].get(item['keep'])
+        if not keeper or keeper.get('sha256') != item['digest']:
+            continue
+        # If state.json was published before a crash, the retired ID survives
+        # even when SQL rolled back and another file now occupies the old path.
+        if item['asset'] not in keeper.get('retired_ids', []):
+            if (os.path.lexists(source) or not record or record['asset_id'] != item['asset']
+                    or record.get('sha256') != item['digest']):
+                continue
+            keeper['retired_ids'] = sorted({*keeper.get('retired_ids', []), record['asset_id'],
+                                            *record.get('retired_ids', [])})
+            if record.get('audio_overrides'):
+                removed.append((record, keeper))
+            del state['paths'][relative]
+        redirects.append((item['asset'], item['digest'], relative, keeper['asset_id']))
+        changed.update((relative, item['keep']))
+    if redirects:
+        db.execute('''CREATE TABLE IF NOT EXISTS premiere_redirects(
+            asset TEXT PRIMARY KEY, content TEXT NOT NULL,
+            relative_path TEXT NOT NULL, keeper TEXT NOT NULL)''')
+        # A later import can establish an earlier original. Redirect every
+        # existing reference directly to the new survivor in the same commit.
+        db.executemany('UPDATE premiere_redirects SET keeper=? WHERE keeper=? AND content=?',
+                       ((keeper, asset, digest) for asset, digest, _, keeper in redirects))
+        db.executemany('''INSERT OR REPLACE INTO premiere_redirects(asset,content,relative_path,keeper)
+                          VALUES(?,?,?,?)''', redirects)
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='premiere_bridge_meta'").fetchone():
+            db.execute("INSERT OR REPLACE INTO premiere_bridge_meta VALUES('redirect_refresh','1')")
     if changed:
         from .audio_timecode import canonical_choices
         aliases = {key: row['asset_id'] for row in state['paths'].values()
@@ -468,42 +507,6 @@ def _settle_cleanup(project, db=None):
     fsync_dir(journal.parent)
 
 
-def _relink(project, items, records, check):
-    from .premiere_bridge import PremiereBridge
-    bridge = PremiereBridge(project)
-    durations = {a['id']:a.get('duration') for a in bridge.catalog()['assets']}
-    assets = []
-    for item in items:
-        keeper = records[item['keep']]
-        assets.append(dict(asset_id=item['asset'], old_path=str(project / item['path']),
-                           path=str(project / item['keep']), keeper_id=keeper['asset_id'],
-                           sha256=item['digest'], duration=durations.get(keeper['asset_id'])
-                           or durations.get(item['asset'])))
-    key = bridge.queue_relink(assets)
-    deadline = time.monotonic() + RELINK_TIMEOUT
-    last_seen = None
-    try:
-        while time.monotonic() < deadline:
-            check()
-            path = bridge.exchange / 'receipt.json'
-            signature = _stat(path) if path.is_file() else None
-            if signature and signature != last_seen:
-                last_seen = signature
-                receipt = _read(path)
-                if receipt.get('operation_id') == key:
-                    bridge.acknowledge(receipt)
-            state = bridge.operation_status(key)
-            if state['status'] == 'saved':
-                return {a['asset_id'] for a in assets}
-            if state['status'] != 'queued':
-                break
-            time.sleep(.35)
-        raise ValueError('Both copies are still on disk. Open the paired Premiere project, check the Field Lab panel and retry with automatic sync on.')
-    finally:
-        if bridge.operation_status(key)['status'] in ('queued','error','conflict'):
-            bridge.cancel(key, 'Cleanup stopped. No deletion authorized.')
-
-
 def _delete(project, request, check):
     selection = request.get('selected')
     if not isinstance(selection, list) or not selection or not all(isinstance(x, str) and x for x in selection):
@@ -517,13 +520,11 @@ def _delete(project, request, check):
     with _analysis_lock(notes), _lock(notes):
         if recover_locked(project):
             raise ValueError('Check the interrupted move in Finder.')
-        snapshot = review(project)
-    if snapshot.get('waiting_for_sync'):
-        raise ValueError('Let Premiere finish syncing, then try again.')
+        snapshot = review(project, include_redirects=False)
     identity = snapshot['project']
     if identity != request.get('project') or snapshot['plan'] != request.get('plan'):
         raise ValueError('The file list changed. Refresh Duplicates.')
-    # Resolve the entire selection before any media comparisons or Premiere work.
+    # Resolve the entire selection before any media comparisons.
     matches = [c for g in snapshot['groups'] for c in g['copies'] if c['asset'] in selected]
     if (len(matches) != len(selected) or {c['asset'] for c in matches} != selected
             or any(not c['delete'] for c in matches)):
@@ -553,46 +554,46 @@ def _delete(project, request, check):
     check()
     if any(not _unchanged(_source(project,item[field]), records[item[field]]['stat'])
            for item in items for field in ('path','keep')):
-        raise ValueError('A file changed before relinking. Refresh Duplicates.')
-    approved = _relink(project, items, records, check) if snapshot['paired'] else set()
+        raise ValueError('A file changed. Refresh Duplicates.')
     with _analysis_lock(notes), _lock(notes):
         check()
-        if recover_locked(project) or review(project)['plan'] != snapshot['plan']:
+        if recover_locked(project) or review(project, include_redirects=False)['plan'] != snapshot['plan']:
             raise ValueError('The file list changed. Refresh Duplicates.')
         folder = notes / '.quarantine'
         folder.mkdir(mode=0o700, exist_ok=True)
         fsync_dir(notes)
         removed = 0
         with closing(_database(notes, identity, writing=True)) as db:
-            references = _references(db)
-            if (db.execute("SELECT 1 FROM sqlite_master WHERE name='premiere_bridge_config'").fetchone()
-                    and db.execute("SELECT 1 FROM premiere_bridge_config").fetchone() and not approved):
-                raise ValueError('The project was paired during cleanup. Refresh Duplicates.')
             atomic_json(folder / 'cleanup.json', dict(project=identity, items=items))
-            for item in items:
-                source = _source(project, item['path'])
-                original = _source(project, item['keep'])
-                expected = records[item['keep']]['stat']
-                held = folder / (item['id'] + '.bin')
-                if (((item['asset'] in references or str(source) in references) and item['asset'] not in approved)
-                        or not _unchanged(source, item['stat']) or not _unchanged(original, expected)):
-                    continue
-                # Isolate the exact inode before unlinking. A path replacement
-                # cannot trick us into deleting the incoming file.
-                with original.open('rb') as retained:
-                    _move(source, held)
-                    try:
-                        check()
-                        if (not _unchanged(held, item['stat'], moved=True)
-                                or not os.path.samestat(os.fstat(retained.fileno()), original.stat())
-                                or not _unchanged(original, expected)):
-                            raise ValueError('A file changed. Refresh Duplicates.')
-                        held.unlink()
-                    except Exception:
-                        if os.path.lexists(held):
-                            _move(held, source)
-                        raise
-                    fsync_dir(folder)
-                    removed += 1
+            try:
+                for item in items:
+                    source = _source(project, item['path'])
+                    original = _source(project, item['keep'])
+                    expected = records[item['keep']]['stat']
+                    held = folder / (item['id'] + '.bin')
+                    if not _unchanged(source, item['stat']) or not _unchanged(original, expected):
+                        continue
+                    # Isolate the exact inode before unlinking. A path replacement
+                    # cannot trick us into deleting the incoming file.
+                    with original.open('rb') as retained:
+                        _move(source, held)
+                        try:
+                            check()
+                            if (not _unchanged(held, item['stat'], moved=True)
+                                    or not os.path.samestat(os.fstat(retained.fileno()), original.stat())
+                                    or not _unchanged(original, expected)):
+                                raise ValueError('A file changed. Refresh Duplicates.')
+                            held.unlink()
+                        except Exception:
+                            if os.path.lexists(held):
+                                _move(held, source)
+                            raise
+                        fsync_dir(folder)
+                        removed += 1
+            except Exception:
+                # A cancelled or interrupted request can have already removed
+                # earlier copies. Publish those and restore any unfinished move.
+                _settle_cleanup(project, db)
+                raise
             _settle_cleanup(project, db)
         return removed

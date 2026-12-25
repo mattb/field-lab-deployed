@@ -62,6 +62,7 @@ function pairs(data) {
 export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}) {
   const [expanded,setExpanded] = useState(null);
   const [data, setData] = useState(null);
+  const [removed,setRemoved] = useState(null);
   const [deleting,setDeleting] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -77,17 +78,14 @@ export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}
     });
   }
   const count = candidates.length;
-  const waiting = count > 0 && data?.waiting_for_sync;
-  const blocked = (data?.groups || []).flatMap(group =>
-    group.copies.filter(c => c.asset !== group.keep && !c.delete && c.premiere && c.available));
   const total = selected.reduce((sum,row) => sum + row.bytes, 0);
   const endpoint = apiPath(apiBase, '/api/duplicates');
   const fetched = useRef(null);
-  async function load(action, signal, silent=false) {
+  async function load(action, signal) {
     fetched.current = catalog;
-    if (action) setExpanded(null);
+    if (action) { setExpanded(null); setRemoved(null); }
     setDeleting(action?.action==='delete_selected');
-    if(!silent)setBusy(true);
+    setBusy(true);
     setError('');
     try {
       const options = action ? {method:'POST', headers:{'Content-Type':'application/json','X-Field-Lab-CSRF':data.token},
@@ -99,11 +97,12 @@ export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}
       // Select the first list by default. Refreshes can only narrow that list.
       const keys = pairs(result).map(row => row.key);
       setSelection(previous => new Set(data ? keys.filter(key => previous.has(key)) : keys));
+      if (result.removed != null) setRemoved(result.removed);
       setData(result);
       if (action) onChanged();
     } catch (e) {
       if (!signal?.aborted) setError(e instanceof TypeError ?
-        'Check the ingest drive connection, then choose Refresh to see which files remain.' : e.message);
+        'Check the ingest drive connection, then refresh the list to see which files remain.' : e.message);
     } finally {
       if (!signal?.aborted) setBusy(false);
     }
@@ -111,6 +110,7 @@ export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}
   useEffect(() => {
     const controller = new AbortController();
     setData(null);
+    setRemoved(null);
     if (!readOnly) load(null, controller.signal);
     return () => controller.abort();
   }, [endpoint,readOnly]);
@@ -119,36 +119,37 @@ export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}
     const timer=setTimeout(()=>load(),500);
     return ()=>clearTimeout(timer);
   },[catalog,readOnly,busy,error]);
-  useEffect(() => {
-    if (!waiting || busy || error || readOnly) return;
-    const controller=new AbortController();
-    const timer=setTimeout(()=>load(null,controller.signal,true),5000);
-    return ()=>{clearTimeout(timer);controller.abort();};
-  },[data,busy,error,endpoint,readOnly,waiting]);
   if (readOnly) return <p>Choose a connected volume to review duplicates.</p>;
   return <section className="duplicate-review" aria-busy={busy}>
     <div className="duplicate-row"><h2>Duplicates</h2>
-      {error && <button disabled={busy} onClick={() => load()}>Refresh</button>}</div>
-    {busy && <p role="status">{deleting ? 'Checking copies before removal…' : 'Checking files…'}</p>}
-    {error && <p role="alert">{error}</p>}
+      {error && !count && <button disabled={busy} onClick={() => load()}>Refresh</button>}</div>
+    {busy && !count && <p role="status">{deleting ? 'Checking copies before removal…' : 'Checking files…'}</p>}
+    {error && <p id="duplicate-error" role="alert">{error}</p>}
     {data && <>
-      {data.removed != null && <p role="status">Deleted {data.removed} {data.removed === 1 ? 'duplicate' : 'duplicates'}.</p>}
+      {removed != null && <p role="status">Deleted {removed} {removed === 1 ? 'duplicate' : 'duplicates'}.</p>}
+      {data.redirects?.length>0 && <details>
+        <summary>Where to find originals for relinking ({data.redirects.length})</summary>
+        <p>In Premiere, choose <strong>Link Media</strong> and locate the original on this drive.</p>
+        <table className="duplicate-plan">
+          <thead><tr><th>Deleted copy</th><th>Original to use</th></tr></thead>
+          <tbody>{data.redirects.map(({path,keep})=><tr key={path}><td>{path}</td><td>{keep}</td></tr>)}</tbody>
+        </table>
+      </details>}
       {count > 0 && <>
-        <p>Both files in each pair have the same size and matching content fingerprints. Names alone never qualify.
-          Field Lab keeps the earliest ingest and compares every byte before deleting a later copy. There’s no Undo.</p>
-        {waiting && <p role="status">{['error','conflict'].includes(waiting)
-          ? 'Sync is paused. Choose Premiere at the top of the Library to resume it.'
-          : 'Open the paired project and Field Lab panel in Premiere with automatic sync on. You can delete these copies once sync finishes.'}</p>}
+        <p>Field Lab keeps the earliest copy and checks every byte before deleting a duplicate. Deletion is permanent.</p>
+        {data.paired && <p>You can delete copies with Premiere closed. Field Lab reconnects its clips to the originals on the next sync. Until then, they may appear offline.</p>}
         <div className="duplicate-row">
           <button disabled={busy || selected.length===count} onClick={()=>setSelection(new Set(candidates.map(row=>row.key)))}>Select all</button>
           <button disabled={busy || !selected.length} onClick={()=>setSelection(new Set())}>Deselect all</button>
-          <span aria-live="polite">{selected.length} of {count} selected</span>
-          <button disabled={!selected.length || busy || !!error || !!waiting}
-            onClick={() => load({action:'delete_selected', plan:data.plan, selected:selected.map(row=>row.copy.asset)})}>
-            Delete {selected.length} {selected.length === 1 ? 'duplicate' : 'duplicates'} permanently · Free {size(total)}
-          </button>
+          <span aria-live="polite">{selected.length} of {count} selected{selected.length>0 && (busy || error) ? ' · '+size(total) : ''}</span>
+          {busy ? <strong role="status">{deleting ? 'Checking and deleting selected copies…' : 'Checking files…'}</strong> :
+            error ? <button key="refresh" aria-describedby="duplicate-error" onClick={()=>load()}>Refresh duplicates</button> :
+            selected.length>0 ? <button key="delete" className="duplicate-delete"
+              onClick={() => load({action:'delete_selected', plan:data.plan, selected:selected.map(row=>row.copy.asset)})}>
+              Delete {selected.length} {selected.length === 1 ? 'duplicate' : 'duplicates'} permanently · Free {size(total)}
+            </button> : <span role="status">Select a copy below to delete it.</span>}
         </div>
-        <table className="duplicate-plan">
+        <table className="duplicate-plan" aria-label="Copies to review">
           <thead><tr><th>Delete ({selected.length})</th><th>Keep · earliest ingest</th><th>Compare</th></tr></thead>
           <tbody>{candidates.map(({copy,original,key}) => {
             const open=expanded===copy.asset;
@@ -168,10 +169,6 @@ export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}
           })}</tbody>
         </table>
       </>}
-      {blocked.length>0 && <details><summary>{blocked.length} {blocked.length===1?'copy needs':'copies need'} the original Premiere project</summary>
-        <p>Pair the original project in the Library so Field Lab can check its links.</p>
-        {blocked.map(copy=><p key={copy.asset}>{copy.path}</p>)}
-      </details>}
       {data.checking > 0 && <p>{data.checking} {data.checking === 1 ? 'file' : 'files'} still to check.</p>}
       {data.unresolved > 0 && <p role="alert">{data.unresolved} interrupted moves. Check each move below.
         If both paths exist or both are missing, preserve all files and review the paths in Finder.</p>}
@@ -181,7 +178,7 @@ export function DuplicateReview({apiBase='', catalog, readOnly=false, onChanged}
             <button disabled={busy} onClick={() => load({action:'restore',id:entry.id})}>Restore</button> :
             <button disabled={busy} onClick={() => load({action:'recover'})}>Check interrupted move</button>}
         </div>)}</details>}
-      {!count && !blocked.length && !data.checking && <p>No extra copies ready to remove.</p>}
+      {!count && !data.checking && <p>No extra copies ready to remove.</p>}
     </>}
   </section>;
 }

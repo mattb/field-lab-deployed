@@ -201,6 +201,78 @@ def _image_refs(value):
         if Path(relative).suffix.lower() in RASTER:yield relative
 
 
+class PremiereCleanup:
+    """Use the server journal's clock for cleanup on previously paired drives."""
+    def __init__(self, library, current):
+        self.library, self.current = library, current
+        self.checked = {}
+        self.workers = {}
+
+    def tick(self):
+        registry = self.library.registry()
+        others = set(registry['profiles']) - {self.current}
+        if not others:
+            return
+        # Changes on another drive can redirect a linked external microphone.
+        generations = tuple((pid, self.library.available(pid),
+                             (self.library._snapshot(pid) or {}).get('root'))
+                            for pid in registry['profiles'])
+        for pid in others:
+            try:
+                root = self.library.require_profile(pid)
+                self._check(pid, root, (registry.get('revision'), generations, self.library.cross_audio_revision))
+            except Exception as error:
+                self.checked.pop(pid, None)
+                self.workers.pop(pid, None)
+                if self.library.available(pid):
+                    self.library.errors[pid] = str(error)
+
+    def _check(self, pid, root, generations):
+        from .premiere_audio import inventory_provider
+        from .premiere_bridge import PremiereJournalWorker, digest
+        notes = root/'_DIT_NOTES'
+        files = self.library._signature(root)
+        exchange = notes/'editorial/bridge'
+        signature = (root, files, generations,
+                     PremiereJournalWorker._file_signature(exchange/'receipt.json'),
+                     (exchange/'request.json').is_file(), (exchange/'status.json').is_file())
+        if self.checked.get(pid) == signature:
+            return
+        self.checked[pid] = signature
+        if not files[2]:
+            self.workers.pop(pid, None)
+            return
+        with closing(sqlite3.connect((notes/'project.sqlite3').as_uri()+'?mode=ro', uri=True, timeout=.1)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='premiere_bridge_config'").fetchone() or not db.execute(
+                    'SELECT 1 FROM premiere_bridge_config WHERE id=1').fetchone():
+                self.workers.pop(pid, None)
+                return
+            markers = dict(db.execute("SELECT key,value FROM premiere_bridge_meta WHERE key IN ('redirect_refresh','redirect_snapshot','remote_redirects')"))
+            pending = db.execute("""SELECT 1 FROM premiere_bridge_operations
+                WHERE operation_kind='snapshot' AND status NOT IN ('saved','cancelled')
+                AND instr(payload, '"redirect":true') LIMIT 1""").fetchone()
+        local = pending or 'redirect_refresh' in markers or 'redirect_snapshot' in markers
+        if not local and not any(
+            asset.get('retired_ids') and asset.get('kind') == 'audio'
+            for other, available, cached in generations[1] if other != pid and available and cached
+            for asset in (self.library._snapshot(other) or {}).get('catalog', {}).get('assets', ())
+        ):
+            self.workers.pop(pid, None)
+            return
+        worker = self.workers.get(pid)
+        if not worker or worker.bridge.project != root.resolve():
+            provider = inventory_provider(Snapshots(root).inventory, self.library, pid)
+            worker = PremiereJournalWorker(root, provider)
+            self.workers[pid] = worker
+        if not local:
+            remote = getattr(worker.bridge.catalog(), 'premiere_redirects', ())
+            if not remote or digest(remote) == markers.get('remote_redirects'):
+                self.workers.pop(pid, None)
+                return
+        self.library.require_profile(pid)
+        worker.tick(cleanup_only=True)
+
+
 class MultiVolumeLibrary:
     def __init__(self,shared,*,probe=None,checkpoint=None):
         self.shared=Path(shared).resolve(strict=True);self.registry_path=self.shared/'shoot.json'

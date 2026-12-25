@@ -1,9 +1,7 @@
 """Exercise the real cleanup and bridge journals with a simulated Premiere panel."""
-from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import tempfile
-import time
 import unittest
 from unittest.mock import patch
 
@@ -39,9 +37,6 @@ class PremiereRelinkTests(unittest.TestCase):
             store.set_asset_tags(self.digest, ['Station'], 0)
         self.bridge = PremiereBridge(self.project)
         self.pair = self.bridge.prepare(str(self.project / 'Field.prproj'))
-        timeout = patch.object(dup, 'RELINK_TIMEOUT', 2)
-        timeout.start()
-        self.addCleanup(timeout.stop)
 
     def publish(self):
         atomic_json(self.notes / 'state.json', dict(paths=self.records))
@@ -71,72 +66,123 @@ class PremiereRelinkTests(unittest.TestCase):
         self.bridge.acknowledge(self.receipt(initial))
         self.verify_copies()
 
-    def start_cleanup(self, pool, *, extra=None):
-        request = dict(action='delete_selected', selected=['second', *(extra or {})], project='shoot', plan=dup.review(self.project)['plan'])
-        result = pool.submit(dup.change, self.project, request)
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline:
-            if result.done():
-                self.fail(f'Cleanup returned {result.result()} before Premiere saved')
-            op = self.bridge.next_operation(self.pair['token'], self.pair['native_project_path'])
-            if op:
-                self.assertEqual(op['projection_version'], 4)
-                expected = {'second': str(self.copy), **(extra or {})}
-                self.assertCountEqual([(a['asset_id'], a['old_path']) for a in op['assets']],
-                                      expected.items())
-                asset = next(a for a in op['assets'] if a['asset_id'] == 'second')
-                self.assertEqual((asset['keeper_id'], asset['path']), ('first', str(self.keeper)))
-                self.assertEqual((asset['sha256'], asset['duration']), (self.digest, 12))
-                return result, op
-            time.sleep(.01)
-        self.fail('Premiere received no relink request')
-
-    def test_busy_premiere_waits_before_reading_media(self):
-        self.verify_copies()
-        initial = self.bridge.queue_snapshot()
+    def delete(self, *ids):
         plan = dup.review(self.project)
-        self.assertEqual(plan['waiting_for_sync'], 'queued')
-        with patch.object(dup, '_identical', side_effect=AssertionError('premature comparison')):
-            with self.assertRaisesRegex(ValueError, 'Premiere'):
-                dup.change(self.project, dict(action='delete_selected', selected=['second'], project='shoot', plan=plan['plan']))
-        self.assertTrue(self.copy.exists())
-        self.bridge.acknowledge(self.receipt(initial))
-        self.assertIsNone(dup.review(self.project)['waiting_for_sync'])
+        return dup.change(self.project, dict(action='delete_selected', selected=list(ids or ['second']),
+                                             project='shoot', plan=plan['plan']))
+
+    def assert_redirect(self, op):
+        first = next(a for a in op['assets'] if a['asset_id']=='first')
+        self.assertEqual(first['path'], str(self.keeper))
+        self.assertEqual(first['native_aliases'], [
+            dict(asset_id='second', relative_path='20261211/Card B/shot.mp4', redirect=True)])
+        self.assertNotIn(str(self.copy), [a['path'] for a in op['assets']])
+        self.assertEqual([n['text'] for n in first['notes']], ['Keep the wide shot'])
+        self.assertEqual([t['name'] for t in first['tags']], ['Station'])
+        self.assertEqual(_sha(self.keeper), self.digest)
+        self.assertFalse(self.copy.exists())
+
+    def test_pending_before_verification_replaced_offline_and_late_receipt_preserved(self):
+        original = self.bridge.queue_snapshot()
+        self.verify_copies()
+        self.assertEqual(self.delete(), 1)
+        worker = PremiereJournalWorker(self.project)
+        worker.tick()
+        op = json.loads((self.bridge.exchange/'request.json').read_text())['redirect_request']
+        self.assert_redirect(op)
+        self.assertNotEqual(op['operation_id'], original['operation_id'])
+        self.assertEqual(self.bridge.operation_status(original['operation_id'])['status'], 'cancelled')
+        self.bridge.acknowledge(self.receipt(original))
+        self.assertEqual(self.bridge.status()['saved_revision'], 0)
+        self.assertEqual(len(self.bridge.receipt_history(original['operation_id'])), 1)
+        self.bridge.acknowledge(self.receipt(op))
+        worker.tick()
+        self.assertEqual(self.bridge.status()['pending'], [])
+
+    def test_catalog_read_before_cleanup_commit_cannot_hide_removed_master(self):
+        original = self.bridge.queue_snapshot()
+        self.verify_copies()
+        stale = self.bridge.catalog()
+        self.assertEqual(self.delete(), 1)
+        with patch.object(self.bridge, 'catalog', return_value=stale):
+            self.assertEqual(self.bridge.operation_status(original['operation_id'])['status'], 'cancelled')
+        self.assert_redirect(self.bridge.queue_snapshot())
+
+    def check_stale_refresh(self, state):
+        original = self.bridge.queue_snapshot()
+        self.bridge.acknowledge(dict(self.receipt(original), status=state))
+        self.verify_copies()
+        self.assertEqual(self.delete(),1)
+        with patch('ditnotes.premiere_bridge.atomic_json',side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                PremiereJournalWorker(self.project).tick()
+        PremiereJournalWorker(self.project).tick()
+        fresh = json.loads((self.bridge.exchange/'request.json').read_text())['redirect_request']
+        self.assert_redirect(fresh)
+        self.assertEqual(len(self.bridge.receipt_history(original['operation_id'])),1)
+
+    def test_stale_error_after_exchange_failure(self):
+        self.check_stale_refresh('error')
+
+    def test_stale_conflict_after_exchange_failure(self):
+        self.check_stale_refresh('conflict')
+
+    def test_stale_applied_after_exchange_failure(self):
+        self.check_stale_refresh('applied')
+
+    def test_dependent_command_does_not_block_new_master_after_cleanup(self):
+        self.publish()
+        first = self.bridge.queue_snapshot()
+        self.bridge.acknowledge(self.receipt(first))
+        new = self.project / 'new.mp4'
+        new.write_bytes(b'new footage')
+        self.records[new.name] = dict(asset_id='new', status='pending', stat=_stat(new),
+                                      duration=12, sha256=None, aliases=[],profile_id='test')
+        self.publish()
+        self.bridge.queue_snapshot()
+        command = self.bridge.queue_command('reveal', [dict(asset_id='new',start=0,end=1)])
+        for r in self.records.values():
+            if r['asset_id']!='new':
+                r['sha256']=self.digest
+        self.publish()
+        self.assertEqual(self.delete(),1)
+        next_command = self.bridge.queue_command('reveal',[dict(asset_id='second',start=1,end=2)])
+        self.assertEqual(next_command['command']['ranges'][0]['asset_id'],'first')
+        self.assertEqual(self.bridge.operation_status(command['operation_id'])['status'],'cancelled')
+        request = self.bridge.next_operation(self.pair['token'],self.pair['native_project_path'])
+        self.assertNotIn('command',request['redirect_request'])
+        self.assert_redirect(request['redirect_request'])
+        self.assertEqual({a['asset_id'] for a in request['redirect_request']['assets']},{'first','new'})
 
     def test_verified_recopy_never_imported(self):
         self.verify_copies()
-        initial = self.bridge.queue_snapshot()
-        self.assertEqual([a['path'] for a in initial['assets']], [str(self.keeper)])
-        self.bridge.acknowledge(self.receipt(initial))
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            result, op = self.start_cleanup(pool)
-            # A manually imported clip can still reference an unsynced path.
-            receipt = self.receipt(op, imported=False)
-            receipt['readback']['remaining_paths'] = [str(self.copy)]
-            with self.assertRaises(ValueError):
-                self.bridge.acknowledge(receipt)
-            self.assertEqual(_sha(self.copy), self.digest)
-            self.bridge.acknowledge(self.receipt(op, imported=False))
-            self.assertEqual(result.result(timeout=3), 1)
-        self.assertFalse(self.copy.exists())
-        self.assertEqual(_sha(self.keeper), self.digest)
+        original = self.bridge.queue_snapshot()
+        self.assertEqual([a['path'] for a in original['assets']], [str(self.keeper)])
+        self.bridge.acknowledge(self.receipt(original))
+        self.assertEqual(self.delete(),1)
+        op = self.bridge.queue_snapshot()
+        self.assert_redirect(op)
+        self.bridge.acknowledge(self.receipt(op))
+        self.assertEqual(self.bridge.queue_snapshot()['operation_id'], op['operation_id'])
+        command = self.bridge.queue_command('reveal',[dict(asset_id='second', start=1,end=2)])
+        self.assertEqual(command['command']['ranges'][0]['asset_id'], 'first')
 
-    def test_cancelled_scan_does_not_turn_an_unsynced_path_into_an_import(self):
+    def test_command_selecting_retired_master_cancelled_but_unrelated_command_stays(self):
+        original = self.bridge.queue_snapshot()
+        self.bridge.acknowledge(self.receipt(original))
+        affected = self.bridge.queue_command('selects', [dict(asset_id='second', start=1,end=2)])
+        other = self.bridge.queue_command('reveal', [dict(asset_id='first',start=0,end=1)])
         self.verify_copies()
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            result, abandoned = self.start_cleanup(pool)
-            self.bridge.cancel(abandoned['operation_id'], 'Panel closed')
-            with self.assertRaisesRegex(ValueError, 'Premiere'):
-                result.result(timeout=3)
-            self.assertEqual(_sha(self.copy), self.digest)
-            result, retry = self.start_cleanup(pool)
-            self.assertNotEqual(abandoned['operation_id'], retry['operation_id'])
-            self.bridge.acknowledge(self.receipt(retry, imported=False))
-            self.assertEqual(result.result(timeout=3), 1)
-        self.assertEqual(_sha(self.keeper), self.digest)
-        self.assertFalse(self.copy.exists())
+        self.assertEqual(self.delete(),1)
+        worker = PremiereJournalWorker(self.project)
+        worker.tick()
+        self.assertEqual(self.bridge.operation_status(affected['operation_id'])['status'],'cancelled')
+        self.assertEqual(self.bridge.status()['pending'][0]['operation_id'],other['operation_id'])
+        self.bridge.acknowledge(self.receipt(other))
+        worker.tick()
+        self.assert_redirect(json.loads((self.bridge.exchange/'request.json').read_text())['redirect_request'])
 
-    def add_third_copy(self):
+    def test_unchecked_sibling_never_sent_for_relink_or_removal(self):
         self.saved_before_verification()
         third = self.project / '20261211/Card C/shot.mp4'
         third.parent.mkdir()
@@ -144,38 +190,11 @@ class PremiereRelinkTests(unittest.TestCase):
         self.records[str(third.relative_to(self.project))] = dict(
             self.records[str(self.copy.relative_to(self.project))], asset_id='third', stat=_stat(third))
         self.publish()
-        return third
-
-    def test_unchecked_sibling_never_sent_for_relink_or_removal(self):
-        third = self.add_third_copy()
         before = _stat(third)
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            result, op = self.start_cleanup(pool)
-            self.assertEqual([a['asset_id'] for a in op['assets']], ['second'])
-            self.bridge.acknowledge(self.receipt(op))
-            self.assertEqual(result.result(timeout=3), 1)
-        self.assertFalse(self.copy.exists())
+        self.assertEqual(self.delete(),1)
+        self.assert_redirect(self.bridge.queue_snapshot())
         self.assertEqual(_stat(third), before)
         self.assertEqual(_sha(third), self.digest)
-        self.assertEqual(_sha(self.keeper), self.digest)
-
-    def test_mixed_batch_requires_only_the_previously_imported_alias(self):
-        third = self.add_third_copy()
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            result, op = self.start_cleanup(pool, extra={'third': str(third)})
-            receipt = self.receipt(op)
-            readback = receipt['readback']
-            readback['aliases'] = [a for a in readback['assets'] if a['asset_id'] == 'third']
-            with self.assertRaises(ValueError):
-                self.bridge.acknowledge(receipt)
-            self.assertEqual(_sha(self.copy), self.digest)
-            self.assertEqual(_sha(third), self.digest)
-            readback['aliases'] = [a for a in readback['assets'] if a['asset_id'] == 'second']
-            self.bridge.acknowledge(receipt)
-            self.assertEqual(result.result(timeout=3), 2)
-        self.assertEqual(_sha(self.keeper), self.digest)
-        self.assertFalse(self.copy.exists())
-        self.assertFalse(third.exists())
 
     def test_legacy_analysis_duration_only_in_catalog(self):
         self.saved_before_verification()
@@ -184,12 +203,8 @@ class PremiereRelinkTests(unittest.TestCase):
             record['status'] = 'ready'
         atomic_json(self.notes / '.objects' / self.digest / 'test' / 'result.json', dict(duration=12))
         self.publish()
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            result, op = self.start_cleanup(pool)
-            self.bridge.acknowledge(self.receipt(op))
-            self.assertEqual(result.result(timeout=3), 1)
-        self.assertFalse(self.copy.exists())
-        self.assertEqual(_sha(self.keeper), self.digest)
+        self.assertEqual(self.delete(),1)
+        self.assert_redirect(self.bridge.queue_snapshot())
 
     def test_worker_republishes_pending_request_after_queue_publish_fails(self):
         worker = PremiereJournalWorker(self.project)
@@ -230,85 +245,31 @@ class PremiereRelinkTests(unittest.TestCase):
         self.assertEqual(json.loads(status.read_text())['state'], 'saved')
         self.assertEqual(self.bridge.status()['desired_revision'], op['revision'])
 
-    def test_only_saved_complete_relink_permits_cleanup(self):
+    def test_legacy_relink_receipts_still_require_correct_master_and_guid(self):
         self.saved_before_verification()
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            result, op = self.start_cleanup(pool)
-            legacy = self.receipt(op)
-            del legacy['readback']['aliases']
-            with self.assertRaises(ValueError):
-                self.bridge.acknowledge(legacy)
-            for invalid in (dict(aliases=[]),
-                            dict(aliases=[dict(asset_id='first', path=str(self.keeper))]),
-                            dict(aliases=[dict(asset_id='second', path=str(self.copy))]),
-                            dict(remaining_paths=[str(self.copy)]), dict(relinked=False),
-                            dict(assets=[]), dict(project_guid=''), dict(project_guid='other-project')):
-                with self.subTest(invalid=invalid):
-                    receipt = self.receipt(op)
-                    receipt['readback'].update(invalid)
-                    with self.assertRaises(ValueError):
-                        self.bridge.acknowledge(receipt)
-                    self.assertEqual(_sha(self.copy), self.digest)
-            with self.assertRaises(ValueError):
-                self.bridge.acknowledge(dict(self.receipt(op), status='applied'))
-            self.bridge.acknowledge(self.receipt(op))
-            self.assertEqual(result.result(timeout=3), 1)
-        self.assertFalse(self.copy.exists())
-        self.assertEqual(_sha(self.keeper), self.digest)
-        self.assertEqual(dup.review(self.project)['groups'], [])
-        reopened = PremiereBridge(self.project)
-        following = reopened.queue_snapshot()
-        asset, = following['assets']
-        self.assertEqual(asset['path'], str(self.keeper))
-        self.assertEqual(asset['native_aliases'],[dict(asset_id='second',relative_path='20261211/Card B/shot.mp4')])
-        self.bridge.acknowledge(self.receipt(following))
-        command = self.bridge.queue_command('reveal',[dict(asset_id='second',start=1,end=2)])
-        self.assertEqual(command['command']['ranges'][0]['asset_id'],'first')
-        self.assertEqual([n['text'] for n in asset['notes']], ['Keep the wide shot'])
-        self.assertEqual([t['name'] for t in asset['tags']], ['Station'])
-
-    def test_keeper_replaced_while_premiere_saving_preserves_copy(self):
-        self.saved_before_verification()
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            result, op = self.start_cleanup(pool)
-            self.keeper.write_bytes(b'different footage')
-            self.bridge.acknowledge(self.receipt(op))
-            try:
-                self.assertEqual(result.result(timeout=3), 0)
-            except (ValueError, RuntimeError):
-                pass  # Rejecting a stale plan is also safe.
-        self.assertEqual(_sha(self.copy), self.digest)
-        self.assertEqual(self.keeper.read_bytes(), b'different footage')
+        self.bridge.queue_relink([dict(asset_id='second',keeper_id='first',sha256=self.digest,
+                                      path=str(self.keeper),old_path=str(self.copy),duration=12)])
+        op = self.bridge.next_operation(self.pair['token'],self.pair['native_project_path'])
+        for invalid in (dict(aliases=[]),dict(aliases=[dict(asset_id='first', path=str(self.keeper))]),
+                        dict(aliases=[dict(asset_id='second', path=str(self.copy))]),
+                        dict(remaining_paths=[str(self.copy)]), dict(relinked=False),
+                        dict(assets=[]), dict(project_guid=''), dict(project_guid='other-project')):
+            with self.subTest(invalid=invalid):
+                receipt = self.receipt(op)
+                receipt['readback'].update(invalid)
+                with self.assertRaises(ValueError):
+                    self.bridge.acknowledge(receipt)
+        self.bridge.acknowledge(self.receipt(op))
+        self.assertEqual(self.delete(),1)
+        self.assert_redirect(self.bridge.queue_snapshot())
 
     def test_interruption_after_unlink_rebuilds_inventory_without_reimport(self):
         self.saved_before_verification()
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            result, op = self.start_cleanup(pool)
-            with patch.object(dup, '_catalog', side_effect=OSError('disk full')):
-                self.bridge.acknowledge(self.receipt(op))
-                with self.assertRaisesRegex(OSError, 'disk full'):
-                    result.result(timeout=3)
+        with patch.object(dup, '_catalog', side_effect=OSError('disk full')):
+            with self.assertRaisesRegex(OSError, 'disk full'):
+                self.delete()
         self.assertFalse(self.copy.exists())
         with _lock(self.notes):
             dup.recover_locked(self.project)
             dup.recover_locked(self.project)
-        self.assertEqual(_sha(self.keeper), self.digest)
-        following = PremiereBridge(self.project).queue_snapshot()
-        self.assertEqual([a['path'] for a in following['assets']], [str(self.keeper)])
-
-    def test_late_save_after_timeout_cannot_authorize_next_attempt(self):
-        self.saved_before_verification()
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            result, late = self.start_cleanup(pool)
-            with self.assertRaisesRegex(ValueError, 'Premiere'):
-                result.result(timeout=3)
-            self.assertEqual(self.bridge.operation_status(late['operation_id'])['status'], 'cancelled')
-            result, fresh = self.start_cleanup(pool)
-            self.assertNotEqual(fresh['operation_id'], late['operation_id'])
-            self.bridge.acknowledge(self.receipt(late))
-            self.assertEqual(self.bridge.operation_status(fresh['operation_id'])['status'], 'queued')
-            self.assertEqual(_sha(self.copy), self.digest)
-            self.bridge.acknowledge(self.receipt(fresh))
-            self.assertEqual(result.result(timeout=3), 1)
-        self.assertEqual(_sha(self.keeper), self.digest)
-        self.assertFalse(self.copy.exists())
+        self.assert_redirect(PremiereBridge(self.project).queue_snapshot())

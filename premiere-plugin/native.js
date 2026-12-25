@@ -1,5 +1,5 @@
 'use strict';
-const BUILD_ID='native-1cda5f04b078';
+const BUILD_ID='native-f7e435a293c0';
 // Deterministic native adapter. Source descriptions and transcripts are data.
 const NS='http://ns.adobe.com/premierePrivateProjectMetaData/1.0/';
 // Custom schema fields use their exact registered name; Column.* is for built-ins.
@@ -39,7 +39,30 @@ function linkedMicrophone(a){
   /^[A-Za-z0-9_-]+::.+/.test(a.asset_id)&&/[.]wave?$/i.test(a.path)&&
   a.path===root+'/'+a.relative_path&&!a.path.slice(1).split('/').some(p=>!p||p==='.'||p==='..');
 }
-function validate(e){if(e?.projection_version!=null&&![1,2,3].includes(e.projection_version)&&!(e.projection_version===4&&e.relink===true&&!e.command))throw Error('Unsupported native projection version');if(!e||e.protocol!==1||typeof e.project_id!=='string'||!e.project_id||!Number.isInteger(e.revision)||e.revision<1||!e.operation_id||!e.desired_hash||!Array.isArray(e.assets)||e.assets.length>10000||typeof e.native_project_path!=='string'||!e.native_project_path.startsWith('/')||!e.native_project_path.endsWith('.prproj'))throw Error('Invalid bridge request');const seen=new Set();for(const a of e.assets){if(!a.asset_id||seen.has(a.asset_id)||typeof a.path!=='string'||!a.path.startsWith('/')||(e.projection_version!==4&&(!Number.isFinite(a.duration)||a.duration<=0)))throw Error('Invalid asset');seen.add(a.asset_id);if(e.project_root&&(a.path!==e.project_root&&!a.path.startsWith(e.project_root+'/'))&&!linkedMicrophone(a))throw Error('Source lies outside paired Field Lab project');for(const m of a.markers||[])if(!m.id||typeof m.name!=='string'||!Number.isFinite(m.start)||!Number.isFinite(m.end)||m.start<0||m.end<m.start||m.end>a.duration+0.05)throw Error('Invalid marker range');for(const t of a.tags||[])token(t.id);}validateTakes(e);return e;}
+// Each retired master may already point to an earlier keeper if several
+// rounds of cleanup took place between project saves.
+function redirectsFor(e){
+ const redirects=new Map(),live=new Set(e.assets.map(a=>a.asset_id));
+ for(const keeper of e.assets){
+  const oldPaths=new Set();
+  for(const alias of keeper.native_aliases||[]){
+   if(!alias.redirect)continue;
+   const linked=linkedMicrophone(keeper), root=linked?keeper.microphone_root:e.project_root;
+   const scope=linked?keeper.asset_id.split('::')[0]+'::':'';
+   const content=String(keeper.content_id||'');
+   const old=root+'/'+alias.relative_path;
+   if(alias.redirect!==true||typeof alias.asset_id!=='string'||!alias.asset_id||!alias.asset_id.startsWith(scope)||live.has(alias.asset_id)||redirects.has(alias.asset_id)||
+      !/^[a-f0-9]{64}$/.test(content.startsWith(scope)?content.slice(scope.length):content)||typeof root!=='string'||!root.startsWith('/')||
+      typeof alias.relative_path!=='string'||keeper.path!==root+'/'+keeper.relative_path||
+      old===keeper.path||[old,keeper.path].some(p=>p.slice(1).split('/').some(v=>!v||v==='.'||v==='..')))
+    throw Error('Refresh the Library before reconnecting the original clips.');
+   oldPaths.add(old);
+   redirects.set(alias.asset_id,{keeper,alias,oldPaths});
+  }
+ }
+ return redirects;
+}
+function validate(e){if(e?.projection_version!=null&&![1,2,3].includes(e.projection_version)&&!(e.projection_version===4&&e.relink===true&&!e.command))throw Error('Unsupported native projection version');if(!e||e.protocol!==1||typeof e.project_id!=='string'||!e.project_id||!Number.isInteger(e.revision)||e.revision<1||!e.operation_id||!e.desired_hash||!Array.isArray(e.assets)||e.assets.length>10000||typeof e.native_project_path!=='string'||!e.native_project_path.startsWith('/')||!e.native_project_path.endsWith('.prproj'))throw Error('Invalid bridge request');const seen=new Set();for(const a of e.assets){if(!a.asset_id||seen.has(a.asset_id)||typeof a.path!=='string'||!a.path.startsWith('/')||(e.projection_version!==4&&(!Number.isFinite(a.duration)||a.duration<=0)))throw Error('Invalid asset');seen.add(a.asset_id);if(e.project_root&&(a.path!==e.project_root&&!a.path.startsWith(e.project_root+'/'))&&!linkedMicrophone(a))throw Error('Source lies outside paired Field Lab project');for(const m of a.markers||[])if(!m.id||typeof m.name!=='string'||!Number.isFinite(m.start)||!Number.isFinite(m.end)||m.start<0||m.end<m.start||m.end>a.duration+0.05)throw Error('Invalid marker range');for(const t of a.tags||[])token(t.id);}validateTakes(e);redirectsFor(e);return e;}
 function ownership(project,id){return '\n\n[Field Lab '+project+':'+id+']';}
 function transcriptInfo(value){try{const doc=typeof value==='string'?JSON.parse(value):value;if(!doc||!Array.isArray(doc.segments))return null;const words=doc.segments.flatMap(segment=>Array.isArray(segment.words)?segment.words:[]).filter(word=>word.type==='word'&&typeof word.text==='string'&&word.text.trim());if(!words.length||words.some(word=>!Number.isFinite(word.start)||!Number.isFinite(word.duration)||word.start<0||word.duration<0))return null;const speakerNames=new Map((doc.speakers||[]).map(s=>[s.id,String(s.name||'')]));const wordSpeakers=doc.segments.flatMap(segment=>(Array.isArray(segment.words)?segment.words:[]).filter(word=>word.type==='word'&&typeof word.text==='string'&&word.text.trim()).map(()=>segment.speaker==null?'':speakerNames.has(segment.speaker)?speakerNames.get(segment.speaker):null));if(wordSpeakers.some(name=>name===null))return null;return {language:doc.language||null,word_count:words.length,speakers:(doc.speakers||[]).map(s=>({id:s.id,name:s.name})),words,wordSpeakers};}catch{return null;}}
 function transcriptSummary(value){const info=transcriptInfo(value);if(!info)return {verified:false,word_count:0};return {verified:true,language:info.language,word_count:info.word_count,speakers:info.speakers,first_text:info.words[0].text,last_text:info.words[info.words.length-1].text,first_start:info.words[0].start,last_end:info.words[info.words.length-1].start+info.words[info.words.length-1].duration};}
@@ -120,22 +143,26 @@ function nativeAdapter(ppro,xmp,ownershipStore){
  // only when the current request uniquely names that exact new path.
  function evidence(e,identity={}){
   const prior=new Map((e.base_readback?.assets||[]).map(a=>[a.asset_id,a.path]));
+  const redirects=redirectsFor(e);
   const queued=new Map(),seen=new Set(),paths=new Set(),matched=[],aliases=new Set();
   const pending=new Set(),oldPaths=new Set(prior.values());
   for(const a of e.assets){
    queued.set(a.asset_id,a.path);
    if(!prior.has(a.asset_id)&&!oldPaths.has(a.path))pending.add(a.path);
    for(const alias of a.native_aliases||[]){
-    queued.set(alias.asset_id,a.path);
+    if(!alias.redirect)queued.set(alias.asset_id,a.path);
+    else pending.add((linkedMicrophone(a)?a.microphone_root:e.project_root)+'/'+alias.relative_path);
     aliases.add(alias.asset_id);
    }
   }
   async function inspect(clip,owner,id,m){
    const path=await clip.getMediaFilePath();
    if(!owner&&!id&&!m.read('FieldLabManifest'))return pending.delete(path);
-   if(owner!==e.project_id||!id||seen.has(id)||!path)return false;
+   if(owner!==e.project_id||!id||seen.has(id)||(!path&&!redirects.has(id)))return false;
    seen.add(id);
    if(queued.has(id)&&queued.get(id)!==path)return false;
+   // A redirect may be offline, already repaired, or manually relinked.
+   // It must belong to this project but never counts as proof of identity.
    // An authorized relink can move an old master to its keeper between
    // snapshots. It has no independent evidence at its former location.
    if(prior.has(id)&&!aliases.has(id)){
@@ -261,6 +288,75 @@ function nativeAdapter(ppro,xmp,ownershipStore){
   if(e.assets.some(a=>a.imported&&!verified.has(a.asset_id)))throw Error('Check the original clips in the paired project. Both files are still on disk.');
   return {status:'saved',readback:{assets:e.assets.map(({asset_id,path})=>({asset_id,path})),aliases:[...verified.values()],project_guid:guid,remaining_paths:[],relinked:true}};
  }
+ // Look outside Media only for retired masters missing from that bin. An
+ // editor may have moved them. Never import a missing alias or move one back.
+ async function findMoved(root,mapped,redirects,e,checkpoint){
+  const missing=new Set([...redirects.keys()].filter(id=>!mapped.has(id)));
+  if(!missing.size)return;
+  const possible=new Set();
+  for(const id of missing){
+   const {keeper,oldPaths}=redirects.get(id);
+   if(possible.has(keeper.path))continue;
+   possible.add(keeper.path);
+   for(const path of oldPaths)possible.add(path);
+  }
+  const visited=new Set();
+  async function visit(folder,managed=false){
+   const key=projectItem(folder).getId?.();
+   if(key&&visited.has(key))return;
+   if(key)visited.add(key);
+   for(const item of await folder.getItems()){
+    if(!missing.size)return;
+    await checkpoint();
+    const clip=castClip(item);
+    if(!clip){
+     if(managed&&['Media','Tags'].includes(item.name))continue;
+     const child=castFolder(item);
+     if(child)await visit(child,folder===root&&item.name==='Field Lab');
+     continue;
+    }
+    if(await clip.isSequence())continue;
+    // Avoid parsing metadata for unrelated media in an editor's own bins.
+    const path=await clip.getMediaFilePath();
+    if(path&&!possible.has(path))continue;
+    const meta=await metadata(clip),id=meta.read('FieldLabAssetId');
+    if(!missing.has(id)||meta.read('FieldLabProjectId')!==e.project_id)continue;
+    mapped.set(id,{clip});
+    missing.delete(id);
+   }
+  }
+  await visit(root);
+ }
+ async function reconnect(e,mapped,redirects,checkpoint,expanded,conflicts){
+  const manual=new Map();
+  for(const [id,{keeper,alias,oldPaths}] of redirects){
+   const clip=mapped.get(id)?.clip;
+   if(!clip)continue;
+   await checkpoint();
+   const meta=await metadata(clip);
+   if(meta.read('FieldLabProjectId')!==e.project_id||meta.read('FieldLabAssetId')!==id||await clip.isSequence())
+    throw Error('Check the original clip in the paired Premiere project.');
+   const current=await clip.getMediaFilePath();
+   if(current!==keeper.path&&!oldPaths.has(current)&&(current||!await clip.isOffline())){
+    // Respect a link the editor chose. Its metadata belongs to that edit.
+    manual.set(id,keeper.asset_id);
+    continue;
+   }
+   if(current!==keeper.path||await clip.isOffline()){
+    const message='In Premiere, use Link Media to reconnect '+clip.name+' to '+keeper.path+', then retry sync.';
+    await checkpoint(true);
+    try{
+     if(!await clip.canChangeMediaPath()||await clip.getMediaFilePath()!==current||
+        !await clip.changeMediaFilePath(keeper.path,false)||
+        await clip.getMediaFilePath()!==keeper.path||await clip.isOffline())throw Error(message);
+    }catch{throw Error(message);}
+   }
+   const asset={...keeper,asset_id:id,relative_path:alias.relative_path,alias:true};
+   conflicts.push(...checkConflicts(await snapshotAsset(clip,asset,e.project_id),asset));
+   expanded.push(asset);
+  }
+  return manual;
+ }
  async function apply(e,progress=async()=>{},active,confirmation){
   const project=active||await ppro.Project.getActiveProject();
   const identity=await checkIdentity(e,project,confirmation);
@@ -327,10 +423,12 @@ function nativeAdapter(ppro,xmp,ownershipStore){
  await inventory(media,'');
  // Keep each existing master (and every cut using it) in the metadata pass.
  // An alias must already exist. Never manufacture a replacement for a missing edit.
+ const redirects=redirectsFor(e);
  const expanded=[];
  for(const asset of e.assets){
   expanded.push(asset);
   for(const alias of asset.native_aliases||[]){
+   if(alias.redirect)continue;
    if(!mapped.has(alias.asset_id))throw Error('Check the linked clip in the Field Lab media bin before syncing.');
    expanded.push({...asset,asset_id:alias.asset_id,relative_path:alias.relative_path,alias:true});
   }
@@ -403,7 +501,13 @@ function nativeAdapter(ppro,xmp,ownershipStore){
    newMasters.add(asset.asset_id);
   }
  }
+ // Import keepers before changing links, so a redirected master cannot be
+ // mistaken for a just-imported keeper in the same folder.
+ await findMoved(root,mapped,redirects,e,checkpoint);
+ const manual=await reconnect(e,mapped,redirects,checkpoint,expanded,conflicts);
+ if(conflicts.length)return {status:'conflict',message:'Premiere edits need review',readback:{conflicts}};
  const report={assets:[],bins:[],capabilities:{native_transcript:!!ppro.Transcript?.importFromJSON,smart_bins:typeof tagsBin.createSmartBinAction==='function'},native_project_guid:identity.observed};
+ if(manual.size)report.manual_links=[...manual].map(([asset_id,keeper_id])=>({asset_id,keeper_id}));
  for(const [index,asset] of expanded.entries()){
   if(index%BATCH===0)await progress('metadata',index,expanded.length);
   await checkpoint();
@@ -453,7 +557,13 @@ function nativeAdapter(ppro,xmp,ownershipStore){
    for(const item of await bin.getItems()){
     await checkpoint();
     const clip=castClip(item);
-    if(clip)paths.push(await clip.getMediaFilePath());
+    if(!clip)continue;
+    const path=await clip.getMediaFilePath();
+    if(manual.size&&!expected.has(path)){
+     const meta=await metadata(clip);
+     if(meta.read('FieldLabProjectId')===e.project_id&&manual.has(meta.read('FieldLabAssetId')))continue;
+    }
+    paths.push(path);
    }
    const actual=new Set(paths);
    const extra=paths.some(path=>!expected.has(path));

@@ -1,5 +1,5 @@
 'use strict';
-const BUILD_ID='commands-55b4cc98024f';
+const BUILD_ID='commands-7f7d2be7b020';
 // Bounded native navigation/selects. This path never refreshes source metadata.
 const {stable}=require('./native-values.js');
 function commandAdapter(ppro,helpers){
@@ -30,6 +30,24 @@ function commandAdapter(ppro,helpers){
   const close=(a,b)=>Math.abs(a-b)<=.022;
   const assets=new Map(e.assets.map(a=>[a.asset_id,a]));
   const existing=new Map(),names=new Set(),results=[],deferred=[];
+  // A cleanup can change both the camera and microphone IDs in the hash
+  // for a take. Resolve the saved manifest in memory only. Keep the editor's
+  // sequence (including its name and edits) and verify its actual tracks below.
+  const redirects=new Map(),redirectedTakes=new Map();
+  for(const asset of e.assets)for(const alias of asset.native_aliases||[]){
+   if(alias.redirect)redirects.set(alias.asset_id,asset.asset_id);
+  }
+  const canonical=id=>redirects.get(id)||id;
+  function resolveTake(manifest){
+   const camera=manifest.command.ranges?.[0],ids=manifest.mic_ids;
+   if(!camera||!Array.isArray(ids)||(!redirects.has(camera.asset_id)&&!ids.some(id=>redirects.has(id))))return false;
+   camera.asset_id=canonical(camera.asset_id);
+   manifest.mic_ids=ids.map(canonical);
+   const timings=manifest.mic_timing;
+   manifest.mic_timing=Object.fromEntries(ids.map(id=>[canonical(id),timings?.[id]]));
+   if(manifest.extension?.added)manifest.extension.added=manifest.extension.added.map(canonical);
+   return true;
+  }
   let output;
   try{
    output=await ensureBin(project,managed,'Synced Takes');
@@ -41,6 +59,11 @@ function commandAdapter(ppro,helpers){
     if(meta.read('FieldLabProjectId')!==e.project_id)continue;
     const manifest=JSON.parse(meta.read('FieldLabManifest')||'{}');
     if(manifest.command?.kind!=='sync')continue;
+    if(resolveTake(manifest)){
+     const camera=manifest.command.ranges[0].asset_id;
+     if(!redirectedTakes.has(camera))redirectedTakes.set(camera,[]);
+     redirectedTakes.get(camera).push({sequence,manifest});
+    }
     const key=manifest.operation_id;
     existing.set(key,existing.has(key)?null:{sequence,manifest});
    }
@@ -125,13 +148,30 @@ function commandAdapter(ppro,helpers){
    }
    return {sequence,manifest,placements,extension:{cuts,added,base}};
   }
-  for(const [index,take] of e.synced_takes.entries()){
+  for(const [index,requested] of e.synced_takes.entries()){
+   let take=requested;
    await checkpoint();
    await progress('takes',index,e.synced_takes.length);
    let reason='assembly';
    try{
     const camera=assets.get(take.camera_id),operation='sync-'+take.id;
-    const prior=existing.get(operation);
+    let prior=existing.get(operation);
+    if(!prior&&prior!==null&&redirectedTakes.has(take.camera_id)){
+     const byId=new Map(take.mics.map(m=>[m.asset_id,m]));
+     const matches=redirectedTakes.get(take.camera_id).filter(({manifest})=>
+      manifest.mic_ids.length===byId.size&&new Set(manifest.mic_ids).size===byId.size&&
+      manifest.mic_ids.every(id=>byId.has(id)&&
+       (!manifest.mic_timing[id]||stable(manifest.mic_timing[id])===stable(timing(byId.get(id))))));
+     if(matches.length>1)prior=null;
+     else if(matches.length){
+      prior=matches[0];
+      if(prior.manifest.mic_ids.some(id=>!prior.manifest.mic_timing[id])){
+       reason='review';throw Error('Review the original synced take.');
+      }
+      // Keeper filenames may sort differently. Preserve the original track order.
+      take={...take,mics:prior.manifest.mic_ids.map(id=>byId.get(id))};
+     }
+    }
     if(prior===null){reason='review';throw Error('Two copies of this take');}
     const title=camera.name.replace(/\.[^.]+$/,'')+' · Synced · '+take.id.slice(0,6);
     const conflict=()=>{reason='review';throw Error('Existing edits have been kept.');};

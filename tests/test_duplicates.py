@@ -94,7 +94,7 @@ class DuplicateSafety(unittest.TestCase):
         self.assertEqual(self.src.read_bytes(), b'new media')
         self.assertEqual(_sha(next(self.folder.glob('*.bin'))),self.digest)
 
-    def test_reference_and_unknown_backup_block_changes(self):
+    def test_unpaired_premiere_reference_allows_deletion_but_not_legacy_quarantine(self):
         with self.assertRaises(ValueError):
             dup.change(self.project,{**self.move,'confirmed':False})
         with ProjectStore(self.db,'project') as store:
@@ -103,11 +103,12 @@ class DuplicateSafety(unittest.TestCase):
                 (json.dumps({'assets':[{'asset_id':'another-id','path':str(self.src)}]}),))
             store.db.commit()
         self.assertEqual(dup.review(self.project)['groups'][0]['keep'],'keeper')
-        with self.assertRaises(ValueError):
-            dup.change(self.project,self.deletion(['copy']))
         with self.assertRaisesRegex(ValueError, 'Premiere'):
             dup.change(self.project,self.move)
         self.verify()
+        self.assertEqual(dup.change(self.project,self.deletion(['copy'])),1)
+        self.assert_removed_only({'copy'})
+        self.assertEqual(self.redirects(),{'copy':'keeper'})
 
     def test_changed_keeper_bad_digest_and_lock(self):
         with _analysis_lock(self.notes):
@@ -170,6 +171,7 @@ class DuplicateSafety(unittest.TestCase):
         self.assertEqual(code, 200, reply[:250])
         self.assertEqual(json.loads(reply)['removed'], len(selected))
         self.assert_removed_only(set(selected))
+        self.assertEqual(self.redirects(),dict.fromkeys(selected,'keeper'))
         self.assertEqual(call(request=request, token=view['token'])[0], 409)
         self.assert_removed_only(set(selected))
 
@@ -232,8 +234,9 @@ class DuplicateSafety(unittest.TestCase):
         self.assertEqual([t['name'] for t in op['assets'][0]['tags']],['Original','Fish'])
         self.restore()
         bridge.queue_snapshot()
-        group = dup.review(self.project)['groups'][0]
-        self.assertEqual([copy['premiere'] for copy in group['copies']], [True, False])
+        with patch.object(dup, '_references', side_effect=AssertionError('Unexpected Premiere history scan')):
+            group = dup.review(self.project)['groups'][0]
+            self.assertEqual([copy['delete'] for copy in group['copies']], [False, True])
         with self.assertRaisesRegex(ValueError,'Premiere'):
             dup.change(self.project,self.move)
         self.assertEqual(_sha(self.src),self.digest)
@@ -253,6 +256,48 @@ class DuplicateSafety(unittest.TestCase):
                 next(iter(self.paths.values())), asset_id=key, stat=_stat(path))
         atomic_json(self.notes/'state.json', dict(paths=self.paths, legacy_data='preserve'))
         _catalog(self.notes, self.identity, self.paths)
+
+    def redirects(self):
+        with ProjectStore(self.db,'project') as store:
+            return dict(store.db.execute('SELECT asset,keeper FROM premiere_redirects'))
+
+    def test_paired_paused_delete_wakes_journal_and_lists_only_available_survivors(self):
+        from ditnotes.premiere_bridge import PremiereBridge
+        for record in self.paths.values():
+            record['duration'] = 12
+        self.add_recopies(['third'])
+        bridge = PremiereBridge(self.project)
+        bridge.prepare(self.project/'fixture.prproj')
+        op = bridge.queue_snapshot()
+        receipt = {key:op[key] for key in ('protocol','project_id','operation_id','desired_hash','native_project_path')}
+        bridge.acknowledge(dict(receipt,status='error',message='Premiere is offline'))
+        self.assertEqual(bridge.status()['state'],'error')
+        self.assertEqual(dup.change(self.project,self.deletion(['copy'])),1)
+        self.assert_removed_only({'copy'})
+        with ProjectStore(self.db,'project') as store:
+            self.assertEqual(store.db.execute("SELECT value FROM premiere_bridge_meta WHERE key='redirect_refresh'").fetchone()[0],'1')
+        view=dup.review(self.project)
+        self.assertTrue(view['paired'])
+        self.assertIsNone(view['waiting_for_sync'])
+        self.assertEqual(view['redirects'],[dict(path=str(self.src.relative_to(self.project)),
+                                                keep=str(self.keep.relative_to(self.project)))])
+        self.keep.write_bytes(b'unrelated')
+        self.assertEqual(dup.review(self.project)['redirects'],[])
+
+    def test_new_earlier_ingest_redirects_chains_directly(self):
+        self.assertEqual(dup.change(self.project,self.deletion()),1)
+        earlier=self.project/'20261211/Card 0/DCIM/old.mp4'
+        earlier.parent.mkdir(parents=True)
+        earlier.write_bytes(self.keep.read_bytes())
+        state=json.loads((self.notes/'state.json').read_text())
+        state['paths'][str(earlier.relative_to(self.project))]=dict(
+            self.paths[str(self.keep.relative_to(self.project))], asset_id='earliest',stat=_stat(earlier))
+        atomic_json(self.notes/'state.json',state)
+        _catalog(self.notes,self.identity,state['paths'])
+        self.assertEqual(dup.change(self.project,self.deletion(['keeper'])),1)
+        self.assertEqual(self.redirects(),{'copy':'earliest','keeper':'earliest'})
+        self.assertEqual([row['keep'] for row in dup.review(self.project)['redirects']],
+                         [str(earlier.relative_to(self.project))]*2)
 
     def assert_removed_only(self, removed, restored=()):
         remaining = json.loads((self.notes/'state.json').read_text())['paths']
@@ -329,6 +374,7 @@ class DuplicateSafety(unittest.TestCase):
             dup.recover_locked(self.project)
             dup.recover_locked(self.project)
         self.assertEqual(len(deleted), 1)
+        self.assertEqual(self.redirects(), {deleted[0]:'keeper'})
         self.assertFalse(list(self.folder.glob('*.bin')))
         with self.assertRaises(ValueError):
             dup.change(self.project, request)
@@ -337,6 +383,7 @@ class DuplicateSafety(unittest.TestCase):
         self.assertEqual(set(self.deletion()['selected']), {'copy','fourth'} | restored)
         self.assertEqual(dup.change(self.project, self.deletion(list(restored))), 1)
         self.assert_removed_only({'third','fifth'})
+        self.assertEqual(self.redirects(),{'third':'keeper','fifth':'keeper'})
 
     def audio_fixture(self, original, copied):
         for video,key,choices in ((self.src,'mic-copy',copied),(self.keep,'mic',original)):
@@ -482,9 +529,39 @@ class DuplicateSafety(unittest.TestCase):
                 self.verify()
                 self.assertEqual(self.deletion()['selected'], ['copy'])
 
+    def test_ordinary_exception_on_second_unlink_settles_first_copy_only(self):
+        self.add_recopies(['third','fourth'])
+        request = self.deletion(['copy','third'])
+        unlink = Path.unlink
+        def interrupt(path,*args,**kwargs):
+            if path.suffix=='.bin':
+                journal=json.loads((self.folder/'cleanup.json').read_text())
+                if path.stem == journal['items'][1]['id']:
+                    raise OSError('Interrupted')
+            return unlink(path,*args,**kwargs)
+        with patch.object(Path,'unlink',interrupt), self.assertRaises(OSError):
+            dup.change(self.project,request)
+        self.assertFalse((self.folder/'cleanup.json').exists())
+        self.assertEqual(self.redirects(),{'copy':'keeper'})
+        self.assert_removed_only({'copy'},restored={'third'})
+
+    def test_reoccupied_path_after_state_write_preserves_new_media_and_old_id(self):
+        with patch.object(dup, '_catalog', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            dup.change(self.project, self.deletion())
+        self.src.write_bytes(b'new recording')
+        # Preserve the retired asset ID. A same-name file makes a manual path hint ambiguous.
+        self.assertEqual(dup.review(self.project)['redirects'], [])
+        self.assertEqual(self.redirects(), {'copy':'keeper'})
+        self.assertEqual(self.src.read_bytes(), b'new recording')
+        self.assertEqual(_sha(self.keep), self.digest)
+
     def test_crash_after_unlink_republishes_catalog(self):
         with patch.object(dup,'_catalog',side_effect=OSError), self.assertRaises(OSError):
             dup.change(self.project,self.deletion())
+        # The state file was already published before SQL rolled back.
+        self.assertNotIn(str(self.src.relative_to(self.project)),json.loads((self.notes/'state.json').read_text())['paths'])
+        self.assertEqual(len(dup.review(self.project)['redirects']),1)
+        self.assertEqual(self.redirects(),{'copy':'keeper'})
         with _lock(self.notes):
             dup.recover_locked(self.project)
             dup.recover_locked(self.project)

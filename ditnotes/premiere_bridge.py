@@ -116,6 +116,65 @@ def _projection_indexes(db):
     db.execute("INSERT OR IGNORE INTO premiere_bridge_meta VALUES('generation','1')")
 
 
+def _redirects(db, catalog):
+    # Only the live shoot inventory can supply trusted external microphone roots.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='premiere_redirects'").fetchone():
+        yield from db.execute('SELECT asset,content,relative_path,keeper FROM premiere_redirects ORDER BY asset')
+    yield from getattr(catalog, 'premiere_redirects', ())
+
+
+def _retire_stale_requests(db, catalog, project):
+    """Replace stale projections on the next tick, retaining immutable attempt evidence.
+
+    Cleanup commits a wake-up marker with the redirects. A remote microphone
+    can also disappear while its camera project's journal is already running.
+    Run inside the existing store transaction, once per cleanup or mic change.
+    """
+    external = getattr(catalog, 'premiere_redirects', ())
+    signature = digest(external) if external else None
+    markers = dict(db.execute("SELECT key,value FROM premiere_bridge_meta WHERE key IN ('redirect_refresh','remote_redirects')"))
+    if 'redirect_refresh' not in markers and (not signature or signature == markers.get('remote_redirects')):
+        return
+    db.execute("DELETE FROM premiere_bridge_meta WHERE key='redirect_refresh'")
+    if signature:
+        db.execute("INSERT OR REPLACE INTO premiere_bridge_meta VALUES('remote_redirects',?)", (signature,))
+    retired = {asset for asset, _, _, _ in _redirects(db, catalog)}
+    # The catalog may have been read just before cleanup committed. Keep a
+    # restored ID live only if its file actually exists on the right volume.
+    for item in catalog.get('assets', []):
+        if item['id'] in retired:
+            mic = getattr(catalog, 'microphones', {}).get(item['id'])
+            if (Path(mic[0] if mic else project) / item['relative_path']).is_file():
+                retired.remove(item['id'])
+    pending = db.execute("""SELECT operation_id,operation_kind,payload FROM premiere_bridge_operations
+        WHERE status NOT IN ('saved','cancelled') ORDER BY revision""").fetchall()
+    imported = None
+    unavailable = set(retired)
+    for op, kind, payload in pending:
+        request = json.loads(payload)
+        # Commands carry the entire library for context. Only their actual
+        # ranges are dependencies. Never replay potentially edited sequences
+        # under a new operation ID or discard unrelated commands.
+        sources = request['command']['ranges'] if kind == 'command' else request['assets']
+        if not any(a['asset_id'] in (unavailable if kind=='command' else retired) for a in sources):
+            continue
+        if kind == 'snapshot':
+            # A queued command can also rely on a brand new master that
+            # only this superseded snapshot was going to create.
+            if imported is None:
+                saved = db.execute("""SELECT payload FROM premiere_bridge_operations
+                    WHERE status='saved' AND operation_kind='snapshot' ORDER BY revision DESC LIMIT 1""").fetchone()
+                imported = {a['asset_id'] for a in json.loads(saved[0])['assets']} if saved else set()
+            unavailable.update(a['asset_id'] for a in sources if a['asset_id'] not in imported)
+        reason = ('A duplicate was removed. Open the result again after Premiere syncs.'
+                  if kind == 'command' else 'Refreshing Premiere links after duplicate cleanup.')
+        now = time.time()
+        db.execute("UPDATE premiere_bridge_operations SET status='cancelled',updated_at=? WHERE operation_id=?", (now,op))
+        db.execute("""INSERT INTO premiere_bridge_events(operation_id,event_type,payload,created_at)
+            VALUES(?,'cancelled',?,?)""", (op, canonical(dict(operation_id=op,reason=reason,cancelled_at=now)), now))
+    db.execute("INSERT OR REPLACE INTO premiere_bridge_meta VALUES('redirect_snapshot','1')")
+
+
 def _synced_takes(source_assets, assets):
     """Resolve Library overlaps to the same masters retained after duplicate cleanup."""
     originals = {a['id']: a for a in source_assets}
@@ -236,6 +295,8 @@ def build_snapshot(project, catalog, store):
     seen = set()
     keepers = {a.get('content_id') for a in source_assets
                if a.get('copy_rank') == 0 and a.get('duration') and not a.get('provisional')}
+    redirects = list(_redirects(store.db, catalog))
+    targets = {keeper for _, _, _, keeper in redirects}
     # A clip imported before hashing still needs its updates while cleanup
     # is pending. Only suppress never-imported or already redirected paths.
     imported, linked = set(), set()
@@ -246,7 +307,7 @@ def build_snapshot(project, catalog, store):
         if item.get('projection') == 'dji-dual-fisheye':
             continue
         if (item.get('copy_rank', 0) and item.get('content_id') in keepers
-                and (item['id'] not in imported or item['id'] in linked)):
+                and item['id'] not in targets and (item['id'] not in imported or item['id'] in linked)):
             continue
         asset_id = str(item['id'])
         if asset_id in seen:
@@ -314,12 +375,32 @@ def build_snapshot(project, catalog, store):
                        'transcript_json': native_transcript, 'transcript_status': transcript_status,
                        'visible_people': [{'id': f, 'name': faces[f].get('name')} for f in visible if f in faces],
                        'speakers': [{'id': p, 'name': people[p].get('name')} for p in speakers if p in people]})
+    exported = {a['asset_id']:a for a in assets}
+    canonical = {a['content_id']:exported[a['id']] for a in source_assets
+                 if a.get('copy_rank') == 0 and a['id'] in exported}
+    for a in assets:
+        canonical.setdefault(a['content_id'],a)
+    # Old installations saved aliases after an explicit native relink.
+    # A new redirect may also describe a clip that never reached Premiere.
+    # Never require an import of that additional master.
+    retired = {alias for alias,_,_,_ in redirects}
+    for alias,content,relative,keeper in redirects:
+        target = exported.get(keeper)
+        if not target or alias in exported:
+            continue
+        mic = getattr(catalog, 'microphones', {}).get(keeper)
+        actual = mic[1]['original_content_id'] if mic else target['content_id']
+        if actual != content:
+            continue
+        target.setdefault('native_aliases', []).append(dict(asset_id=alias,relative_path=relative,redirect=True))
     if store.db.execute("SELECT 1 FROM sqlite_master WHERE name='premiere_aliases'").fetchone():
-        by_content = {a['content_id']:a for a in assets}
-        exported = {a['asset_id'] for a in assets}
         for alias,content,relative in store.db.execute('SELECT * FROM premiere_aliases ORDER BY asset'):
-            if content in by_content and alias not in exported:
-                by_content[content].setdefault('native_aliases', []).append(dict(asset_id=alias,relative_path=relative))
+            if content in canonical and alias not in exported and alias not in retired:
+                target = canonical[content]
+                linked = dict(asset_id=alias,relative_path=relative)
+                if target['asset_id'] in targets:
+                    linked['redirect'] = True
+                target.setdefault('native_aliases', []).append(linked)
     snapshot = {'project_id': store.project_id, 'project_root': str(project),
                 'projection_version': PREMIERE_PROJECTION_VERSION, 'assets': sorted(assets, key=lambda a: a['asset_id'])}
     takes = _synced_takes(source_assets, assets)
@@ -373,7 +454,8 @@ class PremiereBridge:
         return self._catalog_value
 
     def _store(self):
-        identity = self.catalog().get('project', {}).get('id')
+        catalog = self.catalog()
+        identity = catalog.get('project', {}).get('id')
         if not isinstance(identity, str) or not identity or identity == 'waiting-for-ingest':
             raise ValueError('An indexed project identity is required')
         store = ProjectStore(self.notes / 'project.sqlite3', project_id=identity)
@@ -413,6 +495,7 @@ class PremiereBridge:
                                          (packet, digest(json.loads(packet))))
                     store.db.execute("INSERT INTO premiere_bridge_meta VALUES('receipt_packets_seeded','1')")
                 _projection_indexes(store.db)
+                _retire_stale_requests(store.db, catalog, self.project)
         except BaseException:
             store.close()
             raise
@@ -547,10 +630,11 @@ class PremiereBridge:
                 row = store.db.execute("SELECT * FROM premiere_bridge_operations WHERE operation_kind='snapshot' ORDER BY revision DESC LIMIT 1").fetchone()
                 # A command or cleanup cannot establish ownership of a reopened
                 # project. Send one full snapshot even if the catalog is unchanged.
+                store.db.execute("DELETE FROM premiere_bridge_meta WHERE key='redirect_snapshot'")
                 refresh = store.db.execute("SELECT value FROM premiere_bridge_meta WHERE key='identity_refresh'").fetchone()
                 if refresh:
                     store.db.execute("DELETE FROM premiere_bridge_meta WHERE key='identity_refresh'")
-                if (retry_take is not None or not row or row['desired_hash'] != desired_hash
+                if (retry_take is not None or not row or row['status']=='cancelled' or row['desired_hash'] != desired_hash
                         or (refresh and row['revision'] < int(refresh[0]))):
                     operation_id = 'op_' + uuid.uuid4().hex
                     now = time.time()
@@ -581,12 +665,18 @@ class PremiereBridge:
             raise ValueError('Invalid native output name')
         if request_id is not None and (not isinstance(request_id, str) or not request_id or len(request_id) > 200):
             raise ValueError('Invalid command request ID')
+        with self._store() as store:
+            refresh = store.db.execute("SELECT 1 FROM premiere_bridge_meta WHERE key='redirect_snapshot'").fetchone()
+        if refresh:
+            self.queue_snapshot()
         catalog = self.catalog()
         with self._store() as store:
             with store._transaction():
                 config = self._config(store)
                 if not config:
                     raise ValueError('Pair a Premiere project first')
+                if store.db.execute("SELECT 1 FROM premiere_bridge_meta WHERE key IN ('redirect_snapshot','redirect_refresh')").fetchone():
+                    raise ValueError('Premiere links are updating. Try opening the result again in a moment.')
                 prior = store.db.execute("SELECT 1 FROM premiere_bridge_operations WHERE operation_kind='snapshot' AND status='saved' LIMIT 1").fetchone()
                 if not prior:
                     raise ValueError('Save the initial Premiere library synchronization before opening results')
@@ -595,7 +685,8 @@ class PremiereBridge:
                 desired = build_snapshot(self.project, catalog, store)
                 desired.pop('synced_takes', None)
                 known = {asset['asset_id']: asset for asset in desired['assets']}
-                by_content = {asset['content_id']:asset['asset_id'] for asset in desired['assets']}
+                by_content = {a['content_id']:a['id'] for a in catalog['assets']
+                              if a.get('copy_rank') == 0 and a['id'] in known}
                 redirects = {a['id']:by_content[a['content_id']] for a in catalog['assets']
                              if a.get('copy_rank') and a.get('content_id') in by_content}
                 redirects.update({alias['asset_id']:a['asset_id'] for a in desired['assets']
@@ -723,11 +814,13 @@ class PremiereBridge:
             baseline = _baseline(previous)
             if baseline and baseline.get('native_project_guid'):
                 request['base_readback'] = baseline
-        if retry:
-            # An old panel must not consume this retry before the new panel
-            # is installed. It compares the outer path before calling apply().
-            return dict(identity_request=request, native_project_path='the updated Field Lab panel',
-                        operation_id=row['operation_id'], revision=row['revision'])
+        redirects = any(alias.get('redirect') for a in request['assets'] for alias in a.get('native_aliases', []))
+        if redirects or retry:
+            # Older panels treat aliases as mandatory and cannot repair an
+            # offline master. They check the outer path before calling apply().
+            field = 'redirect_request' if redirects else 'identity_request'
+            return {field:request, 'native_project_path':'the updated Field Lab panel',
+                    'operation_id':row['operation_id'], 'revision':row['revision']}
         return request
 
     def next_operation(self, token, native_project_path):
@@ -1074,7 +1167,7 @@ class PremiereJournalWorker:
             provider = digest(catalog)
         return (PREMIERE_PROJECTION_VERSION, revision, provider, tuple(files))
 
-    def tick(self):
+    def tick(self, *, cleanup_only=False):
         if self.stop.is_set():
             return
         # Do not manufacture metadata storage for an unindexed project.
@@ -1096,7 +1189,9 @@ class PremiereJournalWorker:
         if receipt_signature != self._receipt_signature or missing_projection:
             self.bridge.reconcile()
             self._receipt_signature = receipt_signature
-        if self.stop.is_set():
+        # A previous primary only needs the cleanup snapshot and its receipt.
+        # Its other changes can wait until it is the active project again.
+        if self.stop.is_set() or (cleanup_only and 'redirect_snapshot' not in versions):
             return
         assets = self.bridge.catalog().get('assets', [])
         if assets and all(a.get('projection')=='dji-dual-fisheye' for a in assets):
@@ -1109,7 +1204,7 @@ class PremiereJournalWorker:
                 if store.db.execute("SELECT 1 FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled') LIMIT 1").fetchone():
                     return
         signature = self._input_signature()
-        if signature != self._source_signature or 'identity_refresh' in versions:
+        if signature != self._source_signature or 'identity_refresh' in versions or 'redirect_snapshot' in versions:
             self.bridge.queue_snapshot()
             self._source_signature = signature
         self.error = None
