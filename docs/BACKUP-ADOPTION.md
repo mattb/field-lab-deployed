@@ -10,7 +10,9 @@ Managed older releases use the documented candidate/activation process. If the M
 
 If earlier backup automation is installed, establish its status and wait for active copies to finish. Preserve its state, task exports and backup files. Do not invoke withdrawn commands or assume its old assignment records prove the current date-folder coverage. Do not delete old data or stop unrelated CCC tasks. Inspect each candidate task’s Preflight/Postflight controls in CCC: older endpoint-specific preflight scripts may reject the new original-source path. Preserve their exported configuration and script files; do not delete or bypass a guard. Prefer a new dedicated task if an older one cannot be confidently reconciled through supported UI. Inventory old task schedules and desktop/launch automation as well as the running process; retained old releases may still contain withdrawn commands. Explicitly identify any retired managed schedule/process that conflicts with the new tasks; explain and disable only the identified obsolete automation as part of the requested adoption, after preserving its configuration. If its ownership/outcome cannot be established, leave adoption pending.
 
-## 2. Update first
+## 2. Update only when requested
+
+For rotation on an existing compatible installation, use the active release, check the shortcut status and continue to section 3. Skip installation and activation. If the installed software lacks a required capability, explain what needs updating separately. The following update steps apply only to a requested software update with adoption.
 
 Read the NEW release's FIELD-UPDATE prompt and compatibility notes. Fetch that exact tag into a reviewed source checkout, preserving local modifications, prepare a candidate, check offline readiness and activate only when OffShoot/AI work is idle. Never edit an active release. Preserve project/shared metadata and previous code. Capability guards must pass. No new inference/model profile is required by this backup change.
 

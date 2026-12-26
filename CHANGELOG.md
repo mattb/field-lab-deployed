@@ -2,6 +2,10 @@
 
 Read the entries after the installed version through the selected target before updating. Version boundaries below were checked against Git commits, remote tag targets and published GitHub release metadata; dates for published releases use America/Los_Angeles. A withdrawn draft is not an install target. Detailed historical documents may describe development evidence rather than recipient-machine acceptance.
 
+## Unreleased
+
+- The [backup rotation guide](docs/BACKUP-ROTATION.md#short-requests-for-codex) gives Codex short requests for advance setup, switching disks and finishing an offline switch. It preserves the prepared date boundary across sessions. These are documentation and skill updates only. Offline backups use the prepared CCC task directly until the Desktop shortcut is rebound. No automatic switch, installation or change to existing tasks.
+
 ## v0.1.0-alpha.23 — 2026-12-25
 
 [Release notes](docs/RELEASE-v0.1.0-alpha.23.md) · [Changes since alpha.22](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.22...v0.1.0-alpha.23)

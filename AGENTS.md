@@ -98,6 +98,10 @@ Use atomic writes, bounded waits and quoted paths. Tests must use temporary appl
 - Verify portable source includes skills, helper scripts, native sources and referenced procedures. Test from a source seal/archive as well as the working tree; include interruption, replay, old-state preservation and wrong/missing-resource cases for update paths. Use disposable homes/Desktop folders and an independent buddy review for new integration behavior.
 - Get explicit user approval before pushing any changes or bumping any version number. Publish only after checks pass on the exact release commit and the user has requested publication. The changelog and release notes must distinguish completed automated checks from any real recipient setup still pending. Future updates must read all intervening changelog entries rather than assuming the previous published release is installed. Read history as evidence; execute only the selected target's migration scope, never cumulatively replay superseded configuration procedures.
 
+## Backup disk requests
+
+For “prepare my next backup disk”, “switch to my next backup disk” or “finish my offline backup switch”, follow [the rotation guide](docs/BACKUP-ROTATION.md#short-requests-for-codex) and [backup skill](.agents/skills/field-lab-backup/SKILL.md). Preparation keeps Desktop Backup and the outgoing task unchanged. Reuse saved preparations on later requests. A backup rotation does not change the ingest primary or update software.
+
 ## Multiple ingest primaries
 
 Read `docs/MULTI-PRIMARY.md` and the cutover skill for explicit primary changes. Local laptop caches of indices, metadata and previews are allowed. Preserve UUID ownership, per-primary assignment ledgers, old CCC task pairs and queued job scope. Reconnecting or browsing an old drive must never change active ingest or Desktop Backup. Pending cutovers block ordinary startup until target validation and acceptance complete. Never bypass this by editing the registry. Cache availability is not source availability or backup verification. Use temporary roots and injected disk/app identities when testing; do not adopt or configure the developer machine implicitly.

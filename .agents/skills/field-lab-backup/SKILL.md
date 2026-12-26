@@ -1,6 +1,6 @@
 ---
 name: field-lab-backup
-description: Plan and configure Carbon Copy Cloner date-filter backup rotation using supported CCC UI. Use for allocating dated ingest folders across smaller disks, creating the next backup set or reviewing backup coverage. CCC alone copies original media.
+description: Prepare the next backup disk without switching, rotate now, or finish an offline switch using Carbon Copy Cloner date filters. Use for allocating dated ingest folders across smaller disks, creating the next backup set or reviewing backup coverage. CCC alone copies original media.
 ---
 
 # Date-filter backup rotation
@@ -8,6 +8,14 @@ description: Plan and configure Carbon Copy Cloner date-filter backup rotation u
 Read the checkout's `AGENTS.md` and [rotation procedure](../../../docs/BACKUP-ROTATION.md). Preserve unrelated tasks, originals, operator metadata and existing backup records. CCC alone reads original media and makes backup copies. Do not introduce another copy engine or reorganize the primary to match disks. Never reverse engineer CCC or edit its private preferences/databases/task files.
 
 For first setup or adoption from an older install, read [adoption and migration](../../../docs/BACKUP-ADOPTION.md) before planning a rotation. Activate the new release first; its backup-shortcut commands dispatch through the active installed code. Find the verified source checkout as described by the main Field Lab skill if this skill was globally installed; documentation links are relative to the repository copy.
+
+## Choose the requested action
+
+Follow [Short requests for Codex](../../../docs/BACKUP-ROTATION.md#short-requests-for-codex) for **prepare**, **switch now** or **finish offline**. A rotation alone never authorizes a software update or primary change. Check for a pending rotation and the private preparation note beside the active ledger before planning.
+
+- Prepare only the incoming task. Save the exact exclusions and offline instructions. Registration is separate from selection. Stop before changing the outgoing task, promoting assignments, setting current or binding Backup.
+- For a switch, reuse an existing preparation. After offline use, reconcile the saved boundary and actual backups. The planner assigns every present unassigned date to the outgoing set, so a fresh proposal would misassign newer days.
+- The remaining sections describe the mechanics. Apply only the steps for the requested action.
 
 ## Model
 
@@ -29,10 +37,10 @@ A reviewed ledger has this form (example names only):
 
 For the first rotation, `closed_sets` is empty and `current_label` is B001. The ledger records configuration assignments, not checksum verification. Do not seed a real ledger from these examples.
 
-Run the script using a local Python, supplying the actual project, reviewed ledger and an unused next label:
+For a fresh plan, substitute the discovered paths and next unused label for the placeholders below. Quote all paths containing spaces.
 
 ```sh
-APPLICATION_HOME/current/.venv/bin/python APPLICATION_HOME/current/.agents/skills/field-lab-backup/scripts/plan_rotation.py --project PROJECT --ledger PRIVATE_LEDGER.json --next-label B003 --output NEW_PRIVATE_PROPOSAL.json
+APPLICATION_HOME/current/.venv/bin/python APPLICATION_HOME/current/.agents/skills/field-lab-backup/scripts/plan_rotation.py --project PROJECT --ledger PRIVATE_LEDGER.json --next-label NEXT_UNUSED_LABEL --output NEW_PRIVATE_PROPOSAL.json
 ```
 
 For temporary-folder tests on macOS, use the canonical existing path (for example `Path(...).resolve()`); the planner deliberately refuses symlink source paths.

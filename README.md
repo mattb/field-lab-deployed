@@ -52,6 +52,14 @@ New dedicated CCC backups [mirror included folders](docs/BACKUP-ROTATION.md#mirr
 
 For a primary drive larger than the backup drives, [date-filter backup rotation](docs/BACKUP-ROTATION.md) uses one dedicated CCC task per disk. Previous tasks explicitly include their assigned date/card folders; the current task excludes all older assignments and automatically includes new ingests. CCC reads the original project folders directly. The [backup skill](.agents/skills/field-lab-backup/SKILL.md) guides planning, supported CCC UI configuration and recovery. A published headless filter configuration API has not been established, so fully autonomous rotation is not claimed.
 
+### Switching backup disks
+
+Connect the ingest drive and both backup disks. Use this request in Codex.
+
+> Switch to my next Field Lab backup disk using https://github.com/mattb/field-lab-deployed/blob/main/docs/BACKUP-ROTATION.md
+
+To get ready ahead of time, ask “Prepare my next Field Lab backup disk. Keep the current disk active.” If you switch offline, start the prepared task directly in CCC until Codex finishes the switch. See [short prompts and offline steps](docs/BACKUP-ROTATION.md#short-requests-for-codex). The same prompts work for every disk.
+
 ## Development
 
 The [Premiere bridge prototype](docs/PREMIERE-BRIDGE.md) includes a disposable synthetic MP4 corpus, local web controls, and a native UXP panel for tags, notes, transcripts, previews and selects. See the [native test results](docs/PREMIERE-NATIVE-VALIDATION.md) for what was actually demonstrated and the remaining gaps. It is development work, not a published field deployment.
