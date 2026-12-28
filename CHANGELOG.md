@@ -2,7 +2,17 @@
 
 Read the entries after the installed version through the selected target before updating. Version boundaries below were checked against Git commits, remote tag targets and published GitHub release metadata; dates for published releases use America/Los_Angeles. A withdrawn draft is not an install target. Detailed historical documents may describe development evidence rather than recipient-machine acceptance.
 
-## Unreleased
+## v0.1.0-alpha.26 — 2026-12-28
+
+[Release notes](docs/RELEASE-v0.1.0-alpha.26.md) · [Changes since alpha.25](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.25...v0.1.0-alpha.26)
+
+Reload the Library after updating. Keep the existing 0.1.14 panel, pairing, queue, ingest destination and CCC tasks. Verify the next save in the paired project. No automatic backfill. Rolling back the software leaves changes saved in Premiere intact.
+
+- **Premiere sync recovery** — A timestamp outside a clip could stop the entire Library update, including People bins. On restart the Library automatically retries the paired project. It trims overlapping ranges to the clip and leaves out unusable markers or words in the Premiere copy. Library notes and analysis stay intact. Update Premiere now shows progress and the outcome separately from the last save. Export diagnostics includes up to 24 timing examples with clip filenames. No reindex or new pairing required.
+
+- **Fewer duplicate People** — Field Lab uses several views in one clip to bring anonymous face groups together. Reviewed poses count as one person when matching. Two people in the same frame stay separate even when one has several saved poses. Existing observations can benefit at the next normal regrouping without rescanning video. Software rollback leaves saved group changes in place.
+
+- **People** — Apple Vision and a second check at a different image size help find faces behind sunglasses and in profile. New footage uses the existing selected stills and identity profiles. The installer builds the offline helper on the Mac. Existing clips can use [face-only recovery](docs/FACE-TUNING.md) without rerunning transcripts or captions. No automatic reindex. Rolling back software leaves added observations in the Library.
 
 ## v0.1.0-alpha.25 — 2026-12-28
 

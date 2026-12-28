@@ -501,7 +501,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.bridge.reconcile()['state'], 'queued')
         self.assertEqual(self.bridge.next_operation(self.pair['token'], self.pair['native_project_path'])['operation_id'], op['operation_id'])
 
-    def test_reject_outside_paths_symlinks_missing_media_and_invalid_ranges(self):
+    def test_reject_outside_paths_symlinks_missing_media_and_skip_bad_highlight(self):
         for relative in ('../outside.mp4', '/absolute.mp4', 'missing.mp4'):
             self.cat['assets'][0]['relative_path'] = relative
             self.write_catalog()
@@ -510,9 +510,10 @@ class BridgeTests(unittest.TestCase):
         self.cat['assets'][0]['relative_path'] = 'clip.mp4'
         self.cat['assets'][0]['highlights'][0]['seconds'] = 100
         self.write_catalog()
-        with self.assertRaises(ValueError):
-            self.bridge.queue_snapshot()
-        self.assertEqual(self.bridge.status()['desired_revision'], 0)
+        op = self.bridge.queue_snapshot()
+        self.assertFalse(any(m['source'] == 'ai_visual_sample' for m in op['assets'][0]['markers']))
+        self.assertEqual(self.bridge.timing_repairs, {'omitted': 1, 'examples': [
+            dict(file='clip.mp4', kind='highlight', action='omitted', start=100, duration=10)]})
         with tempfile.TemporaryDirectory() as outside:
             external = Path(outside) / 'source.mp4'
             external.write_bytes(b'external')
@@ -522,6 +523,30 @@ class BridgeTests(unittest.TestCase):
             self.write_catalog()
             with self.assertRaises(ValueError):
                 self.bridge.queue_snapshot()
+
+    def test_timing_export_contains_only_filename_and_times_for_repaired_metadata(self):
+        from types import SimpleNamespace
+        from ditnotes.diagnostics import Diagnostics
+        from ditnotes.premiere_bridge import PremiereJournalWorker
+        sub = self.project / 'PrivateFolder'
+        sub.mkdir()
+        (sub / 'clip.mp4').write_bytes(b'test')
+        clip = self.cat['assets'][0]
+        clip.update(relative_path='PrivateFolder/clip.mp4', highlights=[None],
+                    transcript=[dict(start=9, end=12, text='PrivateWords')] * 30)
+        self.write_catalog()
+        worker = PremiereJournalWorker(self.project)
+        worker.tick()
+        server = SimpleNamespace(project=self.project, tool_root=self.project, metadata=None,
+                                 shoot_library=None, premiere_worker=worker)
+        report = Diagnostics().export(server)
+        timing = report['premiere_worker']['timing_repairs']
+        self.assertEqual((timing['trimmed'], timing['omitted']), (30, 1))
+        self.assertEqual(len(timing['examples']), 24)
+        self.assertEqual(timing['examples'][1], dict(file='clip.mp4', kind='sentence',
+                         action='trimmed', start=9, end=12, duration=10))
+        self.assertNotIn('Private', json.dumps(report))
+        self.assertNotIn('Use this detail', json.dumps(report))
 
     def test_projection_upgrade_queues_native_resync_without_reindexing_ai(self):
         first = self.bridge.queue_snapshot()

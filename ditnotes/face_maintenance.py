@@ -25,7 +25,7 @@ def _inside(root,relative):
 
 
 def policy_id():
- files=('faces.py','face_models.py','face_store.py','face_policy.py','identity_grouping.py','features.py')
+ files=('faces.py','vision_faces.py','native/vision_faces.swift','face_models.py','face_store.py','face_policy.py','identity_grouping.py','features.py')
  evidence={name:_hash(Path(__file__).parent/name) for name in files};evidence['settings']=features()
  return hashlib.sha256(json.dumps(evidence,sort_keys=True).encode()).hexdigest()[:20]
 
@@ -86,7 +86,7 @@ def run(project,*,detector=None,publisher=None,checkpoint=None):
   if not _bundle_valid(bundle):
    from .scratch import scratch_directory
    if bundle.exists():raise ValueError('Incomplete face evidence; preserve it for inspection')
-   from .faces import FaceModels
+   from .vision_faces import VisionFaceModels as FaceModels
    detector=detector or FaceModels();detections=[]
    with scratch_directory(dir=folder,prefix='.prepare-') as scratch:
     scratch=Path(scratch);by_clip={}
@@ -95,6 +95,8 @@ def run(project,*,detector=None,publisher=None,checkpoint=None):
     for content,frames in by_clip.items():
      output=scratch/content;output.mkdir()
      packet=detector.analyze([{'seconds':f['seconds'],'frame':f['source_path']} for f in frames],output,input_root=notes)
+     if packet.get('counts',{}).get('vision_unavailable'):
+      raise RuntimeError('Apple Vision was unavailable. Run the face check again to finish. Existing names and clips are unchanged.')
      by_ref={f['source_path']:f for f in frames}
      for observation in packet['observations']:
       f=by_ref[observation['frame']]

@@ -62,3 +62,33 @@ export function premiereStatus(state,error){
  const next=state.state==='error'?'Open for steps to retry':state.state==='conflict'?'Sync paused until reviewed':state.journal?.error?'Sync update failed; retrying automatically':attention?'Sync paused until reviewed':count?'Waiting for Premiere panel':'';
  return {title,next,attention,savedAt};
 }
+
+export function updateGuidance(message){
+ if(/source time exceeds clip duration|invalid source time|invalid transcript text/i.test(message))return 'Field Lab couldn’t prepare the timing for a clip. You can keep editing. Choose Export diagnostics to share the details.';
+ if(/unable to open database|database is locked/i.test(message))return 'Check the ingest drive connection. If this continues, choose Export diagnostics.';
+ if(/^(Reconnect the footage drive|Waiting for the first clip duration|View Osmo 360 clips|Clips changed during sync|Premiere is checking links|Pair a Premiere project)/.test(message))return message;
+ return '';
+}
+
+// Follow a manual update through the save receipt. A previous save or a
+// navigation command must never look like confirmation of this update.
+export function updateFeedback(state,request,pollError){
+ if(request?.preparing)return 'Preparing your Premiere update…';
+ if(pollError)return 'Reconnecting to check your Premiere update…';
+ const pending=state?.pending?.[0], summary=state?.snapshot_summary;
+ if(pending){
+  if(pending.operation_kind&&pending.operation_kind!=='snapshot')return pending.status==='queued'?'Open the Field Lab panel in Premiere and leave automatic sync on.':'';
+  if(pending.status==='queued')return 'Update queued. Keep the Field Lab panel open in Premiere with automatic sync on.';
+  if(pending.status==='applied')return 'Premiere applied your changes. Waiting for it to save…';
+  return ''; // The retry controls explain this specific operation.
+ }
+ if(!request)return '';
+ const revision=summary?.revision||0;
+ if(request.revision&&revision>request.revision)return '';
+ if(revision>request.previous&&summary.saved_at&&!summary.unchanged)return 'Premiere saved the update.';
+ if(request.failed)return updateGuidance(request.message)||'Couldn’t confirm the update. Check the last save above. If this continues, choose Export diagnostics.';
+ if(summary?.unchanged||state?.state==='unchanged')return summary?.imported_assets?.length?
+  'Premiere saved the new clips and kept existing edits.':'Premiere kept the existing clips unchanged.';
+ if(request.checked&&request.revision===revision&&revision===request.previous&&summary?.saved_at)return 'No new Library changes to send.';
+ return '';
+}

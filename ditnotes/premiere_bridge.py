@@ -413,7 +413,24 @@ def _verify_takes(expected, actual):
             ranges.append((row['start'],row['end']))
 
 
-def build_snapshot(project, catalog, store):
+def _finite_time(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def _project_span(start, end, duration, kind, report):
+    """Intersect with actual media only in the Premiere copy. Never move a
+    wholly outside marker onto the first or last frame."""
+    stop = start if end is None else end
+    if (not _finite_time(start) or not _finite_time(stop) or stop < start
+            or start > duration or stop < 0 or (start < stop and (start == duration or stop == 0))):
+        report(kind, start, end, 'omitted')
+        return None
+    if start < 0 or stop > duration:
+        report(kind, start, end, 'trimmed')
+    return max(0., float(start)), min(duration, float(stop))
+
+
+def build_snapshot(project, catalog, store, timing=None):
     """Project the same authoritative human entities used by the web/search UI."""
     project = Path(project).resolve(strict=True)
     if catalog.get('project', {}).get('id') != store.project_id:
@@ -458,9 +475,25 @@ def build_snapshot(project, catalog, store):
             raise ValueError('Duplicate asset identity')
         seen.add(asset_id)
         content_id = store.resolve_content(str(item.get('content_id') or asset_id))
-        if item.get('duration') in (None, 0):
+        duration = item.get('duration')
+        def report(kind, start, end, action):
+            if timing is None:
+                return
+            timing[action] = timing.get(action, 0) + 1
+            samples = timing.setdefault('examples', [])
+            if len(samples) < 24:
+                sample = dict(file=Path(item['relative_path']).name[:255], kind=kind, action=action)
+                for key, value in (('start', start), ('end', end), ('duration', duration)):
+                    if _finite_time(value):
+                        sample[key] = value
+                samples.append(sample)
+
+        if duration in (None, 0):
             continue
-        duration = _seconds(item['duration'], float('inf'))
+        if not _finite_time(duration) or duration < 0:
+            report('duration', None, None, 'omitted')
+            continue
+        duration = float(duration)
         linked_mic = getattr(catalog, 'microphones', {}).get(asset_id)
         source_root = linked_mic[0] if linked_mic else project
         try:
@@ -473,37 +506,53 @@ def build_snapshot(project, catalog, store):
         for note in store.annotations(content_id):
             notes.append({k: note[k] for k in ('id', 'text', 'start', 'end', 'source', 'metadata')})
             if note['start'] is not None:
-                if any(t is not None and t > duration + .001 for t in (note['start'], note['end'])):
-                    # A legacy time beyond the clip cannot become a Premiere
-                    # marker. Keep its note, without rewriting operator data.
+                span = _project_span(note['start'], note['end'], duration, 'note', report)
+                if span is None:
                     notes[-1].update(start=None, end=None)
                     continue
-                start, end = _range(note['start'], note['end'], duration)
+                start, end = span
+                notes[-1].update(start=start, end=end if note['end'] is not None else None)
                 markers.append({'id': 'note:' + note['id'], 'name': note['text'][:100],
                                 'start': start, 'end': end, 'comments': note['text'], 'source': note['source']})
         # Explicit ranges are real outlines. Sparse highlights remain point notes;
         # a sampled still is never promoted into a claim about continuous footage.
         outline = item.get('outline') or []
         for index, chunk in enumerate(outline):
-            start, end = _range(chunk['start'], chunk.get('end'), duration)
+            if not isinstance(chunk, dict):
+                report('outline', None, None, 'omitted')
+                continue
+            span = _project_span(chunk.get('start'), chunk.get('end'), duration, 'outline', report)
+            if span is None:
+                continue
+            start, end = span
             text = str(chunk.get('text', chunk.get('note', '')))
             markers.append({'id': 'outline:' + str(chunk.get('id', index)), 'name': text[:100],
                             'start': start, 'end': end, 'comments': text, 'source': 'ai_visual'})
         if not outline:
-            for index, highlight in enumerate(item.get('highlights', [])):
-                start, end = _range(highlight.get('seconds', 0), None, duration)
-                text = str(highlight.get('note', ''))
+            for index, highlight in enumerate(item.get('highlights') or []):
+                if not isinstance(highlight, dict):
+                    report('highlight', None, None, 'omitted')
+                    continue
+                seconds = highlight.get('seconds', highlight.get('start', highlight.get('time')))
+                span = _project_span(seconds, None, duration, 'highlight', report)
+                if span is None:
+                    continue
+                start, end = span
+                text = str(highlight.get('note') or highlight.get('text') or '')
                 if text:
                     markers.append({'id': 'highlight:' + str(index), 'name': text[:100], 'start': start,
                                     'end': end, 'comments': text, 'source': 'ai_visual_sample'})
-        transcript = item.get('transcript', [])
-        if isinstance(transcript, dict):
-            transcript = transcript.get('sentences', [])
-        transcript = [dict(row) for row in transcript]
-        for row in transcript:
-            row['start'], row['end'] = _range(row['start'], row.get('end'), duration)
-            if not isinstance(row.get('text'), str):
-                raise ValueError('Invalid transcript text')
+        sentences = item.get('transcript', [])
+        if isinstance(sentences, dict):
+            sentences = sentences.get('sentences', [])
+        transcript = []
+        for row in sentences or ():
+            if not isinstance(row, dict) or not isinstance(row.get('text'), str):
+                report('sentence', None, None, 'omitted')
+                continue
+            span = _project_span(row.get('start'), row.get('end'), duration, 'sentence', report)
+            if span is not None:
+                transcript.append(dict(row, start=span[0], end=span[1]))
         from .transcript_health import current_voices
         observations = current_voices(item, store.observations(content_id))
         visible = sorted({row['face_id'] for row in store.face_observations(content_id)})
@@ -518,7 +567,15 @@ def build_snapshot(project, catalog, store):
         if linked_mic:
             source = dict(item, content_id=item['original_content_id'],
                           result_url=(item.get('result_url') or '').removeprefix(item['metadata_base']))
-        native_transcript, transcript_status = project_transcript(source_root, source, people=all_people, observations=observations)
+        try:
+            native_transcript, transcript_status = project_transcript(
+                source_root, source, people=all_people, observations=observations, timing_issue=report)
+        except (FileNotFoundError, PermissionError, NotADirectoryError):
+            # The optional timed-word file can disappear during reanalysis.
+            # Its file signature changes when it returns, triggering a fresh sync.
+            report('word_file', None, None, 'omitted')
+            native_transcript = None
+            transcript_status = {'state': 'unavailable', 'reason': 'word_file_unavailable'}
         assets.append({'asset_id': asset_id, 'content_id': content_id, 'path': path,
                        **({'microphone_root':str(source_root)} if linked_mic else {}),
                        'name': str(item.get('name') or Path(path).name), 'relative_path': item['relative_path'], 'duration': duration,
@@ -749,7 +806,9 @@ class PremiereBridge:
                     raise ValueError('Pair a Premiere project first')
                 if store.db.execute("SELECT 1 FROM premiere_bridge_operations WHERE operation_kind='relink' AND status NOT IN ('saved','cancelled','unchanged')").fetchone():
                     raise ValueError('Premiere is checking links. Try again when cleanup finishes.')
-                desired = build_snapshot(self.project, catalog, store)
+                timing = {}
+                desired = build_snapshot(self.project, catalog, store, timing)
+                self.timing_repairs = timing
                 if not desired['assets'] and catalog.get('assets'):
                     if all(a.get('projection')=='dji-dual-fisheye' for a in catalog['assets']):
                         raise ValueError('View Osmo 360 clips in the Library. Other footage syncs to Premiere.')

@@ -70,4 +70,63 @@ class Detection(unittest.TestCase):
    result=model.analyze([{'seconds':1.,'frame':'one.jpg'},{'seconds':2.,'frame':'two.jpg'}],tmp)
   self.assertEqual([o['detection_id'] for o in result['observations']],['0-0','1-0']);self.assertEqual(model.recognizer.forwards,1);self.assertEqual(result['counts']['cache_hits'],1)
   self.assertEqual(result['counts']['fallback_frames'],0);self.assertTrue(all(o['embedding'] for o in result['observations']))
+
+class SupplementalDetection(unittest.TestCase):
+ def analyze(self, results, boxes, width=960, count=1):
+  from ditnotes.vision_faces import VisionFaceModels
+  model=VisionFaceModels()
+  model.detector=Detector(results);model.recognizer=Recognizer()
+  image=np.zeros((width//2,width,3),dtype=np.uint8)
+  with tempfile.TemporaryDirectory() as tmp,patch.dict('sys.modules',cv2=Detection().fake_cv(image)),patch('ditnotes.vision_faces.vision_boxes',return_value=boxes):
+   packet=model.analyze([{'seconds':i,'frame':str(i)+'.jpg'} for i in range(count)],tmp)
+   self.assertEqual(len(list(Path(tmp,'faces').glob('*.jpg'))),len(packet['observations']))
+   return packet
+
+ def weak(self,scale=1,confidence=.84):
+  r=row(150,90,90,90);r[:14]*=scale;r[-1]=confidence;return r
+
+ def test_vision_recovers_second_face_but_never_duplicates_inset_box(self):
+  result=self.analyze([[row(10,20),self.weak(2/3,.72)],None],
+                       [[[.025,.085,.04,.06],[.16,.19,.09,.19]]])
+  a,b=result['observations']
+  self.assertEqual(a['detection_id'],'0-0')
+  self.assertEqual(b['detection_id'],'0-1')
+  self.assertEqual(b['quality_components']['detector'],'vision+yunet')
+  self.assertEqual(result['counts']['vision_added'],1)
+
+ def test_no_face_from_vision_box_alone_or_unrelated_weak_proposal(self):
+  result=self.analyze([[self.weak(2/3)],None,None],[[[.6,.3,.1,.2]]])
+  self.assertFalse(result['observations'])
+
+ def test_no_second_vote_from_same_size(self):
+  result=self.analyze([[self.weak()],None],[[]],640)
+  self.assertFalse(result['observations'])
+
+ def test_goggles_recovered_on_two_scales_without_vision(self):
+  result=self.analyze([None,[self.weak(4/3,.80)],[self.weak()]],[None])
+  self.assertEqual(result['counts']['multiscale_added'],1)
+  self.assertEqual(result['counts']['vision_unavailable'],1)
+  self.assertEqual(result['observations'][0]['quality_components']['detector'],'yunet-multiscale')
+
+ def test_no_weak_carryover_to_next_frame(self):
+  result=self.analyze([[self.weak(2/3)],None,None,None,None,None],[[],[[.16,.19,.09,.19]]],count=2)
+  self.assertEqual(result['observations'],[])
+
+ def test_helper_failure_timeout_invalid_or_partial_response(self):
+  import subprocess
+  from ditnotes.vision_faces import vision_boxes
+  for error in [FileNotFoundError(),subprocess.TimeoutExpired('vision',6),subprocess.CalledProcessError(1,'vision')]:
+   with patch('subprocess.run',side_effect=error):
+    self.assertEqual(vision_boxes(['a','b']),[None,None])
+  for raw in [b'?',b'[[]]',b'null']:
+   with patch('subprocess.run',return_value=types.SimpleNamespace(stdout=raw)):
+    self.assertEqual(vision_boxes(['a','b']),[None,None])
+
+ def test_path_boundary_checked_before_helper(self):
+  from ditnotes.vision_faces import VisionFaceModels
+  with tempfile.TemporaryDirectory() as tmp,patch('subprocess.run') as helper:
+   with self.assertRaises(ValueError):
+    VisionFaceModels().analyze([{'seconds':0,'frame':'../outside.jpg'}],tmp)
+   helper.assert_not_called()
+
 if __name__=='__main__':unittest.main()

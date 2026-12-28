@@ -33,3 +33,4 @@ config.json
 *.scpt
 .cache/
 .deploy-tests/
+/ditnotes/native/vision_faces

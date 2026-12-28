@@ -226,6 +226,7 @@ def prepare(root, cache, offline=False):
         if not target.exists(): target.symlink_to(os.path.relpath(ffmpeg / 'bin' / name, target.parent))
         run([target, '-version'], root, env)
     run(['/usr/bin/xcrun', 'swiftc', '-O', root / 'ditnotes/native/feature_select.swift', '-o', root / 'ditnotes/native/feature_select'], root, env)
+    run(['/usr/bin/xcrun', 'swiftc', '-O', root / 'ditnotes/native/vision_faces.swift', '-o', root / 'ditnotes/native/vision_faces'], root, env)
     run(['/usr/bin/swift', 'build', '--jobs', '2'], root / 'native-progress', env)
     binary_path = subprocess.check_output(['/usr/bin/swift', 'build', '--show-bin-path'], cwd=root / 'native-progress', env=env, text=True).strip()
     app = root / 'native-progress/dist/IndexerProgress.app/Contents'
@@ -256,7 +257,7 @@ def prepare(root, cache, offline=False):
     generated = {}
     if (root / 'bin/ltc_frames.so').is_file():
         generated['bin/ltc_frames.so'] = sha(root / 'bin/ltc_frames.so')
-    for name in ['.venv/pyvenv.cfg','tools/python/bin/python3.12','tools/node/bin/node','tools/uv/uv','tools/ffmpeg/bin/ffmpeg','tools/ffmpeg/bin/ffprobe','ditnotes/native/feature_select','native-progress/dist/IndexerProgress.app/Contents/MacOS/IndexerProgress','native-progress/dist/IndexerProgress.app/Contents/Info.plist']:
+    for name in ['.venv/pyvenv.cfg','tools/python/bin/python3.12','tools/node/bin/node','tools/uv/uv','tools/ffmpeg/bin/ffmpeg','tools/ffmpeg/bin/ffprobe','ditnotes/native/feature_select','ditnotes/native/vision_faces','native-progress/dist/IndexerProgress.app/Contents/MacOS/IndexerProgress','native-progress/dist/IndexerProgress.app/Contents/Info.plist']:
         generated[name] = sha(root / name)
     for directory in ['viewer/dist', '.venv', 'tools/python', 'tools/node', 'tools/uv', 'search/node_modules', 'viewer/node_modules']:
         for path in (root / directory).rglob('*'):

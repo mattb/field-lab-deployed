@@ -80,4 +80,61 @@ class FaceGroupingPolicy(unittest.TestCase):
   for kinds in ((),('bogus',),('face','face')):
    with self.assertRaises(ValueError):regroup(self.store,kinds=kinds)
 
+ def fragment(self,clip='same',end=56):
+  a=self.face(self.vector(0),clip='same',seconds=0,auto=True)
+  self.assertEqual(a,self.face(self.vector(6),clip='same',seconds=1,auto=True))
+  b=self.face(self.vector(end),clip=clip,seconds=2,auto=True)
+  self.assertNotEqual(a,b)
+  return a,b
+ def test_recovers_anonymous_profile_in_same_recording(self):
+  a,b=self.fragment()
+  self.assertEqual(regroup(self.store,kinds=('face',))['face_merges'],1)
+  self.assertEqual(self.store.canonical_face(a),self.store.canonical_face(b))
+  self.assertEqual(regroup(self.store,kinds=('face',))['face_merges'],0)
+  self.assertIn('repeated_views',self.store.db.execute("SELECT payload FROM audit WHERE operation='faces_merged'").fetchone()[0])
+ def test_repeated_views_do_not_cross_clips(self):
+  self.fragment(clip='other')
+  self.assertEqual(regroup(self.store,kinds=('face',))['face_merges'],0)
+ def test_repeated_views_do_not_override_name(self):
+  a,b=self.fragment();self.store.name_face(a,'Someone')
+  self.assertEqual(regroup(self.store,kinds=('face',))['face_merges'],0)
+ def test_repeated_views_do_not_override_rejection(self):
+  a,b=self.fragment();self.store.review_face_matching('different',a,b)
+  self.assertEqual(regroup(self.store,kinds=('face',))['face_merges'],0)
+ def test_repeated_views_obey_custom_threshold(self):
+  self.fragment()
+  from ditnotes.features import features
+  with patch('ditnotes.identity_grouping.features',return_value=dict(features(),face_match_threshold=.8)):
+   self.assertEqual(regroup(self.store,kinds=('face',))['face_merges'],0)
+ def test_copies_of_a_still_do_not_supply_independent_support(self):
+  for i,angle in enumerate([0,0,51]):
+   self.face(self.vector(angle),clip='same',seconds=i,auto=True)
+  self.assertEqual(regroup(self.store,kinds=('face',))['face_merges'],0)
+ def test_normalized_centroid_cannot_supply_missing_strong_match(self):
+  # Each view scores .58 against the third face, their centroid scores .66.
+  z=math.sqrt(1-.58**2-.66**2)
+  a=self.face([.58,.66,z],clip='same',seconds=0)
+  b=self.face([.58,.66,-z],clip='same',seconds=1)
+  self.store.merge_faces(b,a,'Two known views')
+  c=self.face([1,0,0],clip='same',seconds=2,auto=True)
+  self.assertNotEqual(a,c)
+  self.assertEqual(regroup(self.store,kinds=('face',))['face_merges'],0)
+
+ def test_repeated_views_never_override_a_simultaneous_face(self):
+  a=self.face(self.vector(0),clip='day',seconds=1,detection='a')
+  self.face(self.vector(6),clip='day',seconds=2,auto=True)
+  b=self.face(self.vector(56),clip='day',seconds=3,detection='b')
+  self.face(self.vector(55),clip='day',seconds=1,detection='c',auto=True)
+  regroup(self.store,kinds=('face',))
+  self.assertNotEqual(self.store.canonical_face(a),self.store.canonical_face(b))
+ def test_repeated_views_with_conflicting_nearby_face_stay_separate(self):
+  self.fragment()
+  self.face(self.vector(-50),clip='same',seconds=3)
+  self.assertEqual(regroup(self.store,kinds=('face',))['face_merges'],0)
+ def test_repeated_views_do_not_apply_when_disabled(self):
+  from ditnotes.features import features
+  self.fragment()
+  with patch('ditnotes.identity_grouping.features',return_value=dict(features(),automatic_face_grouping=False)):
+   self.assertEqual(regroup(self.store,kinds=('face',))['face_merges'],0)
+
 if __name__=='__main__':unittest.main()

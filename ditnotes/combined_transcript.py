@@ -203,8 +203,10 @@ def add_combined_transcripts(assets, notes=None, changed=None, *, previous_links
 
 def project_combined_transcripts(source_assets, exported, takes):
     """Reuse already projected source words, including their reviewed speaker IDs."""
-    sources = {a['id']: a for a in source_assets}
     items = {a['asset_id']: a for a in exported}
+    # Use the same bounded sentence ranges for mic fallback as for solo clips.
+    sources = {a['id']: dict(a, transcript=items[a['id']].get('transcript', a.get('transcript', [])))
+               for a in source_assets if a['id'] in items}
     docs = {key: item['transcript_json'] for key, item in items.items()}
     for take in takes:
         key = take['camera_id']

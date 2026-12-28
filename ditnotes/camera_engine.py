@@ -11,6 +11,11 @@ def _probe_timecode(source):
 
 
 class Engine(BaseEngine):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        from .vision_faces import VisionFaceModels
+        self.face_models = VisionFaceModels()
+
     def analyze(self, source, output):
         from .osmo import analysis_source
         source = analysis_source(Path(source).resolve())

@@ -1,11 +1,11 @@
-import React,{useEffect,useState} from 'react';
+import React,{useEffect,useRef,useState} from 'react';
 import {apiPath} from './multivolume.js';
-import {premiereStatus,unchangedClips,unchangedConflict,needsClipCheck} from './premiere-status.js';
+import {updateGuidance,updateFeedback,premiereStatus,unchangedClips,unchangedConflict,needsClipCheck} from './premiere-status.js';
 
 function guidance(message){
+ const hint=updateGuidance(message);if(hint)return hint;
  if(/paired project was replaced by a different Premiere project/i.test(message))return 'Open the paired project and the updated Field Lab panel in Premiere. Keep automatic sync on while Field Lab checks your clips.';
  if(/Requires locked access/i.test(message))return 'Premiere paused while creating a bin. Open the updated Field Lab panel in Premiere, then choose Retry sync here.';
- if(/unable to open database|database is locked/i.test(message))return 'Check the ingest drive connection. If this continues, choose Export diagnostics.';
  return message;
 }
 
@@ -58,52 +58,76 @@ function TakeAction({takes,retry,busy,restore=false}) {
 }
 
 export function PremiereBridge({apiBase=''}){
+ const [request,setRequest]=useState(null);
+ const pollVersion=useRef(0);
  const [pollError,setPollError]=useState('');
  const [state,setState]=useState(null),[open,setOpen]=useState(false),[path,setPath]=useState(''),[pair,setPair]=useState(null),[error,setError]=useState(''),[busy,setBusy]=useState(false);
  async function refresh(signal){
-  const response=await fetch(apiPath(apiBase,'/api/premiere/status'),{cache:'no-store',signal});
+  const version=pollVersion.current;
+  const response=await fetch(apiPath(apiBase,'/api/premiere/status'),{cache:'no-store',signal:signal?AbortSignal.any([signal,AbortSignal.timeout(15000)]):AbortSignal.timeout(15000)});
+  if(version!==pollVersion.current)return;
   const value=await response.json();if(!response.ok)throw Error(value.error||'Premiere status unavailable');
-  setState(value);setPollError('');return value;
+  if(version===pollVersion.current){setState(value);setPollError('');}
  }
  useEffect(()=>{const abort=new AbortController();let timer;
   async function poll(){try{await refresh(abort.signal);}catch(e){if(!abort.signal.aborted)setPollError(e.message);}finally{if(!abort.signal.aborted)timer=setTimeout(poll,2500);}}
   poll();return()=>{abort.abort();clearTimeout(timer);};
  },[apiBase]);
- async function action(name,value={}){setBusy(true);setError('');try{
-  const response=await fetch(apiPath(apiBase,'/api/premiere/'+name),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(value)});
+ async function action(name,value={}){
+  const previous=state?.snapshot_summary?.revision||0;
+  setBusy(true);setError('');setRequest(name==='queue'?{previous,preparing:true}:null);
+  try{
+  const response=await fetch(apiPath(apiBase,'/api/premiere/'+name),{method:'POST',signal:AbortSignal.timeout(60000),headers:{'Content-Type':'application/json'},body:JSON.stringify(value)});
   const result=await response.json();if(!response.ok)throw Error(result.error||'Premiere request failed');
-  if(name==='prepare')setPair(result);await refresh();
- }catch(e){setError(e.message);}finally{setBusy(false);}}
+  if(name==='queue'){
+   // POST returns the current status. Don't let an earlier poll replace it.
+   pollVersion.current++;
+   const revision=result.pending.find(row=>row.operation_id===result.operation_id)?.revision??result.snapshot_summary?.revision;
+   setState(result);setPollError('');setRequest({previous,revision,checked:true});
+  }else{
+   if(name==='prepare')setPair(result);
+   await refresh();
+  }
+ }catch(e){
+  if(name==='queue')setRequest({previous,failed:true,message:e.message});
+  else setError(e.message);
+ }finally{setBusy(false);}}
  const retryTake=id=>action('retry-take',{id,base_revision:state.desired_revision});
  const display=premiereStatus(state,pollError);
  const blocked=unchangedConflict(state);
  const held=state?.state==='unchanged'||state?.snapshot_summary?.unchanged;
  const pending=state?.pending?.[0],receipt=state?.last_receipt;
+ const feedback=updateFeedback(state,request,pollError);
+ const issue=error||(!pending&&!request?.preparing&&!pollError&&state?.journal?.error);
+ const summary=state?.snapshot_summary;
  return <section className="premiere-bridge" aria-label="Premiere synchronization">
-  <button className="premiere-status-button" aria-expanded={open} onClick={()=>setOpen(v=>!v)}>
+  <button className="premiere-status-button" aria-expanded={open} onClick={()=>{if(open&&!busy)setRequest(null);setOpen(v=>!v);}}>
    <strong role="status">{display.title}</strong>
    {display.savedAt&&<span>Last save confirmed {new Date(display.savedAt*1000).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'})}</span>}
    {display.next&&<span>{display.next}</span>}
   </button>
   {open&&<div className="premiere-controls">
-   {state?.paired?<><p>{state.native_project_path}</p>{!held&&<p>Saved revision {state.saved_revision} · requested revision {state.desired_revision}</p>}
-    {state.snapshot_summary?.saved_at>0&&!held&&<p>{state.snapshot_summary.clips} clips · {state.snapshot_summary.tag_bins} tag bins{state.snapshot_summary.person_bins>0 && ` · ${state.snapshot_summary.person_bins} People bins`} · saved {new Date(state.snapshot_summary.saved_at*1000).toLocaleTimeString()}</p>}
+   {issue?<p role="alert">{guidance(issue)}</p>:feedback&&<p role="status"><strong>{feedback}</strong></p>}
+   {state?.paired?<><p>{state.native_project_path?.split('/').pop()}</p>
+    {summary?.saved_at>0&&!held&&<p>Last save · {summary.clips} {summary.clips===1?'clip':'clips'} · {summary.tag_bins} tag {summary.tag_bins===1?'bin':'bins'}
+     {summary.person_bins>0&&` · ${summary.person_bins} ${summary.person_bins===1?'person bin':'People bins'}`}</p>}
+    {summary?.person_bins>0&&!held&&<p>In Premiere’s Project panel, open <strong>Field Lab → People</strong>.</p>}
+    {!pending&&<button disabled={busy} onClick={()=>action('queue')}>{request?.preparing?'Preparing update…':'Update Premiere'}</button>}
     {!pending&&<UnchangedClips summary={state.snapshot_summary} takes={state.deferred_takes?.filter(t=>t.reason==='source')}/>}
     {!pending&&<TakeAction takes={state.deferred_takes?.filter(t=>t.reason!=='source')} busy={busy} retry={retryTake}/>}
-    {!pending&&<button disabled={busy} onClick={()=>action('queue')}>Update Premiere</button>}
     {pending&&['error','conflict'].includes(pending.status)&&<><p>{guidance(pending.message)}</p>{blocked?<UnchangedClips summary={blocked} blocked/>:pending.status==='conflict'&&<p>Both versions are retained. Reconcile the note in Premiere before retrying. Retry does not merge or choose a version.</p>}<button disabled={busy} onClick={()=>action('retry',{operation_id:pending.operation_id})}>{pending.status==='conflict'?'Retry after review':'Retry sync'}</button></>}
     {pending?.operation_kind==='command'&&['queued','error','conflict'].includes(pending.status)&&<><p>Cancelling keeps any partial output already created in Premiere.</p><button disabled={busy} onClick={()=>action('cancel',{operation_id:pending.operation_id,reason:'Operator cancelled the request and kept Premiere changes'})}>Cancel request; keep Premiere changes</button></>}
     {!!receipt?.readback?.conflicts?.length&&<details open={!blocked}>
      <summary>Compare edits</summary>
      {receipt.readback.conflicts.map((c,i)=><div className="premiere-conflict" key={i}><strong>{c.native?.name||c.requested?.name||c.field||'Premiere edit'}</strong><p>{c.message}</p><p>Premiere: {conflictValue(c.native)}</p><p>Field Lab: {conflictValue(c.requested)}</p></div>)}
     </details>}
-    {pending?.status==='queued'&&<p>Open the Field Lab panel in Premiere and leave automatic sync on.</p>}
     {!pending&&<TakeAction takes={state.delivered_takes} busy={busy} retry={retryTake} restore/>}
-    {state.exchange_directory&&<details><summary>Connection details</summary><p>{state.exchange_directory}</p></details>}
+    <details><summary>Connection details</summary><p>{state.native_project_path}</p>
+     <p>Saved revision {state.saved_revision} · requested revision {state.desired_revision}</p>
+     {state.exchange_directory&&<p>{state.exchange_directory}</p>}
+    </details>
    </>:<><label>Premiere project path<input value={path} onChange={e=>setPath(e.target.value)} placeholder="/…/Shoot.prproj"/></label><button disabled={busy||!path.trim()} onClick={()=>action('prepare',{native_project_path:path.trim()})}>Pair Premiere project</button></>}
    {pair&&<p>In Premiere, choose this Field Lab project folder once.</p>}
-   {error&&<p role="alert">{guidance(error)}</p>}
-   {state?.journal?.error&&<p role="alert">{guidance(state.journal.error)}</p>}
   </div>}
  </section>;
 }

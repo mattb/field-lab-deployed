@@ -59,6 +59,7 @@ jobs:
       - run: python -m unittest discover -s tests -p 'test_face_detection.py' -v
       - run: python -m unittest tests.test_durability.DurabilityTests.test_sqlite_version_guard -v
       - run: python -m unittest discover -s tests -p 'test_face_grouping_policy.py' -v
+      - run: python -m unittest discover -s tests -p 'test_face_owner.py' -v
       - run: python -m unittest discover -s tests -p 'test_face_maintenance.py' -v
       - run: python -m unittest discover -s tests -p 'test_projection_only.py' -v
       # Contract tests only use temporary fixture databases. Exercise SQLite's
@@ -106,6 +107,7 @@ jobs:
       - run: python -m unittest discover -s tests -p 'test_bootstrap_paths.py' -v
       - run: python -m unittest discover -s tests -p 'test_volume_resolution.py' -v
       - run: python -m unittest discover -s tests -p 'test_backup*.py' -v
+      - run: swiftc -O ditnotes/native/vision_faces.swift -o "$RUNNER_TEMP/vision_faces"
       - run: swift build --jobs 2
         working-directory: native-progress
       - run: swift test --jobs 2

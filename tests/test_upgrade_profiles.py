@@ -46,6 +46,12 @@ class UpgradeProfiles(unittest.TestCase):
         self.assertNotEqual(first,second)
         engine=self.release/'ditnotes/engine.py';engine.write_text('SYSTEM = "changed inference instruction"\n')
         self.assertNotEqual(second,self.profile())
+    def test_supplemental_face_detector_preserves_existing_analysis(self):
+        first=self.profile()
+        for rel in ('ditnotes/vision_faces.py','ditnotes/native/vision_faces.swift','ditnotes/native/vision_faces'):
+            (self.release/rel).write_text('supplemental detector')
+        self.assertEqual(first,self.profile())
+
     def test_ui_browser_search_and_node_changes_preserve_analysis(self):
         first=self.profile();(self.release/'viewer/src/main.jsx').write_text('new React presentation')
         self.lock['node']['version']='B'

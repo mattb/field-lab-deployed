@@ -86,7 +86,7 @@ def source_files(source):
         for name in names:
             path = parent / name
             rel = path.relative_to(source).as_posix()
-            if name in EXCLUDED_FILES or name.endswith(('.pyc', '.scpt')) or rel == 'ditnotes/native/feature_select': continue
+            if name in EXCLUDED_FILES or name.endswith(('.pyc', '.scpt')) or rel in ('ditnotes/native/feature_select', 'ditnotes/native/vision_faces'): continue
             if path.is_symlink() or not path.is_file(): raise ValueError(f'Source entry must be a regular file: {rel}')
             files[rel] = {'sha256': digest(path), 'executable': bool(path.stat().st_mode & 0o111)}
     if not files: raise ValueError('Source tree is empty')

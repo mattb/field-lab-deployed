@@ -502,6 +502,9 @@ class Diagnostics:
                                      'error_present': bool(worker and worker.error),
                                      'issue': problem(worker.error if worker else None),
                                      'last_checked_at': getattr(worker,'last_checked_at',None)}
+        repairs = getattr(getattr(worker, 'bridge', None), 'timing_repairs', None)
+        if repairs:
+            report['premiere_worker']['timing_repairs'] = repairs
         report['premiere_panel_activity'] = panel_activity(server.project)
         previews = getattr(worker,'osmo_previews',None)
         if previews:

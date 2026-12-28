@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {premiereStatus,unchangedClips,unchangedConflict} from '../src/premiere-status.js';
+import {updateFeedback,premiereStatus,unchangedClips,unchangedConflict} from '../src/premiere-status.js';
 test('pending requests wait for the panel rather than claiming an imminent native save',()=>{
  const d=premiereStatus({paired:true,state:'queued',pending:[{}],saved_revision:1,last_saved_at:20,journal:{running:true,next_check_at:101}},'',100000);
  assert.equal(d.title,'1 pending for Premiere');assert.equal(d.next,'Waiting for Premiere panel');assert.equal(d.savedAt,20);
@@ -78,4 +78,26 @@ test('a skipped tag bin is visible even with no clip issues',()=>{
  s.snapshot_summary.skipped_bins[0].kind='person';
  assert.equal(premiereStatus(s,'').next,'1 search bin skipped');
  assert.equal(premiereStatus({...s,pending:[{}],state:'queued'},'').next,'Waiting for Premiere panel');
+});
+
+test('Update Premiere distinguishes the previous save, preparation, delivery and a fresh save',()=>{
+ const old={snapshot_summary:{revision:3,saved_at:10},pending:[]};
+ const request={previous:3,revision:3,checked:true};
+ assert.equal(updateFeedback(old,null),'');
+ assert.match(updateFeedback(old,{previous:3,preparing:true}),/Preparing/);
+ assert.match(updateFeedback(old,request),/No new Library/);
+ assert.match(updateFeedback({...old,pending:[{status:'queued'}]},request),/queued/);
+ assert.match(updateFeedback({...old,pending:[{status:'applied'}]},request),/Waiting/);
+ assert.equal(updateFeedback({...old,pending:[{status:'error'}]},request),'');
+ assert.match(updateFeedback({...old,saved_revision:4},request),/No new Library/);
+ assert.match(updateFeedback({...old,state:'unchanged'},request),/unchanged/);
+ const saved={snapshot_summary:{revision:4,saved_at:17,person_bins:12}};
+ assert.equal(updateFeedback(saved,request),'');
+ assert.match(updateFeedback(saved,{...request,revision:4}),/saved the update/);
+ assert.match(updateFeedback(old,{previous:3,failed:true,message:'Source time exceeds clip duration'}),/Export diagnostics/);
+ assert.match(updateFeedback(saved,request,'offline'),/Reconnecting/);
+ assert.match(updateFeedback(old,{previous:3,failed:true,message:'Reconnect the footage drive.'}),/Reconnect/);
+ assert.doesNotMatch(updateFeedback({...old,pending:[{status:'queued',operation_kind:'command'}]},null),/Update queued/);
+ assert.match(updateFeedback(old,{previous:3,failed:true}),/Couldn’t confirm/);
+ assert.match(updateFeedback(saved,{previous:3,failed:true}),/saved the update/);
 });

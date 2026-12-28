@@ -48,6 +48,14 @@ class FaceMaintenance(unittest.TestCase):
    self.assertTrue(all(not o['frame_ref'].startswith('/notes/face-maintenance') for o in store.face_observations()))
   self.assertEqual(before,{p.relative_to(self.notes):p.read_bytes() for p in (self.notes/'.objects').rglob('*') if p.is_file()})
   self.assertTrue(Path(result['backup']).is_file());self.run_maintenance(publisher=lambda project:None);self.assertEqual(self.count(),2);self.assertEqual(self.detector.calls,1)
+ def test_vision_interruption_leaves_missing_frames_retryable(self):
+  with patch.object(self.detector,'analyze',return_value={'observations':[], 'counts':{'vision_unavailable':1}}):
+   with self.assertRaisesRegex(RuntimeError,'Run the face check again'):
+    self.run_maintenance(publisher=lambda project:None)
+  self.assertEqual(self.count(),1)
+  self.assertEqual(maintenance.plan(self.project)['pending_frames'],1)
+  self.run_maintenance(publisher=lambda project:None)
+  self.assertEqual(self.count(),2)
  def test_interrupt_before_commit_rolls_back_and_reuses_published_crops(self):
   def stop(phase):
    if phase=='before_database_commit':raise KeyboardInterrupt('fixture stop')

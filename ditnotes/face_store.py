@@ -74,7 +74,7 @@ class FaceStoreMixin:
                     exclude_face_ids=(),observation_id=None,calibration_id=None,max_enrollments_per_face_per_clip=3,min_member_similarity=None):
         from .project_store import _text,_json,unit
         from .features import features
-        from .face_policy import POLICY_ID,face_members,complete_link
+        from .face_policy import POLICY_ID,face_members,complete_link,STRONG_PAIR
         content_id=_text(content_id,128);model_revision=_text(model_revision,1000);detection_id=_text(str(detection_id),200)
         settings=features();default_threshold=match_threshold is None and threshold is None
         if match_threshold is None:match_threshold=settings['face_match_threshold']
@@ -109,10 +109,21 @@ class FaceStoreMixin:
                 if row['detection_id']!=detection_id or json.loads(row['bbox'])!=bbox:excluded.add(self.canonical_face(row['face_id']))
             clean=vector is not None and quality>=min_quality;candidates=[];named_ids=set()
             if clean:
-                for row in self.db.execute('SELECT p.*,f.name FROM face_profiles p JOIN faces f ON p.face_id=f.id WHERE p.model_revision=? AND p.dimension=? AND f.merged_into IS NULL',(model_revision,dimension)):
-                    if row['name']:named_ids.add(row['face_id'])
-                    if row['face_id'] not in excluded:candidates.append({'face_id':row['face_id'],'cosine':sum(a*b for a,b in zip(vector,json.loads(row['centroid'])))})
-                candidates.sort(key=lambda x:(-x['cosine'],x['face_id']))
+                # One person can have several reviewed poses. Rank the strongest
+                # pose per person and exclude the whole person once seen in-frame.
+                blocked={owner['id'] for key in excluded if (owner:=self.unified_identity('face',key))}
+                winners={}
+                for row in self.db.execute("""SELECT p.face_id,p.centroid,f.name,e.person_id FROM face_profiles p
+                     JOIN faces f ON p.face_id=f.id
+                     LEFT JOIN unified_evidence e ON e.modality='face' AND e.evidence_id=p.face_id
+                     WHERE p.model_revision=? AND p.dimension=? AND f.merged_into IS NULL""",(model_revision,dimension)):
+                    face_id=row['face_id']
+                    if face_id in excluded or row['person_id'] in blocked:continue
+                    if row['name']:named_ids.add(face_id)
+                    owner=row['person_id'] or face_id
+                    score=sum(a*b for a,b in zip(vector,json.loads(row['centroid'])))
+                    if owner not in winners or (-score,face_id)<winners[owner]:winners[owner]=(-score,face_id)
+                candidates=[{'face_id':face_id,'cosine':-negative} for negative,face_id in sorted(winners.values())]
             if default_threshold and candidates:
                 # Only the winning profile needs a name lookup. Once enrolled,
                 # People owns the label, including deliberate removal of a name.
@@ -127,7 +138,8 @@ class FaceStoreMixin:
             # Keep every clean stored observation as a cross-member safety bound.
             if strong and auto_assign:
                 members=face_members(self,model_revision,dimension)
-                strong=complete_link([vector],members.get(candidates[0]['face_id'],[]),min_member_similarity)
+                strong=complete_link([vector],members.get(candidates[0]['face_id'],[]),min_member_similarity,
+                                     peak=min(STRONG_PAIR,match_threshold) if default_threshold else -1)
             if old:face=self.canonical_face(old['face_id']);status='same_detection'
             elif clean and strong and auto_assign:face=candidates[0]['face_id'];status='matched'
             else:face=self._new_face();status='provisional' if clean else 'insufficient_evidence'
@@ -222,6 +234,21 @@ class FaceStoreMixin:
         for r in self.db.execute("SELECT face_a,face_b FROM face_feedback WHERE decision='different'"):
             if {self.canonical_face(r['face_a']),self.canonical_face(r['face_b'])}=={a,b}:return True
         return False
+    def face_owners_contradict(self,a,b):
+        """Automatic grouping checks every active pose, including other revisions."""
+        def profiles(key):
+            identity=self.unified_identity('face',key)
+            if not identity:return None,[key]
+            rows=self.db.execute("""SELECT f.id FROM unified_evidence e JOIN faces f ON f.id=e.evidence_id
+                WHERE e.modality='face' AND e.person_id=? AND f.merged_into IS NULL""",(identity['id'],))
+            return identity['id'],[r[0] for r in rows]
+        left,first=profiles(self.canonical_face(a))
+        right,second=profiles(self.canonical_face(b))
+        if left and right:
+            if left==right:return True
+            if self.db.execute('SELECT 1 FROM unified_person_rejections WHERE person_a=? AND person_b=?',sorted((left,right))).fetchone():return True
+        return any(x==y or self.faces_marked_different(x,y) or self.face_groups_contradict(x,y)
+                   for x in first for y in second)
     def face_groups_contradict(self,source_id,target_id):
         source_id=self.canonical_face(source_id);target_id=self.canonical_face(target_id)
         return self.db.execute('''SELECT 1 FROM face_observations a JOIN face_observations b ON a.content_id=b.content_id

@@ -28,7 +28,7 @@ export function DiagnosticsLink(){
     link.click();
     if(url)setTimeout(()=>URL.revokeObjectURL(url),30000);
   }
-  return <a className="diagnostics-link" href="/api/diagnostics" download onClick={download}>
+  return <a className="diagnostics-link" title="Reports can include clip filenames and timing corrections. Review before sharing." href="/api/diagnostics" download onClick={download}>
     {busy?'Preparing diagnostics…':'Export diagnostics'}
   </a>;
 }

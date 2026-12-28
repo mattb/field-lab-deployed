@@ -22,7 +22,10 @@ Open **People** in the sidebar, then **Possible duplicates** if shown. Compare t
 
 ## Find a person in Premiere
 
-With the updated panel and automatic sync on, open the paired project and the Field Lab panel. After sync saves, expand **Field Lab → People** in Premiere’s Project panel. Double-click a name. The Search Bin brings together manually linked clips and named face and voice matches. A clip matching several ways appears once. **Details → Show metadata columns** shows **Visible people** and **Speakers** separately. A manual link alone leaves both columns empty.
+1. Double-click **Field Lab Library** on the Desktop. In Premiere, open your existing paired project.
+2. Choose **Window → UXP Plugins → Field Lab**. Leave the panel open with **Automatic sync on**. After an update, Field Lab picks up any changes that couldn’t sync because a timestamp ran past the end of a clip.
+3. In the Library, click the Premiere status at the top right. Look for a fresh **Last save confirmed** time and the number of People bins. If you click **Update Premiere**, the Library tells you when the update is queued and when Premiere saves it.
+4. Expand **Field Lab → People** in Premiere’s Project panel. Double-click a name. The Search Bin brings together manually linked clips and named face and voice matches. A clip matching several ways appears once. **Details → Show metadata columns** shows **Visible people** and **Speakers** separately. A manual link alone leaves both columns empty.
 
 ## Existing projects
 
