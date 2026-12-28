@@ -8,7 +8,7 @@ Set `APP_HOME` to the managed application home found during discovery. Run the f
 
 ```sh
 bash deploy/bootstrap.sh premiere --home "$APP_HOME" status
-bash deploy/bootstrap.sh premiere --home "$APP_HOME" stage --version 0.1.15
+bash deploy/bootstrap.sh premiere --home "$APP_HOME" stage --version 0.1.16
 ```
 
 Use the returned `candidate_id` as `CANDIDATE`. Inspect the Adobe registration with the returned UPIA executable and `--list all`. If an attempt is outstanding, run `bash deploy/bootstrap.sh premiere --home "$APP_HOME" reconcile` first. An unresolved attempt, unexpected registration, higher installed version, or different build at this version needs review. Leave the current installation intact. If the exact candidate is current and Adobe lists it as enabled, resume at verification.
@@ -16,10 +16,10 @@ Use the returned `candidate_id` as `CANDIDATE`. Inspect the Adobe registration w
 Download the CCX from the selected release. With a previously downloaded copy, set `CCX` to its path and skip the download. Use `gh release download` with the same repository, tag and filename if the network requires authenticated access.
 
 ```sh
-CCX="$(mktemp -d)/Field-Lab-Premiere-0.1.15.ccx"
+CCX="$(mktemp -d)/Field-Lab-Premiere-0.1.16.ccx"
 curl --fail --location --retry 3 --output "$CCX" \
-  'https://github.com/mattb/field-lab-deployed/releases/download/v0.1.0-alpha.27/Field-Lab-Premiere-0.1.15.ccx'
-printf '%s  %s\n' '3e40e6ac46a2e66e59d36b595e222d4bdf1c0ae4875f66838c878447abbb9187' "$CCX" | shasum -a 256 -c - &&
+  'https://github.com/mattb/field-lab-deployed/releases/download/v0.1.0-alpha.28/Field-Lab-Premiere-0.1.16.ccx'
+printf '%s  %s\n' '86590c601abfc6f9460069cf75ab0002411817813c61260401899f87d3faccad' "$CCX" | shasum -a 256 -c - &&
   bash deploy/bootstrap.sh premiere --home "$APP_HOME" attach-ccx --candidate "$CANDIDATE" --ccx "$CCX"
 ```
 
@@ -27,7 +27,7 @@ Require both the matching checksum and successful payload verification before in
 
 ## Install at a quiet moment
 
-After activating the matching application, have the editor save and quit Premiere normally. Keep it closed during installation. If the editor is working, defer this step. Never force-quit Premiere.
+Have the editor save and quit Premiere normally before activating the matching application. Keep it closed during installation. If the editor is working, defer this step. Never force-quit Premiere.
 
 ```sh
 bash deploy/bootstrap.sh premiere --home "$APP_HOME" install --candidate "$CANDIDATE" --premiere-closed
@@ -60,3 +60,5 @@ Report registration, project save and runtime verification separately. Only clai
 If the Library has a named person, check **Field Lab → People** in the Project panel after sync and confirm their Search Bin contains a known clip.
 
 For a known matching camera take, compare **Synced audio** in the refreshed Library with **Field Lab → Synced Takes** in Premiere after background checks finish. Look for one editable track per matching WAV and a disabled timecode clip when the channel is separate. A combined stereo clip stays enabled for editing. Use **Export diagnostics** if the files are present but the links are missing. Leave unmatched or unfinished footage intact.
+
+For a previously incomplete sync, compare the saved revision with the last save before updating. Open **Details** for the People and Tags results in the new save. Confirm actual matches separately from clips updated for search only. Leave edited markers and transcripts intact. If matches are missing, export diagnostics and report the counts.

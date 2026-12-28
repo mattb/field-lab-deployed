@@ -16,6 +16,21 @@ export function unchangedClips(summary){
  return [...groups];
 }
 
+const binReasons={missing:'missing',unavailable:'couldn’t be checked',unexpected:'extra'};
+export function searchBinChecks(summary){
+ const checks=[];
+ for(const [key,title] of [['person','People'],['tag','Tags']]){
+  const row=summary?.bin_membership?.[key];
+  if(!row||(!row.expected&&!row.unexpected))continue;
+  const counts=Object.entries(binReasons).filter(([reason])=>row[reason]>0)
+   .map(([reason,label])=>row[reason]+' '+label);
+  const examples=(row.examples||[]).filter(e=>e.name||e.bin_name)
+   .map(e=>[e.bin_name,e.name,binReasons[e.reason]].filter(Boolean).join(' · '));
+  checks.push({label:title+' · '+row.matched+' of '+row.expected+' confirmed',counts:counts.join(' · '),examples});
+ }
+ return checks;
+}
+
 export function unchangedConflict(state){
  const pending=state?.pending?.[0], receipt=state?.last_receipt;
  if(pending?.status!=='conflict'||!pending.operation_id||pending.operation_id!==receipt?.operation_id)return null;
@@ -48,6 +63,9 @@ export function premiereStatus(state,error){
   const rows=summary?.skipped_assets;
   return normal(rows?.length&&rows.every(row=>row.reason==='import')?'Premiere · no new clips added':'Premiere · edits kept');
  }
+ if(state.state==='saved'&&(summary?.membership_only?.length||summary?.metadata_issues?.length||
+   Object.values(summary?.bin_membership||{}).some(row=>row?.missing||row?.unavailable||row?.unexpected)))
+  return normal('Premiere · update saved');
  if(state.state==='saved'&&summary?.clips)return normal('Premiere · '+summary.clips+(summary.clips===1?' clip synced':' clips synced'));
  return normal('Premiere');
 }

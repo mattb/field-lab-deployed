@@ -17,6 +17,81 @@ from urllib.parse import parse_qs, urlsplit
 CLIP_REASONS = ('missing', 'path', 'duplicate', 'owner', 'edited', 'ambiguous', 'offline', 'metadata', 'alias', 'import')
 
 
+METADATA_OPTIONS = {
+    'step': ('schema', 'metadata_read', 'ownership', 'manifest', 'marker_read', 'transcript_read',
+             'conflict', 'markers', 'transcript', 'write', 'transcript_verify', 'metadata_verify',
+             'marker_verify', 'membership_read', 'membership_write', 'membership_verify'),
+    'field': ('FieldLabProjectId', 'FieldLabAssetId', 'FieldLabTags', 'FieldLabTagIds',
+              'FieldLabPersonIds', 'FieldLabNotes', 'FieldLabVisiblePeople', 'FieldLabSpeakers',
+              'FieldLabManifest', 'marker', 'transcript'),
+    'reason': ('unavailable', 'missing', 'invalid', 'edited', 'mismatch', 'failed'),
+}
+BIN_REASONS = ('missing', 'unexpected', 'unavailable')
+
+
+def _counts(values, keys):
+    if not isinstance(values, dict):
+        return {}
+    return {key: values[key] for key in keys if type(values.get(key)) is int and 0 <= values[key] < 2**53}
+
+
+def _clip_sample(row):
+    asset = row.get('asset_id')
+    if isinstance(asset, str) and re.fullmatch(r'(?:[a-f0-9]{32}::)?(?:[a-f0-9]{32}|[a-f0-9]{12})', asset):
+        return {'asset_id': asset.split('::')[-1][:12]}
+    return {}
+
+
+def metadata_issues(values, *, history=False):
+    """Keep exact failure tallies. Never send host errors, metadata values or clip names."""
+    if history and isinstance(values, dict):
+        result = {key+'s': _counts(values.get(key+'s'), allowed) for key, allowed in METADATA_OPTIONS.items()}
+        rows = values.get('examples')
+    else:
+        result = {key+'s': Counter() for key in METADATA_OPTIONS}
+        rows = values
+    if not isinstance(rows, list):
+        return {}
+    examples = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get('step') not in METADATA_OPTIONS['step']:
+            continue
+        issue = {k: row[k] for k, allowed in METADATA_OPTIONS.items() if row.get(k) in allowed}
+        if not history:
+            for k, value in issue.items():
+                result[k+'s'][value] += 1
+        if len(examples) < (4 if history else 24):
+            examples.append(dict(issue, **_clip_sample(row)))
+    result = {key: dict(counts) for key, counts in result.items() if counts}
+    if examples:
+        result['examples'] = examples
+    return result
+
+
+def bin_membership(values, *, history=False):
+    """Count assignments independently for Tags and People. Bin names can identify subjects."""
+    result = {}
+    if not isinstance(values, dict):
+        return result
+    for kind in ('tag', 'person'):
+        group = values.get(kind)
+        counts = _counts(group, ('expected', 'matched', *BIN_REASONS))
+        if not counts:
+            continue
+        rows = group.get('examples')
+        if isinstance(rows, list):
+            for row in rows[:4 if history else 24]:
+                if not isinstance(row, dict) or row.get('reason') not in BIN_REASONS:
+                    continue
+                issue = dict(reason=row['reason'], **_clip_sample(row))
+                key = row.get('id')
+                if isinstance(key, str) and re.fullmatch(r'(?:(?:tag_|human_)[a-f0-9]{32}|[a-f0-9]{12})', key):
+                    issue['id'] = key.split('_')[-1][:12]
+                counts.setdefault('examples', []).append(issue)
+        result[kind] = counts
+    return result
+
+
 def clip_issues(values):
     """Export aggregate reasons and a short sample of opaque IDs. No paths or clip names."""
     if not isinstance(values, dict):
@@ -30,11 +105,7 @@ def clip_issues(values):
         for row in rows[:24]:
             if not isinstance(row, dict) or row.get('reason') not in CLIP_REASONS:
                 continue
-            sample = {'reason': row['reason']}
-            asset = row.get('asset_id')
-            if isinstance(asset, str) and re.fullmatch(r'(?:[a-f0-9]{32}::)?(?:[a-f0-9]{32}|[a-f0-9]{12})', asset):
-                sample['asset_id'] = asset.split('::')[-1][:12]
-            issues.append(sample)
+            issues.append(dict(reason=row['reason'], **_clip_sample(row)))
     return {k: v for k, v in (('counts', counts), ('issues', issues)) if v}
 
 
@@ -151,7 +222,11 @@ def premiere_summary(status):
     if not snapshot or receipt.get('status') == 'conflict':
         snapshot = receipt.get('readback')
     if isinstance(snapshot, dict):
-        for key in ('imported_assets', 'skipped_bins'):
+        if issues := metadata_issues(snapshot.get('metadata_issues')):
+            result['metadata_issues'] = issues
+        if bins := bin_membership(snapshot.get('bin_membership')):
+            result['bin_membership'] = bins
+        for key in ('imported_assets', 'skipped_bins', 'membership_only'):
             if isinstance(snapshot.get(key), list):
                 result[key + '_count'] = len(snapshot[key])
         for key in ('skipped_assets', 'skipped_aliases'):
@@ -245,6 +320,11 @@ def prior_session(data):
     result['premiere'] = clean(data['premiere'], ('at','desired_revision','applied_revision','saved_revision','paired',
                                'imported_assets_count','skipped_bins_count'),
                                {'issue':ISSUES,'last_receipt_issue':ISSUES,'failure_step':('create_bin',)})
+    result['premiere'].update(_counts(data['premiere'], ('membership_only_count',)))
+    if issues := metadata_issues(data['premiere'].get('metadata_issues'), history=True):
+        result['premiere']['metadata_issues'] = issues
+    if bins := bin_membership(data['premiere'].get('bin_membership'), history=True):
+        result['premiere']['bin_membership'] = bins
     if identity := identity_summary(data['premiere'].get('identity')):
         result['premiere']['identity'] = identity
     for key in ('skipped_assets', 'skipped_aliases'):

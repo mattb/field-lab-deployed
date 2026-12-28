@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {updateFeedback,premiereStatus,unchangedClips,unchangedConflict} from '../src/premiere-status.js';
+import {updateFeedback,premiereStatus,searchBinChecks,unchangedClips,unchangedConflict} from '../src/premiere-status.js';
 test('pending requests wait for the panel rather than claiming an imminent native save',()=>{
  const d=premiereStatus({paired:true,state:'queued',pending:[{}],saved_revision:1,last_saved_at:20,journal:{running:true,next_check_at:101}},'',100000);
  assert.equal(d.title,'1 pending for Premiere');assert.equal(d.next,'Waiting for Premiere panel');assert.equal(d.savedAt,20);
@@ -110,4 +110,23 @@ test('routine exceptions stay in Details, but a drive needing reconnection stays
  assert.deepEqual(unchangedClips(state.snapshot_summary).map(([,rows])=>rows.length),[216,43,5]);
  assert.equal(premiereStatus({...state,journal:{error:'Clips changed during sync'}}).attention,false);
  assert.equal(premiereStatus({...state,journal:{error:'Reconnect the footage drive.'}}).attention,true);
+});
+
+test('partial metadata saves stay quiet and count Search Bin results separately from clip updates',()=>{
+ const rows=Array.from({length:216},(_,i)=>({asset_id:'id'+i,name:i+'.mov'}));
+ const summary={clips:887,saved_at:18,membership_only:rows,metadata_issues:rows,bin_membership:{
+  person:{expected:216,matched:216},
+  tag:{expected:500,matched:497,missing:1,unavailable:2,unexpected:4,examples:[
+   {name:'42.mov',reason:'missing',bin_name:'Ice'},{reason:'unexpected',id:'private-id'}]}
+ }};
+ const state={paired:true,state:'saved',snapshot_summary:summary,pending:[]};
+ assert.deepEqual(premiereStatus(state,''),{title:'Premiere · update saved',next:'',attention:false,savedAt:18});
+ assert.equal(premiereStatus({...state,snapshot_summary:{clips:887,bin_membership:summary.bin_membership}},'').title,'Premiere · update saved');
+ assert.deepEqual(searchBinChecks(summary),[
+  {label:'People · 216 of 216 confirmed',counts:'',examples:[]},
+  {label:'Tags · 497 of 500 confirmed',counts:'1 missing · 2 couldn’t be checked · 4 extra',examples:['Ice · 42.mov · missing']}
+ ]);
+ assert.equal(premiereStatus({...state,pending:[{}]},'').title,'1 pending for Premiere');
+ assert.deepEqual(searchBinChecks({bin_membership:{tag:{expected:0,matched:0}}}),[]);
+ assert.deepEqual(searchBinChecks(null),[]);
 });

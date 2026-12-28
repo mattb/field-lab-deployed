@@ -1655,3 +1655,271 @@ test('a master moved into People remains visible to sync and audit without scann
  search.getItems=async()=>[];
  assert.equal((await f.adapter.audit()).sources.length,1);
 });
+
+test('216 inaccessible clip details recover in People and Tags after upgrade without importing or overwriting edits',async()=>{
+ const f=shoot(935),transcript=fixture().e.assets[0].transcript_json;
+ const tag={id:'lake',name:'Lake'},person={id:'sam',name:'Sam'};
+ const first=await f.adapter.apply(f.e);
+ const clips=f.clips;
+ const getMarkers=f.ppro.Markers.getMarkers;
+ const unreadableMarkers=new Set(clips.slice(108,162));
+ f.ppro.Markers.getMarkers=async clip=>{
+  if(unreadableMarkers.has(clip))throw Error('Markers temporarily unavailable');
+  return getMarkers(clip);
+ };
+ f.ppro.Transcript.createImportTextSegmentsAction=()=>{throw Error('Transcript import failed');};
+ for(const [i,clip] of clips.entries()){
+  const asset=f.e.assets[i],meta=JSON.parse(clip.metadata);
+  clip.getId=()=>String(i);
+  if(i<54)meta.FieldLabManifest='{truncated';
+  else if(i<108)delete meta.FieldLabManifest;
+  else if(i>=162&&i<216)asset.transcript_json=transcript;
+  else if(i>=216&&i<221)meta.FieldLabNotes='Editor note '+i;
+  else if(i>=221&&i<264)clip.path='/editor/relinked/'+clip.name;
+  if(i<221){
+   asset.tags=[tag];asset.people=[person];asset.visible_people=[person];
+   meta.EditorComment='Select '+i;
+  }
+  clip.metadata=JSON.stringify(meta);
+ }
+ const relinked=clips.slice(221,264).map(c=>c.metadata);
+ const markers=clips.slice(0,221).map(c=>JSON.stringify(c.markers));
+ const legacy=await f.adapter.apply({...f.e,base_readback:first.readback,operation_id:'legacy',revision:2});
+ assert.equal(legacy.readback.assets.length,671);
+ assert.equal(legacy.readback.skipped_assets.filter(a=>a.reason==='metadata').length,216);
+ assert.equal(legacy.readback.skipped_assets.filter(a=>a.reason==='edited').length,5);
+ assert.equal(legacy.readback.skipped_assets.filter(a=>a.reason==='path').length,43);
+ let base=legacy.readback,imports=0;
+ f.project.importFiles=async()=>{imports++;throw Error('Unexpected import');};
+ for(const revision of [3,4,5]){
+  // Simulate reopen, repeated sync and removal of assignments in the Library.
+  if(revision===5)for(const a of f.e.assets.slice(0,220)){
+   a.tags=[];a.people=[];a.visible_people=[];
+  }
+  const result=await nativeAdapter(f.ppro,{XMPMeta}).apply({
+   ...f.e,base_readback:base,projection_version:5,operation_id:'sync-'+revision,revision
+  });
+  assert.equal(result.status,'saved');
+  base=result.readback;
+  assert.equal(base.assets.length,892);
+  assert.equal(base.skipped_assets.length,43);
+  assert.ok(base.skipped_assets.every(a=>a.reason==='path'));
+  const rows=new Map(base.assets.map(a=>[a.asset_id,a]));
+  for(let i=0;i<221;i++){
+   const asset=f.e.assets[i],row=rows.get(asset.asset_id),meta=JSON.parse(clips[i].metadata);
+   assert.equal(row.membership_only,true,asset.asset_id);
+   assert.equal(row.reason,i<216?'metadata':'edited');
+   assert.deepEqual(row.tags,asset.tags);
+   assert.deepEqual(row.people,asset.people);
+   assert.equal(meta.EditorComment,'Select '+i);
+   if(i>=216)assert.equal(meta.FieldLabNotes,'Editor note '+i);
+   assert.equal(JSON.stringify(clips[i].markers),markers[i]);
+  }
+  assert.ok(base.metadata_issues.length>0);
+  assert.ok(base.metadata_issues.every(issue=>issue.asset_id&&issue.step&&issue.reason));
+  for(const audit of [base.bin_membership.tag,base.bin_membership.person]){
+   assert.equal(audit.expected,revision===5?1:221);
+   assert.equal(audit.matched,audit.expected);
+   assert.equal(audit.unexpected,0);
+  }
+  for(const query of [token(tag.id),token(person.id,'person')]){
+   const bins=f.all.filter(item=>item.query===query);
+   assert.equal(bins.length,1);
+   const found=await bins[0].getItems();
+   assert.deepEqual(found.map(c=>c.path),clips.slice(revision===5?220:0,221).map(c=>c.path));
+  }
+  assert.equal(imports,0);
+  assert.equal(f.clips.length,935);
+  assert.deepEqual(clips.slice(221,264).map(c=>c.metadata),relinked);
+ }
+});
+
+test('post-save bin audit compares native identities, even with matching filenames and counts',async()=>{
+ const f=fixture();f.e.projection_version=5;
+ f.e.assets[0].people=[{id:'lee',name:'Lee'}];
+ f.e.assets.push({...f.e.assets[0],asset_id:'b',path:'/test/other/a.mp4',tags:[],people:[],transcript_json:null});
+ const save=f.project.save;
+ f.project.save=async function(){
+  const ok=await save.call(this);
+  for(const [i,c] of f.clips.entries())c.getId=()=>String(i);
+  // The bin initially worked, but shows the other card after saving.
+  for(const bin of f.all.filter(i=>i.query&&i.name==='Lee'))bin.getItems=async()=>[f.clips[1]];
+  return ok;
+ };
+ const result=await f.adapter.apply(f.e);
+ assert.equal(result.status,'saved');
+ const {tag,person}=result.readback.bin_membership;
+ assert.deepEqual(tag,{expected:2,matched:2,missing:0,unexpected:0,unavailable:0,examples:[]});
+ assert.deepEqual(person,{expected:1,matched:0,missing:1,unexpected:1,unavailable:0,examples:[
+  {id:'lee',asset_id:'a',reason:'missing'},{id:'lee',asset_id:'b',reason:'unexpected'}]});
+});
+
+test('unavailable bin contents never invalidate a save or leak the host error into diagnostics',async()=>{
+ const f=fixture();f.e.projection_version=5;
+ const save=f.project.save;
+ f.project.save=async function(){
+  const ok=await save.call(this);
+  f.clips[0].getId=()=> 'native-id';
+  for(const bin of f.all.filter(i=>i.query&&i.name==='Interview'))
+   bin.getItems=async()=>{throw Error('PRIVATE /Volumes/Card/Interview.mp4');};
+  return ok;
+ };
+ const result=await f.adapter.apply(f.e);
+ assert.equal(result.status,'saved');
+ assert.deepEqual(result.readback.bin_membership.tag,{expected:2,matched:1,missing:0,unexpected:0,
+  unavailable:1,examples:[{id:'interview',asset_id:'a',reason:'unavailable'}]});
+});
+
+test('a field-sized bin mismatch reports every missing membership with bounded examples',async()=>{
+ const f=fixture();f.e.projection_version=5;
+ const first=f.e.assets[0];
+ f.e.assets=Array.from({length:216},(_,i)=>({...first,asset_id:'c'+i,path:'/test/'+i+'.mp4',
+  people:[{id:'lee',name:'Lee'}],tags:[],markers:[],notes:[],transcript_json:null}));
+ const save=f.project.save;
+ f.project.save=async function(){
+  const ok=await save.call(this);
+  for(const [i,c] of f.clips.entries())c.getId=()=>String(i);
+  for(const bin of f.all.filter(i=>i.query))bin.getItems=async()=>[];
+  return ok;
+ };
+ const result=await f.adapter.apply(f.e);
+ assert.equal(result.status,'saved');
+ const {person}=result.readback.bin_membership;
+ assert.equal(person.expected,216);
+ assert.equal(person.missing,216);
+ assert.equal(person.examples.length,24);
+});
+
+test('reassigning a previously synced clip moves both Search Bin results and preserves editor corrections',async()=>{
+ const f=shoot(3),a=f.e.assets[0],old={id:'old',name:'Old'},next={id:'next',name:'Next'};
+ for(const asset of [a,f.e.assets[1]]){
+  asset.people=[old];asset.tags=[old];
+ }
+ const first=await f.adapter.apply(f.e);
+ const [clip,other]=f.clips;
+ clip.markers[0].comments='Editor correction';
+ clip.metadata=JSON.stringify({...JSON.parse(clip.metadata),FieldLabNotes:'Preferred take'});
+ a.people=[next];a.tags=[next];
+ let base=first.readback;
+ for(const revision of [2,3]){
+  const result=await f.adapter.apply({...f.e,projection_version:5,revision,operation_id:'move'+revision,base_readback:base});
+  base=result.readback;
+  assert.equal(result.status,'saved');
+  assert.equal(base.assets.find(r=>r.asset_id===a.asset_id).membership_only,true);
+  assert.equal(clip.markers[0].comments,'Editor correction');
+  assert.equal(clip.markers.length,1);
+  assert.equal(JSON.parse(clip.metadata).FieldLabNotes,'Preferred take');
+  for(const kind of ['person','tag']){
+   for(const [id,expected] of [[old.id,other],[next.id,clip]]){
+    const bins=f.all.filter(item=>item.query===token(id,kind));
+    assert.equal(bins.length,1);
+    const found=await bins[0].getItems();
+    assert.deepEqual(found.map(c=>c.path),[expected.path]);
+   }
+  }
+ }
+});
+
+test('a saved but unmarked import rejoins search bins only at its original, unambiguous path',async()=>{
+ const f=shoot(4),saved=await f.adapter.apply(f.e);
+ const [recover,moved,ambiguous]=f.clips;
+ const packet=JSON.stringify({EditorComment:'Retain this edit'});
+ for(const clip of [recover,moved,ambiguous])clip.metadata=packet;
+ moved.path='/editor/different-card/'+moved.name;
+ await f.project.importFiles([ambiguous.path],true,f.all.find(folder=>folder.items?.includes(ambiguous)),false);
+ const expectedClips=f.clips.length;
+ const base={
+  native_project_guid:saved.readback.native_project_guid,
+  assets:saved.readback.assets.slice(3),
+  skipped_assets:f.e.assets.slice(0,3).map(({asset_id})=>({asset_id,reason:'metadata'})),
+  prior_paths:Object.fromEntries(f.e.assets.map(a=>[a.asset_id,a.path]))
+ };
+ for(const a of f.e.assets.slice(0,3)){
+  a.tags=[{id:'hut',name:'Hut'}];a.people=[{id:'kim',name:'Kim'}];
+ }
+ const result=await f.adapter.apply({...f.e,projection_version:5,revision:2,operation_id:'recover',base_readback:base});
+ assert.equal(result.status,'saved');
+ assert.equal(result.readback.assets.find(a=>a.asset_id==='a_0').membership_only,true);
+ assert.deepEqual(result.readback.skipped_assets.map(a=>a.asset_id).sort(),['a_1','a_2']);
+ const meta=JSON.parse(recover.metadata);
+ assert.equal(meta.EditorComment,'Retain this edit');
+ assert.equal(meta.FieldLabTagIds,token('hut'));
+ assert.equal(meta.FieldLabPersonIds,token('kim','person'));
+ assert.equal(meta.FieldLabAssetId,'a_0');
+ assert.equal(moved.metadata,packet);
+ assert.equal(ambiguous.metadata,packet);
+ assert.equal(f.clips.length,expectedClips);
+});
+
+test('a prior unmarked import waits for metadata propagation and takes full notes on a subsequent sync',async()=>{
+ const f=shoot(1),a=f.e.assets[0];
+ a.markers=[];
+ const saved=await f.adapter.apply(f.e);
+ const clip=f.clips[0];
+ clip.metadata='{}';
+ a.tags=[{id:'hut',name:'Hut'}];
+ const read=f.ppro.Metadata.getProjectMetadata;
+ let stale=2;
+ f.ppro.Metadata.getProjectMetadata=async item=>{
+  if(item===clip&&clip.metadata.includes('FieldLabTagIds')&&stale>0){stale--;return '{}';}
+  return read(item);
+ };
+ const op={...f.e,projection_version:5,revision:2,operation_id:'repair',base_readback:saved.readback};
+ const result=await f.adapter.apply(op);
+ assert.equal(stale,0);
+ assert.equal(result.readback.assets[0].membership_only,true);
+ a.notes=[{id:'editor',text:'New field note',start:null}];
+ const next=await f.adapter.apply({...op,revision:3,operation_id:'followup',base_readback:result.readback});
+ assert.equal(next.readback.assets[0].membership_only,undefined);
+ assert.match(JSON.parse(clip.metadata).FieldLabNotes,/New field note/);
+});
+
+test('Premiere may finish updating only some Search Bins after save',async()=>{
+ const f=fixture();f.e.projection_version=5;
+ f.e.assets[0].people=[{id:'lee',name:'Lee'}];
+ const reads={},save=f.project.save;
+ f.project.save=async function(){
+  const ok=await save.call(this);
+  f.clips[0].getId=()=> 'native-id';
+  for(const bin of f.all.filter(i=>i.query)){
+   const original=bin.getItems.bind(bin);
+   reads[bin.name]=0;
+   bin.getItems=async()=>{
+    const n=++reads[bin.name];
+    if(bin.name==='Lee'){
+     const parent=f.all.find(i=>i.items?.includes(bin));
+     const fresh=Object.create(bin);
+     fresh.getId=()=>bin.getId();
+     fresh.getItems=async()=>{reads.Lee++;return original();};
+     parent.items[parent.items.indexOf(bin)]=fresh;
+     return [];
+    }
+    if(n===1&&bin.name==='Interview')return [];
+    return original();
+   };
+  }
+  return ok;
+ };
+ const result=await f.adapter.apply(f.e);
+ assert.equal(result.status,'saved');
+ assert.equal(reads.Interview,2);
+ assert.equal(reads.Lee,2);
+ assert.equal(Object.values(reads).filter(n=>n===1).length,1);
+ const {tag,person}=result.readback.bin_membership;
+ assert.equal(tag.matched,2);
+ assert.equal(person.matched,1);
+ assert.deepEqual([...tag.examples,...person.examples],[]);
+});
+
+test('a metadata skip alone does not establish ownership of a manually imported master',async()=>{
+ const f=shoot(2),saved=await f.adapter.apply(f.e);
+ const clip=f.clips[0],original=JSON.stringify({EditorComment:'My import'});
+ clip.metadata=original;
+ f.e.assets[0].tags=[{id:'camp',name:'Camp'}];
+ const base={native_project_guid:saved.readback.native_project_guid,assets:saved.readback.assets.slice(1),
+  skipped_assets:[{asset_id:'a_0',reason:'metadata'}]};
+ const result=await f.adapter.apply({...f.e,projection_version:5,revision:2,operation_id:'retry',base_readback:base});
+ assert.equal(clip.metadata,original);
+ assert.equal(result.readback.skipped_assets[0].reason,'owner');
+ assert.equal(f.clips.length,2);
+});

@@ -2,6 +2,15 @@
 
 Read the entries after the installed version through the selected target before updating. Version boundaries below were checked against Git commits, remote tag targets and published GitHub release metadata; dates for published releases use America/Los_Angeles. A withdrawn draft is not an install target. Detailed historical documents may describe development evidence rather than recipient-machine acceptance.
 
+## v0.1.0-alpha.28 — 2026-12-28
+
+[Release notes](docs/RELEASE-v0.1.0-alpha.28.md) · [Changes since alpha.27](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.27...v0.1.0-alpha.28)
+
+Update the Library and existing panel to 0.1.16 together. Reopen the paired project with automatic sync on. Existing projects get a fresh sync without a media scan. Ingest and CCC settings stay unchanged. Keep the matching panel and Library together on rollback and preserve pending work.
+
+- **Find clips in Premiere** — People and Tag Search Bins can include clips even when Premiere cannot update their notes, markers or transcripts. Field Lab leaves those edits in place.
+- **Check the saved result** — Details shows how many expected matches appeared in Premiere. Export diagnostics includes the affected step and field without copying the text of your edits.
+
 ## v0.1.0-alpha.27 — 2026-12-28
 
 [Release notes](docs/RELEASE-v0.1.0-alpha.27.md) · [Changes since alpha.26](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.26...v0.1.0-alpha.27)

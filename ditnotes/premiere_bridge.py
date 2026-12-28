@@ -26,7 +26,9 @@ PROTOCOL = 1
 # Bump when deterministic metadata/native mappings change, even if the source
 # catalog and human edits do not. This is independent of AI inference profiles:
 # a bridge upgrade reprojects metadata rather than re-running expensive models.
-PREMIERE_PROJECTION_VERSION = 3
+# Version 4 is reserved for legacy relink operations. Version 5 retries
+# missing People and Tag membership even on an otherwise unchanged catalog.
+PREMIERE_PROJECTION_VERSION = 5
 RELINK_TIMEOUT = 90
 MAX_ASSETS = 10000
 MAX_RECEIPT_BYTES = 128 * 1024 * 1024
@@ -42,9 +44,15 @@ def _legacy_guid_failure(packet):
 
 
 
+def _outdated_panel(packet):
+    return (packet.get('status') == 'error' and not packet.get('readback')
+            and str(packet.get('message')).partition('\n')[0].strip().removeprefix('Error: ')
+            == 'Unsupported native projection version')
+
+
 def _retryable_snapshot(packet):
     """Known queue blockers from earlier panels, replayed once by this bridge."""
-    if _legacy_guid_failure(packet):
+    if _legacy_guid_failure(packet) or _outdated_panel(packet):
         return True
     message = packet.get('message')
     if packet.get('status') == 'error' and isinstance(message, str):
@@ -110,10 +118,49 @@ def _baseline(row):
         # A skipped master is not evidence of identity, but neither is it
         # a new import. Preserve this distinction after compacting a large save.
         keys = ('native_project_guid', 'skipped_assets', 'skipped_aliases', 'imported_assets',
-                'absent_assets', 'skipped_bins', 'bins', 'tag_layout', 'people_layout')
+                'absent_assets', 'skipped_bins', 'bins', 'tag_layout', 'people_layout', 'bin_membership')
         return {key: readback[key] for key in keys if key in readback} | {
-            'assets': [dict(asset_id=a['asset_id'], path=a['path']) for a in readback['assets']]}
+            'assets': [{k:a[k] for k in ('asset_id', 'path', 'membership_only', 'reason') if k in a}
+                       for a in readback['assets']]}
     return readback
+
+
+def _prior_paths(db, baseline, history=None):
+    # An older panel could save a new master before its metadata write failed.
+    # Only a confirmed import or a verified readback establishes its path.
+    # Include aliases by their original IDs. Never infer an import from a skip.
+    wanted = {a['asset_id'] for key in ('skipped_assets', 'skipped_aliases')
+              for a in (baseline or {}).get(key, []) if a['reason'] == 'metadata'}
+    if not wanted:
+        return history
+    # Scan older saves just once for a persistent issue. Key the in-memory
+    # result to the immutable receipt and check newer saves first.
+    cached_id, cached = history or (None, {})
+    latest, requested = None, wanted.copy()
+    paths = {}
+    for op, revision, receipt in db.execute("""SELECT operation_id,revision,receipt FROM premiere_bridge_operations
+            WHERE status IN ('saved','unchanged') AND operation_kind='snapshot'
+            ORDER BY revision DESC"""):
+        latest = latest or op
+        if op == cached_id:
+            paths.update({key:cached[key] for key in wanted if cached.get(key)})
+            wanted.difference_update(cached)
+            if not wanted:
+                break
+        report = json.loads(receipt)['readback']
+        paths.update({a['asset_id']:a['path'] for a in report['assets'] if a['asset_id'] in wanted})
+        imported = wanted.intersection(report.get('imported_assets', []))
+        if imported:
+            payload = db.execute('SELECT payload FROM premiere_bridge_operations WHERE revision=?',
+                                 (revision,)).fetchone()[0]
+            paths.update({a['asset_id']:a['path'] for a in json.loads(payload)['assets']
+                          if a['asset_id'] in imported})
+        wanted.difference_update(paths)
+        if not wanted:
+            break
+    if paths:
+        baseline['prior_paths'] = paths
+    return latest, {key:paths.get(key) for key in requested}
 
 
 def _latest_baseline(db, saved):
@@ -179,6 +226,13 @@ def _snapshot_exceptions(readback, projected_assets, *, is_snapshot, unchanged=F
     return skipped
 
 
+def _can_retry_clips(base):
+    return (any(base.get(key) for key in ('skipped_assets', 'skipped_aliases', 'skipped_bins'))
+            or any(a.get('membership_only') for a in base['assets'])
+            or any(counts.get('missing') or counts.get('unavailable')
+                   for counts in base.get('bin_membership', {}).values()))
+
+
 def _summary(assets, revision, saved_at, readback, offline=()):
     skipped = {a['asset_id'] for a in readback.get('skipped_assets', [])}
     skipped_bins = {b['name'] for b in readback.get('skipped_bins', []) if b.get('kind') != 'person'}
@@ -197,6 +251,26 @@ def _summary(assets, revision, saved_at, readback, offline=()):
             paths = {a['asset_id']: a['relative_path'] for a in sources}
             result[key] = [dict(asset_id=r['asset_id'], reason=r['reason'], name=paths[r['asset_id']])
                            for r in readback[key]]
+    partial = [a for a in readback.get('assets', []) if a.get('membership_only')]
+    if partial or readback.get('metadata_issues') or readback.get('bin_membership'):
+        paths = {a['asset_id']: a['relative_path'] for a in assets}
+        paths.update({alias['asset_id']: alias['relative_path'] for a in assets for alias in a.get('native_aliases', [])})
+        if partial:
+            result['membership_only'] = [dict(asset_id=a['asset_id'], reason=a['reason'], name=paths[a['asset_id']])
+                                         for a in partial]
+        if readback.get('metadata_issues'):
+            result['metadata_issues'] = [dict(issue, name=paths[issue['asset_id']])
+                                         for issue in readback['metadata_issues']
+                                         if isinstance(issue, dict) and issue.get('asset_id') in paths]
+        if readback.get('bin_membership'):
+            result['bin_membership'] = {}
+            for kind, field in (('tag', 'tags'), ('person', 'people')):
+                counts = readback['bin_membership'].get(kind)
+                if counts:
+                    names = {b['id']: b['name'] for a in assets for b in a.get(field, [])}
+                    result['bin_membership'][kind] = dict(counts, examples=[
+                        dict(issue, name=paths.get(issue.get('asset_id')), bin_name=names.get(issue.get('id')))
+                        for issue in counts.get('examples', [])])
     if offline:
         result.setdefault('skipped_assets', []).extend(offline)
     for key in ('skipped_bins', 'imported_assets'):
@@ -673,6 +747,7 @@ class PremiereBridge:
         self.catalog_provider = catalog_provider
         self._catalog_signature = None
         self._catalog_value = None
+        self._path_history = None
 
     def catalog(self):
         if self.catalog_provider:
@@ -843,6 +918,7 @@ class PremiereBridge:
                                                    and t['id'] not in scheduled)]
                 baseline = store.db.execute("SELECT revision, receipt FROM premiere_bridge_operations WHERE status='saved' AND operation_kind='snapshot' ORDER BY revision DESC LIMIT 1").fetchone()
                 desired['base_readback'] = _latest_baseline(store.db, baseline)
+                self._path_history = _prior_paths(store.db, desired['base_readback'], self._path_history)
                 encoded = canonical(desired)
                 previous_revision = store.db.execute('SELECT max(revision) FROM premiere_bridge_operations').fetchone()[0]
             finally:
@@ -873,8 +949,7 @@ class PremiereBridge:
                 # An explicit Update Premiere can retry clips after manual changes
                 # in Premiere. Automatic polling must not resubmit unchanged data.
                 retry_clips = (retry_skipped and row and (row['status'] == 'unchanged' or
-                               (row['status'] == 'saved' and any(desired['base_readback'].get(key)
-                                for key in ('skipped_assets', 'skipped_aliases', 'skipped_bins')))))
+                               (row['status'] == 'saved' and _can_retry_clips(desired['base_readback']))))
                 if (retry_clips or retry_take is not None or not row or row['status']=='cancelled' or row['desired_hash'] != desired_hash
                         or (refresh and row['revision'] < int(refresh[0]))):
                     operation_id = 'op_' + uuid.uuid4().hex
@@ -1037,6 +1112,8 @@ class PremiereBridge:
         with store._transaction():
             op = row['operation_id']
             event = 'identity_retry' if legacy else 'snapshot_retry'
+            if _outdated_panel(receipt):
+                event = 'panel_retry'
             if db.execute("""SELECT 1 FROM premiere_bridge_events
                 WHERE operation_id=? AND event_type=?""", (op, event)).fetchone():
                 return
@@ -1054,8 +1131,8 @@ class PremiereBridge:
         request = PremiereBridge._operation(row)
         if row['operation_kind'] == 'relink':
             return request
-        retry = (row['operation_kind'] == 'snapshot' and row['receipt']
-                 and _retryable_snapshot(json.loads(row['receipt'])))
+        attempt = json.loads(row['receipt']) if row['operation_kind'] == 'snapshot' and row['receipt'] else {}
+        retry = _retryable_snapshot(attempt)
         # A queued command or later snapshot can predate an earlier save. Use
         # the newly confirmed project identity at delivery, keeping the desired
         # content immutable. Legacy retries can also have a sparse command base.
@@ -1075,12 +1152,17 @@ class PremiereBridge:
                                             (previous['revision'],)).fetchone()
             baseline = _latest_baseline(store.db, previous)
             if baseline and baseline.get('native_project_guid'):
+                if row['operation_kind'] == 'snapshot':
+                    _prior_paths(store.db, baseline)
                 request['base_readback'] = baseline
         redirects = any(alias.get('redirect') for a in request['assets'] for alias in a.get('native_aliases', []))
         if redirects or retry:
             # Older panels treat aliases as mandatory and cannot repair an
             # offline master. They check the outer path before calling apply().
             field = 'redirect_request' if redirects else 'identity_request'
+            if _outdated_panel(attempt):
+                # Older panels must leave the retry queued until the new panel opens.
+                field = 'membership_request'
             return {field:request, 'native_project_path':'the updated Field Lab panel',
                     'operation_id':row['operation_id'], 'revision':row['revision']}
         return request
@@ -1114,9 +1196,9 @@ class PremiereBridge:
                     raise ValueError('Receipt does not match an operation')
                 receipt_hash = hashlib.sha256(encoded_receipt.encode()).hexdigest()
                 seen = store.db.execute('SELECT 1 FROM premiere_bridge_receipts WHERE receipt_hash=?', (receipt_hash,)).fetchone()
-                stale_legacy = (_legacy_guid_failure(receipt) and store.db.execute(
-                    "SELECT 1 FROM premiere_bridge_events WHERE operation_id=? AND event_type='identity_retry'",
-                    (row['operation_id'],)).fetchone())
+                stale_legacy = ((_legacy_guid_failure(receipt) or _outdated_panel(receipt)) and store.db.execute(
+                    "SELECT 1 FROM premiere_bridge_events WHERE operation_id=? AND event_type=?",
+                    (row['operation_id'], 'panel_retry' if _outdated_panel(receipt) else 'identity_retry')).fetchone())
                 if row['status'] in ('cancelled', 'saved', 'unchanged') or stale_legacy:
                     # Preserve even a late attempt as evidence without changing
                     # a terminal decision or pretending cancellation is a save.
@@ -1172,6 +1254,14 @@ class PremiereBridge:
                         raise ValueError('Native readback must account for every projected asset exactly once')
                     if any(asset.get('path') != expected[asset['asset_id']] for asset in actual):
                         raise ValueError('Native readback source path differs from the projected asset')
+                    for asset in actual:
+                        if 'membership_only' not in asset:
+                            continue
+                        source = projected_assets[asset['asset_id']]
+                        if (projected.get('projection_version', 0) < 5 or row['operation_kind'] != 'snapshot'
+                                or asset['membership_only'] is not True or asset.get('reason') not in ('metadata', 'edited')
+                                or any(asset.get(key) != source.get(key, []) for key in ('tags', 'people'))):
+                            raise ValueError('Premiere has not confirmed the clip’s tags and people')
                     if receipt['status'] != 'unchanged' and row['operation_kind'] == 'snapshot' and projected.get('synced_takes'):
                         # An alpha.15 receipt can arrive after the upgrade. It proves
                         # the save but lacks channel routing and source out points.
@@ -1192,6 +1282,8 @@ class PremiereBridge:
                                     deferred[take['id']] = 'source'
                     if projected.get('projection_version', 0) >= 3 and not projected.get('command'):
                         for asset in actual:
+                            if asset.get('membership_only'):
+                                continue
                             transcript = projected_assets[asset['asset_id']].get('transcript_json')
                             if transcript is None:
                                 continue

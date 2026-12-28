@@ -411,3 +411,26 @@ test('a saved field project keeps 264 routine exceptions behind Details',async()
  assert.equal(p.elements.advanced.style.display,'none');
  assert.equal(p.elements.summary.textContent,'25 tag bins');
 });
+
+test('partial repairs show actual matches behind Details without claiming full sync',async()=>{
+ const bin_membership={person:{expected:3,matched:2},tag:{expected:1,matched:1}};
+ const p=await panel(request(),async()=>({status:'saved',readback:{assets:[{membership_only:true}],bin_membership}}));
+ function check(){
+  assert.equal(p.elements.status.textContent,'Saved to Premiere.');
+  assert.match(p.elements.details.textContent,/People and Tags only · 1 clip/);
+  assert.match(p.elements.details.textContent,/People · 2 of 3 matches confirmed/);
+ }
+ check();
+ p.files['request.json']=null;
+ p.files['status.json']={state:'saved',snapshot_summary:{clips:1,membership_only:[{}],bin_membership}};
+ await p.poll(2000);
+ check();
+});
+
+for(const http of [true,false])test('updated panel resumes a pending metadata repair via '+(http?'HTTP':'folder'),async()=>{
+ const op={...request(),projection_version:5};
+ const p=await panel({...wrapped(),identity_request:undefined,membership_request:op},async()=>({status:'saved'}),{http});
+ assert.equal(p.calls.length,1);
+ assert.equal(p.calls[0].op.projection_version,5);
+ assert.equal(p.receipts[0].status,'saved');
+});

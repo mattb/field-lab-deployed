@@ -1,5 +1,5 @@
 'use strict';
-const BUILD_ID='main-d965288127f9';
+const BUILD_ID='main-f6042bf31a80';
 const ppro=require('premierepro');
 const {storage,xmp,host}=require('uxp');
 const version=String(host?.version||'0').split('.').map(Number);
@@ -78,7 +78,16 @@ function showOutcome(report,request,unchanged){
  const synced=report?.clips??report?.asset_count??report?.assets?.length??0;
  const added=report?.imported_assets?.length||0;
  const message=[],details=[];
- if(!unchanged)message.push('Saved to Premiere',synced+' '+(synced===1?'clip':'clips')+' synced');
+ const partial=report?.membership_only?.length||report?.assets?.filter(a=>a.membership_only).length||0;
+ const checks=report?.bin_membership;
+ if(partial)details.push('People and Tags only · '+partial+' '+(partial===1?'clip':'clips')+'. Other clip details were left as they were.');
+ for(const [key,name] of [['person','People'],['tag','Tags']]){
+  const count=checks?.[key];
+  if(count)details.push(name+' · '+count.matched+' of '+count.expected+' matches confirmed'+
+   (count.unexpected?' · '+count.unexpected+' additional results':''));
+ }
+ if(!unchanged&&partial)message.push('Saved to Premiere');
+ else if(!unchanged)message.push('Saved to Premiere',synced+' '+(synced===1?'clip':'clips')+' synced');
  else if(added)message.push('Saved to Premiere',added+' new '+(added===1?'clip':'clips'));
  else if(rows.length&&rows.every(row=>row.reason==='import'))message.push('No new clips added');
  else message.push('Your Premiere edits are unchanged');
@@ -171,7 +180,7 @@ async function sync(automatic=false,approval=null){
  try{
   const local=await bridgeFolder();
   const {request:packet,state}=await readQueue(local);
-  const request=packet?.redirect_request||packet?.identity_request||packet;
+  const request=packet?.membership_request||packet?.redirect_request||packet?.identity_request||packet;
   if(waitingForProject?.id!==request?.operation_id){
    waitingForProject=null;
    offerConfirmation();
@@ -284,5 +293,5 @@ bind('confirm-project',()=>confirmation&&sync(false,confirmation));
 bind('recheck',()=>sync(false));
 bind('audit',async()=>{const local=await bridgeFolder();if(!local)throw Error('Choose a Field Lab project first');const paired=JSON.parse(await (await local.getEntry('status.json')).read()),active=await ppro.Project.getActiveProject();if(!active||active.path!==paired.native_project_path)throw Error('Open the paired Premiere project to audit');const report={...await adapter.audit(),plugin_build:buildInfo()};const temp=await local.createFile('audit.pending.json',{overwrite:true});await temp.write(JSON.stringify(report,null,2));await temp.moveTo(local,{newName:'audit.json',overwrite:true});show(report);status('Premiere audit saved');});bind('columns',async()=>{const result=await adapter.showColumns();localStorage.setItem('fieldlab-previous-columns',localStorage.getItem('fieldlab-previous-columns')||result.previous);show(result);status('Field Lab metadata columns added');});bind('probe',probe);bind('folder',choose);bind('connect',connect);bind('sync',sync);bind('start',()=>timer?pause():start());
 el('endpoint').value=localStorage.getItem('fieldlab-endpoint')||'http://127.0.0.1:8766';el('token').value=localStorage.getItem('fieldlab-token')||'';
-bridgeFolder().then(async local=>{if(local){try{const request=JSON.parse(await (await local.getEntry('request.json')).read());projectLabel(request?.redirect_request||request?.identity_request||request);}catch{}}
+bridgeFolder().then(async local=>{if(local){try{const request=JSON.parse(await (await local.getEntry('request.json')).read());projectLabel(request?.membership_request||request?.redirect_request||request?.identity_request||request);}catch{}}
  if((local||localStorage.getItem('fieldlab-token'))&&localStorage.getItem('fieldlab-autosync')==='1')start();}).catch(error);

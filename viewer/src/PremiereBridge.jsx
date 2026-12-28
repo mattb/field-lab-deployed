@@ -1,6 +1,6 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {apiPath} from './multivolume.js';
-import {updateGuidance,updateFeedback,premiereStatus,unchangedClips,unchangedConflict} from './premiere-status.js';
+import {updateGuidance,updateFeedback,premiereStatus,searchBinChecks,unchangedClips,unchangedConflict} from './premiere-status.js';
 
 function guidance(message){
  const hint=updateGuidance(message);if(hint)return hint;
@@ -14,6 +14,33 @@ function conflictValue(value){
  if(typeof value==='string')return value;
  if(value.comments!==undefined)return value.comments;
  return JSON.stringify(value);
+}
+
+function BinDetails({summary}){
+ const checks=searchBinChecks(summary);
+ const partial=summary?.membership_only||[];
+ const issues=summary?.metadata_issues||[];
+ if(!checks.length&&!partial.length&&!issues.length)return null;
+ return <div className="premiere-unchanged">
+  {!!checks.length&&<><strong>Search Bins at last save</strong>
+   <p>Each clip counts once per bin it belongs in.</p>
+   {checks.map(({label,counts,examples})=><div key={label}>
+    <strong>{label}</strong>
+    {counts&&<div>{counts}</div>}
+    {!!examples.length&&<details><summary>Examples</summary>
+     <ul>{examples.map((text,i)=><li key={i}>{text}</li>)}</ul>
+    </details>}
+   </div>)}
+  </>}
+  {!!partial.length&&<details><summary>Only updated for search ({partial.length})</summary>
+   <ul>{partial.map(row=><li key={row.asset_id}>{row.name||'Clip'}</li>)}</ul>
+  </details>}
+  {!!issues.length&&<details><summary>Details we couldn’t confirm ({issues.length})</summary>
+   <ul>{issues.map((row,i)=><li key={i}>{row.name||'Clip'} · {
+    row.step?.startsWith('marker')?'Markers':row.step?.startsWith('transcript')?'Transcript':
+    row.step?.startsWith('membership')?'Search fields':'Clip details'}</li>)}</ul>
+  </details>}
+ </div>;
 }
 
 function UnchangedClips({summary,blocked=false,takes=[]}){
@@ -123,6 +150,7 @@ export function PremiereBridge({apiBase=''}){
     {pending?.operation_kind==='command'&&['queued','error','conflict'].includes(pending.status)&&<><p>Cancelling keeps any partial output already created in Premiere.</p><button disabled={busy} onClick={()=>action('cancel',{operation_id:pending.operation_id,reason:'Operator cancelled the request and kept Premiere changes'})}>Cancel request; keep Premiere changes</button></>}
     {reviewing&&compareEdits}
     <details className="sync-details"><summary>Details</summary>
+    {!pending&&!held&&<BinDetails summary={summary}/>}
     {!pending&&<UnchangedClips summary={state.snapshot_summary} takes={state.deferred_takes?.filter(t=>t.reason==='source')}/>}
     {!pending&&<TakeAction takes={state.deferred_takes?.filter(t=>t.reason!=='source')} busy={busy} retry={retryTake}/>}
     {!pending&&!reviewing&&compareEdits}
