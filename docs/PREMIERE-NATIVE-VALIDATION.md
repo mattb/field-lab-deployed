@@ -52,3 +52,18 @@ On December 28, 2026, a local development UXP harness drove the native adapter o
 - **Editor choices.** Create a regular bin called My choice before adding the same tag. Field Lab created My choice (tag). Deleting the tag left the regular bin intact. Deleting and undoing Portrait kept the moved Hero shots bin without creating another Portrait. The moved bin still displayed two results immediately after deletion even though the clip metadata no longer contained Portrait. This check established preservation, not immediate refresh of an editor-managed Search Bin. Across eight updates, Cut 1 retained its ID and its video cuts at 0, 8 and 16 seconds.
 
 Older receipts only name their bins. Premiere 25.6.6 reports the same type for a regular bin and a Search Bin. If an editor has replaced a legacy Search Bin with an empty ordinary bin at the exact same name and location before upgrade, Field Lab can mistake the replacement for its own. New receipts track bin IDs.
+
+## People Search Bins in Premiere 25.6.6
+
+On a Mac, a disposable UXP development command ran the repository native adapter against two temporary Premiere projects. The projects used eight synthetic MP4s, real Library databases, and synthetic face and speaker observations. Check membership inside the actual Search Bins after closing and reopening each project.
+
+1. Start with existing Tags and a two-shot sequence in an editor bin. Add two people by hand, including a person with the same name as a tag. Confirm the two bins have independent results.
+2. Rename a person and change clip assignments. Remove the other person’s last assignment, then add it back. Check one bin per name and the correct source paths.
+3. Assign a detected person to the same clip by hand. Add a named speaker to another clip. Combine them and undo. Check that the two clips appear together and then separately again. Confirm the sequence’s clip order and edit points throughout.
+4. Start a fresh project with assignments already present. Rename a People bin in Premiere and add another clip to that person in the Library. Confirm the editor’s name survives and the new clip appears in the existing bin.
+
+The first project saved and reopened all eight revisions. In the second trial the harness lost the active project after the editor rename. Reopening the intended project and replaying the pending request preserved the rename and returned all three expected clips. These trials exercised the native adapter directly. They did not install a released panel or test the field laptop.
+
+## Spelling corrections in Premiere 25.6.6
+
+A disposable eight-clip project exercised six saved revisions through the UXP development command and native adapter. Start with a two-shot cut, create two similar person names with overlapping assignments and two spellings of a location tag. After reopening, verify separate bins. Combine the people and merge the tags in the Library store. After sync and reopen the surviving person bin held four distinct clips and the tag bin held three. Undo both operations and check the original four memberships again. Finally add two distinct people with identical spelling, then rename just one. The two bins stayed separate with the right clip in each. The editorial cut kept its clip order and edit points throughout. Browser tests exercised the controls separately from the native adapter trial.

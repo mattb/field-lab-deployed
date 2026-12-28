@@ -49,6 +49,29 @@ class StaticExportSafety(unittest.TestCase):
 
  def run_export(self):return export(self.project,self.output,tool_root=self.tool,ui_dist=self.ui)
 
+ def test_manual_assignment_is_searchable_without_claiming_a_face_or_speaker(self):
+  with ProjectStore(self.db,'fixture') as s:
+   pid=s.assign_clip_person('sha-one',name='Morgan')['person_id']
+   s.note_unified_person(pid,'Research coordinator')
+   self.catalog['search_projection']=project_documents(self.catalog,s)
+   s.mark_indexed(s.edit_revision)
+  self.publish()
+  self.run_export()
+  data=self.output/'data'
+  browse=json.loads((data/'browse.json').read_text())
+  person=next(p for p in browse['people'] if p['id']==pid)
+  self.assertEqual(person['contents'],['sha-one'])
+  self.assertEqual(person['manual_contents'],['sha-one'])
+  docs=json.loads((data/'catalog.json').read_text())['search_projection']['documents']
+  credit,note=[d for d in docs if pid in d['personIds']]
+  self.assertEqual(credit['personNames'],['Morgan'])
+  self.assertEqual(credit['source'],'operator_person_assignment')
+  self.assertEqual(note['text'],'Research coordinator')
+  for d in (credit,note):
+   self.assertFalse(d['visiblePersonIds'] or d['heardPersonIds'] or d['speakerIds'] or d['faceIds'])
+  person=next(p for p in json.loads((data/'people.json').read_text())['people'] if p['id']==pid)
+  self.assertTrue(person['appearances'][0]['manual'])
+
  def test_current_tags_and_groups_survive_static_export_without_deleted_names(self):
   with ProjectStore(self.db,'fixture') as s:
    tag,deleted=s.set_asset_tags('sha-one',['Hut','Typoo'],0)['tags']

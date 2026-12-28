@@ -61,3 +61,25 @@
 .organizer-picked strong{margin:8px 0}
 .organizer-picked button{display:inline-block;max-width:100%;text-align:left;overflow-wrap:anywhere;padding:4px 8px;margin:0 5px 5px 0;border:1px solid #d5dfe2;background:white;font-size:13px;color:#213b48}
 .organizer-picked span{margin-left:4px;color:#527180}
+
+.tag-review{color:#225b76;padding-left:26px}
+.tag-duplicates[open]{display:flex;flex-direction:column;width:min(620px,95vw)}
+.tag-duplicates ul{list-style:none;margin:0;padding:0 20px;overflow:auto}
+.tag-duplicates li{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:12px;padding:12px 0;overflow-wrap:anywhere}
+.tag-duplicates .tag-pairs-info{display:block;text-align:center}
+.tag-duplicates li+li{border-top:1px solid #e1e5e7}
+.tag-duplicates strong,.tag-duplicates small{display:block;color:#20272a}
+.tag-duplicates small{color:#586269;font-size:13px}
+.tag-duplicates .tag-merge{background:#e2f0f6;text-align:left;padding:8px 12px;font-size:13px;overflow-wrap:anywhere}
+.tag-duplicates .tag-merge strong{font-size:14px}
+.tag-duplicates .tag-merge:hover:not(:disabled){background:#cce4ef}
+.tag-duplicates .tag-notice button{flex:none}
+@media(max-width:480px){
+ .tag-duplicates .organizer-head,.tag-duplicates .organizer-bottom{padding:12px}
+ .tag-duplicates ul{padding:0 10px}
+ .tag-duplicates li{gap:2px}
+}
+.asset-tags .tag-create{border-top:1px solid #d5dfe2;color:#214b58;font-weight:500}
+.asset-tags .tag-create:first-child{border-top:0}
+.asset-tags .react-tags__listbox-option[aria-disabled=true]{color:#666;cursor:default}
+.asset-tags-status{overflow-wrap:anywhere}

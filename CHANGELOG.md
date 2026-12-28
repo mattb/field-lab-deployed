@@ -4,6 +4,20 @@ Read the entries after the installed version through the selected target before 
 
 ## Unreleased
 
+## v0.1.0-alpha.25 — 2026-12-28
+
+[Release notes](docs/RELEASE-v0.1.0-alpha.25.md) · [Changes since alpha.24](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.24...v0.1.0-alpha.25)
+
+From alpha.24, reload the Library and update existing Premiere panels to 0.1.14. Verify a fresh save in the paired project. Keep queued work, ingest settings and CCC tasks. New tables store manual People links without a media rescan. Read intervening entries for older installs. Rolling back software leaves saved edits in place.
+
+- **Spelling suggestions** — People and Tags offer recent choices, partial matches and likely spellings as you type. You can pick an existing entry or deliberately create a separate one.
+- **Possible duplicates** — Review similar names under People or Tags, swap which name to keep, combine and undo. In Premiere the matching Search Bins follow the next saved sync.
+- **Tags** — Adding a tag clears Untagged immediately. Saves continue across clip switches, recover interrupted requests and resume drafts when you reopen a clip.
+- **People** — Link someone to a clip by name even if the camera never sees their face. Search includes those links. Removing one leaves detected faces and voices intact.
+- **Premiere** — The updated panel creates a Search Bin for each named person under Field Lab → People, alongside Tags. Update the Library and the panel together. Names, merges and removals carry over on sync.
+
+- Added installer checks after the alpha.24 checksum issue with panel 0.1.13. The original tagged guide listed the previous installer checksum. The published installer is unchanged. Release checks now compare the guide with the packaged panel.
+
 ## v0.1.0-alpha.24 — 2026-12-28
 
 [Release notes](docs/RELEASE-v0.1.0-alpha.24.md) · [Changes since alpha.23](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.23...v0.1.0-alpha.24)

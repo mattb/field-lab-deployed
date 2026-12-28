@@ -111,8 +111,8 @@ def _ns(primary,value):return primary+'::'+str(value)
 
 def _rewrite(value,primary):
     """Namespace identities without merging unrelated names/evidence."""
-    ids={'sourceId','id','asset_id','content_id','contentId','assetId','document_id','person_id','face_id','evidence_id','observation_id','subject_id','candidate_id','source_id','target_id','person_a','person_b','face_a','face_b','event_id','annotation_id','link_id'}
-    lists={'contents','visible_contents','heard_contents','asset_ids','visiblePersonIds','heardPersonIds','personIds','faceIds','voiceIds','annotationIds','tagIds'}
+    ids={'sourceId','id','asset_id','content_id','contentId','assetId','document_id','person_id','face_id','evidence_id','observation_id','subject_id','subjectId','candidate_id','source_id','target_id','person_a','person_b','face_a','face_b','event_id','annotation_id','link_id'}
+    lists={'contents','visible_contents','heard_contents','manual_contents','asset_ids','visiblePersonIds','heardPersonIds','personIds','faceIds','voiceIds','speakerIds','annotationIds','tagIds'}
     if isinstance(value,list):return [_rewrite(v,primary) for v in value]
     if not isinstance(value,dict):return value
     result={}
@@ -120,14 +120,15 @@ def _rewrite(value,primary):
         if isinstance(item,str) and item.startswith(('/media/','/notes/')):result[key]='/primaries/'+primary+item
         elif key.startswith('original_'):result[key]=copy.deepcopy(item)
         elif key in ids and isinstance(item,str):result[key]=_ns(primary,item)
+        elif key=='rejected_pairs':result[key]=[[_ns(primary,v) for v in pair] for pair in item]
         elif key in lists and isinstance(item,list):result[key]=[_ns(primary,v) for v in item]
         else:result[key]=_rewrite(item,primary)
     return result
 
 
 def _shoot_documents(cached):
-    """An unplugged primary can have newer tag edits than its search publication."""
-    from .search_projection import _tag_text
+    """An unplugged primary can have newer tag and people edits than its search publication."""
+    from .search_projection import _tag_text, manual_person_document
     catalog, state = cached['catalog'], cached['state']
     projection = catalog.get('search_projection', {})
     documents = projection.get('documents', [])
@@ -135,8 +136,12 @@ def _shoot_documents(cached):
         yield from documents
         return
 
-    # Only tags are overlaid. They have no embeddings, so speech and image
-    # vectors still correspond to their original document IDs.
+    # Tag and manual person rows have no vectors. Keep all timed evidence
+    # intact and omit obsolete notes belonging only to removed assignments.
+    manual = {}
+    for person in cached.get('people', {}).get('people', []):
+        for content in person.get('manual_contents', []):
+            manual.setdefault(content, {})[person['id']] = person
     assignments = {}
     for tag in state.get('asset_tags', []):
         assignments.setdefault(tag['content_id'], []).append(tag)
@@ -146,6 +151,13 @@ def _shoot_documents(cached):
     represented = set()
     for doc in documents:
         content = doc.get('contentId')
+        if doc.get('source') == 'operator_person_assignment':
+            continue
+        if doc.get('identityBasis') == 'operator_assignment':
+            person = manual.get(content, {}).get(doc['subjectId'])
+            if not person or person.get('notes') != doc['text']:
+                continue
+            doc = dict(doc, personNames=[person['name']] if person.get('name') else [])
         if doc['kind'] == 'tag':
             if content in assignments:
                 represented.add(doc['assetId'])
@@ -155,6 +167,8 @@ def _shoot_documents(cached):
     for asset in catalog.get('assets', []):
         aid = asset['id']
         content = asset.get('content_id') or aid
+        for person in manual.get(content, {}).values():
+            yield manual_person_document(asset, person, assignments.get(content, []))
         if content in assignments and aid not in represented:
             yield dict(id=aid+':tags', kind='tag', assetId=aid, contentId=content,
                        title=asset['name'], path=asset.get('relative_path', asset['name']),
@@ -553,7 +567,7 @@ class MultiVolumeLibrary:
                 src.backup(dst)
                 if dst.execute('PRAGMA quick_check').fetchone()[0]!='ok':raise ValueError('Cached metadata database failed integrity check')
         self.checkpoint('database_copied')
-        state={'people':[],'observations':[],'faces':[],'face_observations':[],'annotations':[],'links':[],'asset_tags':[],'tag_vocabulary':[],'tag_groups':[],'tag_revision':0,'edit_revision':0,'indexed_edit_revision':0,'index_error':None}
+        state={'people':[],'manual_person_assignments':[],'observations':[],'faces':[],'face_observations':[],'annotations':[],'links':[],'asset_tags':[],'tag_vocabulary':[],'tag_groups':[],'tag_revision':0,'edit_revision':0,'indexed_edit_revision':0,'index_error':None}
         browse={'tags':[],'tag_groups':[],'tag_revision':0,'faces':[],'people':[],'asset_times':{}}
         people={'people':[],'candidates':[],'history':[],'edit_revision':0}
         if db.exists():
@@ -739,9 +753,14 @@ class MultiVolumeLibrary:
             if not cached:continue
             available=self.available(pid)
             browse = cached['browse']
-            revisions.append((pid, available, browse.get('revision', 0), cached['catalog'].get('catalog_revision')))
             context = self.contexts.get(pid)
-            if context and available and context.metadata.tag_change != context.metadata.cached_tags:
+            if context and available and context.metadata.people_change != context.metadata.cached_people:
+                change = context.metadata.people_change
+                live = context.metadata.browse()
+                if live.get('revision') == browse.get('revision'):
+                    context.metadata.cached_people = change
+                browse = live
+            elif context and available and context.metadata.tag_change != context.metadata.cached_tags:
                 # A full cache refresh may still be copying previews. Read only
                 # the tag tables for the edited primary until it catches up.
                 from .metadata_api import tag_browse
@@ -753,6 +772,7 @@ class MultiVolumeLibrary:
                         browse = {**browse, **tag_browse(store, known)}
                     else:
                         context.metadata.cached_tags = change
+            revisions.append((pid, available, browse.get('revision', 0), cached['catalog'].get('catalog_revision')))
             value=_rewrite(browse,pid)
             # A specific volume edits its own vocabulary. Only the content IDs
             # need to match the shoot's namespaced asset list in that view.
@@ -783,7 +803,7 @@ class MultiVolumeLibrary:
     def people(self,query=None):
         from .people_api import cached_review,review_query
         args=review_query(query or {})
-        result={'people':[],'candidates':[],'history':[],'edit_revision':0,'readonly':True,
+        result={'people':[],'candidates':[],'history':[],'rejected_pairs':[],'edit_revision':0,'readonly':True,
                 'summary':args['content_id'] is not None or (args['summary'] and args['person_id'] is None)}
         for pid,profile in self.registry()['profiles'].items():
             if any(key is not None and not key.startswith(pid+'::') for key in (args['person_id'],args['content_id'])):
@@ -792,11 +812,15 @@ class MultiVolumeLibrary:
             if not cached:continue
             available=self.available(pid)
             local={k:v.removeprefix(pid+'::') if isinstance(v,str) else v for k,v in args.items()}
-            snapshot=cached_review(cached['people'],**local)
+            context = self.contexts.get(pid)
+            if context and available and context.metadata.people_change != context.metadata.cached_people:
+                snapshot = context.metadata.people_review(**local)
+            else:
+                snapshot = cached_review(cached['people'],**local)
             value=_rewrite(snapshot,pid)
             for person,original in zip(value['people'],snapshot['people']):
                 person.update(primary_id=pid,primary_label=profile.get('label',pid),original_person_id=original['id'],available=available)
-            for key in ['people','candidates','history']:result[key].extend(value.get(key,[]))
+            for key in ['people','candidates','history','rejected_pairs']:result[key].extend(value.get(key,[]))
         return result
 
     def cached_api(self,primary,path,query=None):
@@ -805,6 +829,9 @@ class MultiVolumeLibrary:
         key={'/api/catalog':'catalog','/api/metadata':'state','/api/annotations-state':'state','/api/browse':'browse','/api/people/review':'people','/api/search-vectors':'vectors'}.get(path)
         if key:
             value=cached[key]
+            if key=='catalog':
+                value = dict(value, search_projection=dict(value.get('search_projection', {}),
+                                                           documents=list(_shoot_documents(cached))))
             if key=='people':
                 from .people_api import cached_review,review_query
                 value=cached_review(value,**review_query(query or {}))
@@ -873,11 +900,14 @@ class _PrimaryContext:
         from .metadata_api import MetadataAPI
         class GuardedMetadata(MetadataAPI):
             tag_change = cached_tags = 0
+            people_change = cached_people = 0
 
             def mutate(api,path,v):
                 result = super().mutate(path,v)
                 if path in ('/api/tags/manage','/api/asset-tags','/api/metadata/copy','/api/metadata/undo-copy'):
                     api.tag_change = time.monotonic_ns()
+                if path.startswith('/api/people/'):
+                    api.people_change = time.monotonic_ns()
                 return result
 
             def store(api,catalog=None):

@@ -23,7 +23,7 @@ function UnchangedClips({summary,blocked=false,takes=[]}){
  if(!groups.length&&!bins.length)return null;
  return <div className="premiere-unchanged">
   {!!groups.length&&<strong>{check?'Clips to check in Premiere':'Clips left unchanged in Premiere'}</strong>}
-  {!!bins.length&&<details><summary>Tag bins skipped ({bins.length})</summary>
+  {!!bins.length&&<details><summary>{bins.some(b=>b.kind==='person')?'Search':'Tag'} bins skipped ({bins.length})</summary>
    <ul>{bins.map((bin,i)=><li key={i}>{bin.name}</li>)}</ul>
   </details>}
   {groups.map(([reason,rows])=><details key={reason}>
@@ -87,7 +87,7 @@ export function PremiereBridge({apiBase=''}){
   </button>
   {open&&<div className="premiere-controls">
    {state?.paired?<><p>{state.native_project_path}</p>{!held&&<p>Saved revision {state.saved_revision} · requested revision {state.desired_revision}</p>}
-    {state.snapshot_summary?.saved_at>0&&!held&&<p>{state.snapshot_summary.clips} clips · {state.snapshot_summary.tag_bins} tag bins · saved {new Date(state.snapshot_summary.saved_at*1000).toLocaleTimeString()}</p>}
+    {state.snapshot_summary?.saved_at>0&&!held&&<p>{state.snapshot_summary.clips} clips · {state.snapshot_summary.tag_bins} tag bins{state.snapshot_summary.person_bins>0 && ` · ${state.snapshot_summary.person_bins} People bins`} · saved {new Date(state.snapshot_summary.saved_at*1000).toLocaleTimeString()}</p>}
     {!pending&&<UnchangedClips summary={state.snapshot_summary} takes={state.deferred_takes?.filter(t=>t.reason==='source')}/>}
     {!pending&&<TakeAction takes={state.deferred_takes?.filter(t=>t.reason!=='source')} busy={busy} retry={retryTake}/>}
     {!pending&&<button disabled={busy} onClick={()=>action('queue')}>Update Premiere</button>}

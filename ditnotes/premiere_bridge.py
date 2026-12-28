@@ -110,7 +110,7 @@ def _baseline(row):
         # A skipped master is not evidence of identity, but neither is it
         # a new import. Preserve this distinction after compacting a large save.
         keys = ('native_project_guid', 'skipped_assets', 'skipped_aliases', 'imported_assets',
-                'absent_assets', 'skipped_bins', 'bins', 'tag_layout')
+                'absent_assets', 'skipped_bins', 'bins', 'tag_layout', 'people_layout')
         return {key: readback[key] for key in keys if key in readback} | {
             'assets': [dict(asset_id=a['asset_id'], path=a['path']) for a in readback['assets']]}
     return readback
@@ -181,13 +181,15 @@ def _snapshot_exceptions(readback, projected_assets, *, is_snapshot, unchanged=F
 
 def _summary(assets, revision, saved_at, readback, offline=()):
     skipped = {a['asset_id'] for a in readback.get('skipped_assets', [])}
-    skipped_bins = {b['name'] for b in readback.get('skipped_bins', [])}
+    skipped_bins = {b['name'] for b in readback.get('skipped_bins', []) if b.get('kind') != 'person'}
     result = {'clips': len(assets) - len(skipped),
               'tag_bins': len({t['id'] for a in assets if a['asset_id'] not in skipped for t in a['tags'] if t['name'] not in skipped_bins}),
               'saved_at': saved_at, 'revision': revision}
     # The editor may have removed or moved a bin since the last save.
     if 'tag_layout' in readback and isinstance(readback.get('bins'), list):
         result['tag_bins'] = len(readback['bins'])
+    if isinstance(readback.get('person_bins'), list):
+        result['person_bins'] = len(readback['person_bins'])
     for key in ('skipped_assets', 'skipped_aliases'):
         if readback.get(key):
             sources = assets if key == 'skipped_assets' else [
@@ -424,6 +426,11 @@ def build_snapshot(project, catalog, store):
         tags.setdefault(tag['content_id'], []).append({
             key: tag[key] for key in ('id', 'name', 'group_id', 'group_name') if key in tag
         })
+    # A manual association belongs in People without implying a face or speech.
+    manual = {}
+    for row in store.manual_person_assignments():
+        manual.setdefault(row['content_id'], set()).add(row['person_id'])
+    names = dict(store.db.execute('SELECT id,name FROM unified_people WHERE name_conflict=0 AND name IS NOT NULL'))
     all_people = store.people()
     people = {p['id']: p for p in all_people if not p['merged_into']}
     faces = {p['id']: p for p in store.faces() if not p['merged_into']}
@@ -501,6 +508,12 @@ def build_snapshot(project, catalog, store):
         observations = current_voices(item, store.observations(content_id))
         visible = sorted({row['face_id'] for row in store.face_observations(content_id)})
         speakers = sorted({row['person_id'] for row in observations})
+        members = {pid: names[pid] for pid in manual.get(content_id, ()) if pid in names}
+        for table, ids in ((faces, visible), (people, speakers)):
+            for key in ids:
+                identity = table.get(key)
+                if identity and identity.get('name') and not identity.get('name_conflict'):
+                    members[identity.get('unified_person_id') or key] = identity['name']
         source = item
         if linked_mic:
             source = dict(item, content_id=item['original_content_id'],
@@ -514,6 +527,7 @@ def build_snapshot(project, catalog, store):
                        # Native words must be provided with actual source timing. No
                        # fake per-word timestamps are synthesized from sentence text.
                        'transcript_json': native_transcript, 'transcript_status': transcript_status,
+                       'people': [{'id': key, 'name': members[key]} for key in sorted(members)],
                        'visible_people': [{'id': f, 'name': faces[f].get('name')} for f in visible if f in faces],
                        'speakers': [{'id': p, 'name': people[p].get('name')} for p in speakers if p in people]})
     exported = {a['asset_id']:a for a in assets}
@@ -549,6 +563,19 @@ def build_snapshot(project, catalog, store):
     removed_tags = store.removed_tag_ids()
     if removed_tags:
         snapshot['removed_tag_ids'] = removed_tags
+    # An earlier queued save can create a bin before we have its receipt.
+    # Use the directory, not today's online clips, to recognize retired names.
+    retired_people = [row[0] for row in store.db.execute("""
+        SELECT id FROM unified_people
+        WHERE name_conflict=1 OR
+          (name IS NULL AND id IN (
+             SELECT person_id FROM unified_evidence JOIN unified_names USING(modality,evidence_id)
+             UNION SELECT person_id FROM manual_people))
+          OR (name IS NOT NULL AND id NOT IN (
+             SELECT person_id FROM unified_evidence UNION SELECT person_id FROM manual_person_assignments))
+        ORDER BY id""")]
+    if retired_people:
+        snapshot['retired_person_ids'] = retired_people
     if offline:
         snapshot['offline_assets'] = offline
     takes = _synced_takes(source_assets, assets)
@@ -1163,7 +1190,7 @@ class PremiereBridge:
                     if readback.get('imported_assets'):
                         summary['imports_saved_at'] = saved_at
                     if previous:
-                        summary.update({key:previous[key] for key in ('revision','saved_at','clips','tag_bins')})
+                        summary.update({key:previous[key] for key in ('revision','saved_at','clips','tag_bins','person_bins') if key in previous})
                     _cancel_unavailable_commands(store.db, readback, row['revision'], saved_at)
                     store.db.execute("INSERT OR REPLACE INTO premiere_bridge_meta VALUES('summary',?)",
                                      (canonical(summary),))
@@ -1238,7 +1265,7 @@ class PremiereBridge:
         config = PremiereBridge._config(store)
         rows = store.db.execute("""SELECT revision,operation_id,status,
             CASE WHEN status='saved' AND length(receipt)>262144
-            THEN json_remove(receipt,'$.readback.assets','$.readback.bins','$.readback.tag_layout','$.readback.synced_takes') ELSE receipt END AS receipt,
+            THEN json_remove(receipt,'$.readback.assets','$.readback.bins','$.readback.tag_layout','$.readback.people_layout','$.readback.person_bins','$.readback.synced_takes') ELSE receipt END AS receipt,
             operation_kind,updated_at
             FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled','unchanged') OR revision IN
             (SELECT max(revision) FROM premiere_bridge_operations GROUP BY status) OR revision =

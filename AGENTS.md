@@ -8,7 +8,7 @@ The checkout contains source. The installed application lives separately. For de
 
 For a request such as “Update this laptop’s Field Lab installation from https://github.com/mattb/field-lab-deployed”, start at `docs/UPDATE.md`. No large pasted prompt or explicit “adopt backups” phrase is required. Resolve the newest published release INCLUDING prereleases unless a ref is specified, pin it, read its `FIELD-LAB-RELEASE.json`, deploy it and apply its listed workflow migrations. Main-branch code is not itself a published release. Read current repository instructions even when an installed skill is stale.
 
-An unqualified update follows only the selected manifest's scoped migrations. Alpha.24 also updates existing Field Lab Premiere panels under `docs/PREMIERE-UPDATE.md`. Check for an existing installation and stage its CCX before activation. For storage and backups, retain current ingest configuration, existing CCC tasks/filters/endpoints/schedules, Backup binding, registry and assignment records. Do not run historical CCC setup merely because an older migration record is missing/pending. Do not initialize primary ownership or start/finish a cutover during an ordinary update. New primary enrollment and CCC changes require a separate explicit request. Complete independent work and report missing preservation evidence/pending recovery precisely; no expanded pasted prompt is required.
+An unqualified update follows only the selected manifest's scoped migrations. Alpha.25 also updates existing Field Lab Premiere panels under `docs/PREMIERE-UPDATE.md`. Check for an existing installation and stage its CCX before activation. For storage and backups, retain current ingest configuration, existing CCC tasks/filters/endpoints/schedules, Backup binding, registry and assignment records. Do not run historical CCC setup merely because an older migration record is missing/pending. Do not initialize primary ownership or start/finish a cutover during an ordinary update. New primary enrollment and CCC changes require a separate explicit request. Complete independent work and report missing preservation evidence/pending recovery precisely; no expanded pasted prompt is required.
 
 ## Design for the person on location
 
@@ -74,7 +74,7 @@ Scale the review to the change. For work involving originals, persistent edits, 
 - Do not format/eject cards, delete/move original media, change filesystem permissions globally, clear an index, merge people, rename identities, or reset a project as an installation workaround.
 - Metadata, identity labels, audit history and chat live in project SQLite databases. Never overwrite them with fixtures or a database from a release. For a database backup use SQLite's backup API, not a raw copy of a live `.sqlite3` file that omits its WAL.
 - Code rollback does not undo database migrations. Follow the documented compatibility and backup checks; never blindly restore an older metadata database over subsequent operator edits.
-- Keep CCC unchanged during an explicitly software-only update. Alpha.24 normal updates also keep CCC unchanged through preservation-only adoption; do not replay earlier manifest migrations that configured tasks. CCC configuration requires a separate explicit request. Installation does not authorize deleting a backup's files or enabling a mirror's deletion policy.
+- Keep CCC unchanged during an explicitly software-only update. Alpha.25 normal updates also keep CCC unchanged through preservation-only adoption; do not replay earlier manifest migrations that configured tasks. CCC configuration requires a separate explicit request. Installation does not authorize deleting a backup's files or enabling a mirror's deletion policy.
 
 ## Evidence and reporting
 
@@ -105,3 +105,17 @@ For “prepare my next backup disk”, “switch to my next backup disk” or �
 ## Multiple ingest primaries
 
 Read `docs/MULTI-PRIMARY.md` and the cutover skill for explicit primary changes. Local laptop caches of indices, metadata and previews are allowed. Preserve UUID ownership, per-primary assignment ledgers, old CCC task pairs and queued job scope. Reconnecting or browsing an old drive must never change active ingest or Desktop Backup. Pending cutovers block ordinary startup until target validation and acceptance complete. Never bypass this by editing the registry. Cache availability is not source availability or backup verification. Use temporary roots and injected disk/app identities when testing; do not adopt or configure the developer machine implicitly.
+
+### Premiere installer release procedure
+
+1. After version approval, align the plugin manifest, the Premiere migration and the release tag in `FIELD-LAB-RELEASE.json`. Package the final panel once using [the Adobe packaging procedure](docs/PREMIERE-INSTALL.md). Name it `Field-Lab-Premiere-<panel version>.ccx`. If the panel is unchanged, reuse the exact previous installer.
+2. Set `CCX` to that file. Run `python3 deploy/check_premiere_release.py --record "$CCX"`. This checks the packaged files against the panel source and generates the checksum, filename and URL. Commit both `deploy/premiere-release.json` and `docs/PREMIERE-UPDATE.md` with the release changes. Keep the installer out of Git. Run `python3 deploy/check_premiere_release.py --ccx "$CCX"` and wait for Source checks on the approved commit.
+3. Once authorized, create a draft release targeting that exact commit and upload the same CCX. Set `TAG` to the manifest tag. Before publishing, download the draft into a fresh directory and run the following gate with the maintainer account.
+
+```sh
+dir=$(mktemp -d) &&
+gh release download "$TAG" --pattern 'Field-Lab-Premiere-*.ccx' --dir "$dir" &&
+python3 deploy/check_premiere_release.py --tag "$TAG" --ccx "$dir"/*.ccx
+```
+
+4. Publish only after this passes. Confirm **Verify published Premiere installer** passed before sending the update prompt. If a check fails, correct the draft or the release source and rerun the affected checks. Never ask a field editor to choose between checksums.

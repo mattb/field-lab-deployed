@@ -11,6 +11,7 @@ class EmptyStore:
     def unified_people(self,ensure=False):return []
     def faces(self):return []
     def asset_tag_assignments(self):return []
+    def manual_person_assignments(self):return []
     def observations(self,content):return []
     def face_observations(self,content):return []
     def annotations(self,content):return []

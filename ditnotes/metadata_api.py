@@ -197,7 +197,7 @@ class MetadataAPI:
      group=observed.get(face['id'],{'contents':set(),'sample':None})
      result['faces'].append(dict(id=face['id'],name=face['name'],created_at=face['created_at'],contents=sorted(group['contents']),sample=group['sample']))
     face_subject={m['evidence_id']:p['id'] for p in subjects for m in p['members'] if m['modality']=='face'};voice_subject={m['evidence_id']:p['id'] for p in subjects for m in p['members'] if m['modality']=='voice'}
-    present={p['id']:{'visible':set(),'heard':set(),'sample':None} for p in subjects}
+    present={p['id']:{'visible':set(),'heard':set(),'manual':set(),'sample':None} for p in subjects}
     for f in result['faces']:
      pid=face_subject.get(f['id'])
      if pid:present[pid]['visible'].update(f['contents']);present[pid]['sample']=present[pid]['sample'] or f['sample']
@@ -208,7 +208,9 @@ class MetadataAPI:
      while voice_roots.get(current):current=voice_roots[current]
      pid=voice_subject.get(current)
      if pid and r['content_id'] in known:present[pid]['heard'].add(r['content_id'])
-    result['people']=[dict(id=p['id'],name=p['name'],name_conflict=p['name_conflict'],created_at=p['created_at'],contents=sorted(present[p['id']]['visible']|present[p['id']]['heard']),visible_contents=sorted(present[p['id']]['visible']),heard_contents=sorted(present[p['id']]['heard']),sample=present[p['id']]['sample']) for p in subjects]
+    for row in store.manual_person_assignments():
+     if row['content_id'] in known:present[row['person_id']]['manual'].add(row['content_id'])
+    result['people']=[dict(id=p['id'],name=p['name'],name_conflict=p['name_conflict'],created_at=p['created_at'],contents=sorted(present[p['id']]['visible']|present[p['id']]['heard']|present[p['id']]['manual']),manual_contents=sorted(present[p['id']]['manual']),visible_contents=sorted(present[p['id']]['visible']),heard_contents=sorted(present[p['id']]['heard']),sample=present[p['id']]['sample']) for p in subjects]
     self._browse_cache=((signature,revision,routes),result)
     return result
    finally:store.db.rollback()
@@ -229,11 +231,11 @@ class MetadataAPI:
    return result
  def state(self):
   if not (self.server.project/'_DIT_NOTES/project.sqlite3').is_file() and not self._inventory().get('assets'):
-   return {'people':[],'observations':[],'faces':[],'face_observations':[],'annotations':[],'links':[],'asset_tags':[],'tag_vocabulary':[],'tag_groups':[],'tag_revision':0,'edit_revision':0,'indexed_edit_revision':0,'index_error':None}
+   return {'manual_person_assignments':[],'people':[],'observations':[],'faces':[],'face_observations':[],'annotations':[],'links':[],'asset_tags':[],'tag_vocabulary':[],'tag_groups':[],'tag_revision':0,'edit_revision':0,'indexed_edit_revision':0,'index_error':None}
   with self.store() as store:
    # A controller publication may resolve our revision gap after a retry failed.
    if store.edit_revision<=store.indexed_edit_revision:self.error=None
-   return {'people':store.people(),'observations':[{k:v for k,v in o.items() if k!='embedding'} for o in store.observations()],'faces':store.faces(),'face_observations':[{k:v for k,v in o.items() if k!='embedding'} for o in store.face_observations()],'annotations':store.annotations(),'links':store.links(status='suggested'),'asset_tags':store.asset_tag_assignments(),'tag_vocabulary':store.tag_vocabulary(),'tag_groups':store.tag_groups(),'tag_revision':store.tag_revision,'edit_revision':store.edit_revision,'indexed_edit_revision':store.indexed_edit_revision,'index_error':self.error}
+   return {'manual_person_assignments':store.manual_person_assignments(),'people':store.people(),'observations':[{k:v for k,v in o.items() if k!='embedding'} for o in store.observations()],'faces':store.faces(),'face_observations':[{k:v for k,v in o.items() if k!='embedding'} for o in store.face_observations()],'annotations':store.annotations(),'links':store.links(status='suggested'),'asset_tags':store.asset_tag_assignments(),'tag_vocabulary':store.tag_vocabulary(),'tag_groups':store.tag_groups(),'tag_revision':store.tag_revision,'edit_revision':store.edit_revision,'indexed_edit_revision':store.indexed_edit_revision,'index_error':self.error}
  def face_review(self):
   import numpy as np
   from .features import features
@@ -263,6 +265,22 @@ class MetadataAPI:
    return result
   if path in ('/api/annotation','/api/annotation/update','/api/metadata/copy','/api/metadata/undo-copy'):
    return self._edit_clips(path,v)
+  if path in ('/api/people/assign','/api/people/unassign'):
+   self.ensure_people_ready()
+   with self.store() as s, s._transaction():
+    clip=v.get('content_id')
+    self._checked_clips([clip],s)
+    def edit():
+     # Adding a link resolves the current name or checks that the selected
+     # identity is still active. Changes to other clips can proceed.
+     if path=='/api/people/assign':return s.assign_clip_person(clip,v.get('person_id'),name=v.get('name'),create_new=v.get('create_new',False))
+     # Removing a link after a merge could erase several prior decisions.
+     from .people_api import current_person_edit
+     if 'base_revision' in v and not current_person_edit(s,path,v):
+      raise TagConflict({'revision':s.edit_revision,'entity':'people'})
+     return s.unassign_clip_person(clip,v.get('person_id'))
+    result=s.apply_once(path,v,edit) if 'request_id' in v else edit()
+   self.changed.set();return result
   if path in ('/api/people/combine-many','/api/people/name','/api/people/note','/api/people/combine','/api/people/detach','/api/people/undo','/api/people/reject'):
    self.ensure_people_ready()
    with self.store() as s:
@@ -320,7 +338,7 @@ class MetadataAPI:
     # Revision gap is durable; retry periodically without dropping edits.
     if self.stop.wait(5):break
 
-ACTIONS={'/api/tags/manage','/api/synced-audio','/api/people/combine-many','/api/metadata/copy','/api/metadata/undo-copy','/api/people/note','/api/people/reject','/api/people/name','/api/people/combine','/api/people/detach','/api/people/undo','/api/asset-tags','/api/face/reject-voice','/api/face/review','/api/people/merge','/api/face/merge','/api/people/split','/api/face/split','/api/name','/api/face/name','/api/face/link','/api/face/unlink','/api/annotation','/api/annotation/update','/api/annotation/remove-inherited','/api/link/accept','/api/link/reject'}
+ACTIONS={'/api/people/assign','/api/people/unassign','/api/tags/manage','/api/synced-audio','/api/people/combine-many','/api/metadata/copy','/api/metadata/undo-copy','/api/people/note','/api/people/reject','/api/people/name','/api/people/combine','/api/people/detach','/api/people/undo','/api/asset-tags','/api/face/reject-voice','/api/face/review','/api/people/merge','/api/face/merge','/api/people/split','/api/face/split','/api/name','/api/face/name','/api/face/link','/api/face/unlink','/api/annotation','/api/annotation/update','/api/annotation/remove-inherited','/api/link/accept','/api/link/reject'}
 def handle_post(handler):
  path=urlsplit(handler.path).path
  if path not in ACTIONS:return False

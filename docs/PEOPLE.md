@@ -8,6 +8,22 @@ Review suggested connections using **Compare with**. **Same person — combine**
 
 Names and person notes save atomically with assignments and audit events. Conflicting historical labels require a reviewed name; all original labels remain in Name history. Undo last change restores the prior unified state only if later changes have not made that undo unsafe. Concurrent edits are rejected with a refresh message while the browser keeps the draft.
 
+## Add someone the camera missed
+
+Double-click **Field Lab Library** on the Desktop, choose a clip and open **People** below the viewer. In **Add person to clip**, type part of a name and select the person. For a new person, type the full name and choose **Add to clip**. The confirmation says **Person added to this clip**.
+
+**Remove link** removes your manual association on this recording. It keeps the person in the directory for reuse. If Field Lab also found a face or voice, that evidence stays. A manual link applies to the recording, including identical copies. It adds no biometric samples and makes no claim about who spoke or when someone appeared.
+
+## Reuse and tidy names
+
+Click the empty **Add person to clip** field to see recent choices. Type part of the name and use the thumbnail, clip count and example filename to choose. Press Enter on a single exact match to link that person. If two people share a name, choose the right one or explicitly create another person with that name.
+
+Open **People** in the sidebar, then **Possible duplicates** if shown. Compare the people, use **Swap** to change which name survives and choose **Combine into**. **Undo** restores the separate identities. People you previously marked as different stay out of the suggestions. Spelling alone never combines anyone.
+
+## Find a person in Premiere
+
+With the updated panel and automatic sync on, open the paired project and the Field Lab panel. After sync saves, expand **Field Lab → People** in Premiere’s Project panel. Double-click a name. The Search Bin brings together manually linked clips and named face and voice matches. A clip matching several ways appears once. **Details → Show metadata columns** shows **Visible people** and **Speakers** separately. A manual link alone leaves both columns empty.
+
 ## Existing projects
 
 The first People/navigation request creates an integrity-checked SQLite backup and migration receipt in `_DIT_NOTES/backups/`. Migration adds unified tables and a version marker in a transaction. It preserves every legacy face/voice row, embedding, profile, label, observation, annotation and existing explicit link. Same names alone do not merge people. Existing explicit face/voice links become shared People; existing rejection decisions carry forward. Interrupting the transaction rolls it back, so startup can retry.

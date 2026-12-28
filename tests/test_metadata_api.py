@@ -23,6 +23,70 @@ class API(unittest.TestCase):
   if value is not None:h['Content-Type']='application/json'
   if origin:h['Origin']=origin
   c.request('POST' if value is not None else 'GET',path,json.dumps(value) if value is not None else None,h);r=c.getresponse();body=r.read();status=r.status;c.close();return status,body
+ def test_distinct_namesakes_are_explicit_and_survive_a_retried_save(self):
+  def post(payload):
+   status,body=self.request('/api/people/assign',dict(content_id='sha',**payload))
+   self.assertEqual(status,200,body)
+   return json.loads(body)['person_id']
+  original=post(dict(name='Sam Bell'))
+  self.assertEqual(original,post(dict(name='sam  bell')))
+  create=dict(name='Sam Bell',create_new=True,request_id='second-sam')
+  second=post(create)
+  self.assertNotEqual(original,second)
+  self.assertEqual(second,post(create))
+  self.assertEqual(self.request('/api/people/assign',dict(content_id='sha',name='Sam Bell'))[0],400)
+  review=json.loads(self.request('/api/people/review?summary=1')[1])
+  self.assertEqual({p['id'] for p in review['people'] if p['name']=='Sam Bell'},{original,second})
+  status,body=self.request('/api/people/reject',dict(person_a=original,person_b=second,base_revision=review['edit_revision']))
+  self.assertEqual(status,200,body)
+  self.assertIn(sorted([original,second]),json.loads(self.request('/api/people/review?summary=1')[1])['rejected_pairs'])
+ def test_unrelated_clip_edits_do_not_block_manual_person_addition(self):
+  catalog=self.project/'_DIT_NOTES/catalog.json'
+  data=json.loads(catalog.read_text())
+  data['assets'].append(dict(id='other',content_id='other',name='other.mp4',relative_path='other.mp4'))
+  catalog.write_text(json.dumps(data))
+  revision=json.loads(self.request('/api/people/review?content_id=sha')[1])['edit_revision']
+  def assign(clip,**target):
+   status,body=self.request('/api/people/assign',dict(content_id=clip,base_revision=revision,**target))
+   self.assertEqual(status,200,body)
+   return json.loads(body)['person_id']
+  other=assign('other',name='Other')
+  sam=assign('sha',name='Sam')
+  self.assertEqual(assign('sha',person_id=other),other)
+  people=json.loads(self.request('/api/people/review?content_id=sha')[1])['people']
+  self.assertEqual({p['id'] for p in people if p['manual_contents']},{sam,other})
+ def test_manual_person_added_renamed_and_removed_by_http(self):
+  def read(path,body=None,status=200):
+   actual,data=self.request('/api/'+path,body)
+   self.assertEqual(actual,status,data)
+   return json.loads(data)
+  edit=dict(content_id='sha',name='Sam',request_id='add-sam')
+  read('people/assign',dict(edit,content_id='missing'),400)
+  result=read('people/assign',edit)
+  self.assertEqual(read('people/assign',edit),result)
+  pid=result['person_id']
+  def lookup(path):
+   return next(p for p in read(path)['people'] if p['id']==pid)
+  person=lookup('browse')
+  self.assertEqual(person['contents'],['sha'])
+  self.assertEqual(person['manual_contents'],['sha'])
+  self.assertFalse(person['heard_contents'] or person['visible_contents'])
+  person=lookup('people/review?content_id=sha')
+  self.assertEqual(person['appearances'],[dict(content_id='sha',visible=False,heard=False,manual=True,seconds=0)])
+  read('people/name',dict(person_id=pid,name='Sam Jones',base_revision=result['revision'],baseline=dict(name='Sam',name_conflict=False)))
+  self.assertEqual(lookup('people/review?summary=1')['name'],'Sam Jones')
+  remove=dict(content_id='sha',person_id=pid)
+  read('people/unassign',remove)
+  self.assertFalse(lookup('browse')['contents'])
+  self.assertFalse(any(p['id']==pid for p in read('people/review?content_id=sha')['people']))
+  read('people/assign',remove)
+  self.assertEqual(read('annotations-state')['manual_person_assignments'],[remove])
+  other=read('people/assign',dict(content_id='sha',name='Sam J'))
+  merge=read('people/combine-many',dict(person_ids=[pid,other['person_id']],name='Sam Jones',base_revision=other['revision']))
+  read('people/assign',dict(content_id='sha',person_id=other['person_id'],base_revision=other['revision']),400)
+  read('people/unassign',dict(remove,base_revision=other['revision']),409)
+  read('people/undo',dict(event_id=merge['event_id'],base_revision=read('people/review?summary=1')['edit_revision']))
+  self.assertEqual(len(read('annotations-state')['manual_person_assignments']),2)
  def test_unified_names_notes_projection_and_explicit_link(self):
   for path,value in [('/api/name',{'person_id':self.person,'name':'Xi'}),('/api/face/name',{'face_id':self.face,'name':'Portrait'}),('/api/annotation',{'content_id':'sha','text':'Evening pickup','metadata':{'tags':['north field']},'start':1,'end':2})]:self.assertEqual(self.request(path,value)[0],200)
   state=json.loads(self.request('/api/annotations-state')[1]);self.assertIsNone(state['faces'][0]['voice_link']);self.assertNotIn('embedding',state['observations'][0]);self.assertNotIn('embedding',state['face_observations'][0]);catalog=json.loads(self.request('/api/catalog')[1]);self.assertNotIn('search_projection',catalog);self.assertIn('north field',state['annotations'][0]['metadata']['tags'])

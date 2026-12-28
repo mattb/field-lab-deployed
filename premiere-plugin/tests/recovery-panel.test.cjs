@@ -369,6 +369,17 @@ for(const http of [false,true]){
   assert.equal(p.receipts.length,1);
  });
 
+ test(mode+' skipped People bins show the retry action and saved count',async()=>{
+  const readback={assets:[{}],skipped_bins:[{name:'Sam',kind:'person'}]};
+  const p=await panel(request(),async()=>({status:'saved',readback}),{http});
+  p.files['request.json']=null;
+  p.files['status.json']={native_project_path:path,state:'saved',snapshot_summary:{clips:1,person_bin_count:2,skipped_bins:readback.skipped_bins}};
+  await p.poll(2000);
+  assert.match(p.elements.status.textContent,/1 Search bin skipped/);
+  assert.match(p.elements.details.textContent,/Update Premiere.*\n\nSam/);
+  assert.match(p.elements.summary.textContent,/2 people bins/);
+ });
+
  test(mode+' skipped tag bins remain visible after save and idle polls',async()=>{
   const readback={assets:[{}],skipped_bins:[{name:'Interview'}]};
   const p=await panel(request(),async()=>({status:'saved',readback}),{http});

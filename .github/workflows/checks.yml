@@ -11,6 +11,8 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m unittest discover -s tests -p 'test_deploy.py' -v
+      - run: python deploy/check_premiere_release.py
+      - run: python -m unittest discover -s tests -p "test_premiere_release.py" -v
       - run: python -m unittest discover -s tests -p 'test_premiere_packaging.py' -v
       - run: python -m unittest discover -s tests -p 'test_premiere_install_review.py' -v
       - run: python -m unittest discover -s tests -p 'test_bootstrap.py' -v
@@ -67,7 +69,7 @@ jobs:
           import unittest
           from unittest.mock import patch
           suite = unittest.TestSuite()
-          for pattern in ('test_chat_tools.py', 'test_metadata_api.py', 'test_premiere*.py', 'test_editorial_plan_apply.py', 'test_asset_tags*.py', 'test_unified_people*.py', 'test_browse.py', 'test_search_passages.py', 'test_av_validation.py', 'test_static_export_review.py', 'test_multivolume.py', 'test_cache_stress.py', 'test_frame_sampling*.py', 'test_osmo.py', 'test_camera_audio.py', 'test_clean_playback.py', 'test_audio*.py', 'test_combined_transcript.py', 'test_diagnostic_history.py', 'test_transcript_health.py', 'test_duplicate*.py', 'test_field_reliability.py', 'test_note_autosave.py', 'test_inventory_concurrency.py'):
+          for pattern in ('test_chat_tools.py', 'test_metadata_api.py', 'test_premiere*.py', 'test_editorial_plan_apply.py', 'test_asset_tags*.py', 'test_unified_people*.py', 'test_manual_people.py', 'test_browse.py', 'test_search_passages.py', 'test_av_validation.py', 'test_static_export_review.py', 'test_multivolume.py', 'test_cache_stress.py', 'test_frame_sampling*.py', 'test_osmo.py', 'test_camera_audio.py', 'test_clean_playback.py', 'test_audio*.py', 'test_combined_transcript.py', 'test_diagnostic_history.py', 'test_transcript_health.py', 'test_duplicate*.py', 'test_field_reliability.py', 'test_note_autosave.py', 'test_inventory_concurrency.py'):
               suite.addTests(unittest.defaultTestLoader.discover('tests', pattern=pattern))
           with patch('ditnotes.sqlite_safety.require_safe_sqlite'):
               result = unittest.TextTestRunner(verbosity=2).run(suite)

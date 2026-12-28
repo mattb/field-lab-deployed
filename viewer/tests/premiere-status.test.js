@@ -75,5 +75,7 @@ test('unchanged edits leave sync available without inventing a save',()=>{
 test('a skipped tag bin is visible even with no clip issues',()=>{
  const s={paired:true,state:'saved',snapshot_summary:{clips:3,saved_at:15,skipped_bins:[{name:'Work'}]}};
  assert.deepEqual(premiereStatus(s,''),{title:'Premiere',next:'1 tag bin skipped',attention:false,savedAt:15});
+ s.snapshot_summary.skipped_bins[0].kind='person';
+ assert.equal(premiereStatus(s,'').next,'1 search bin skipped');
  assert.equal(premiereStatus({...s,pending:[{}],state:'queued'},'').next,'Waiting for Premiere panel');
 });

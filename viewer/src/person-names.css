@@ -7,3 +7,32 @@
 .person-name-options .person-candidate img,
 .person-name-options .person-placeholder { width: 40px; height: 40px; }
 .person-name-options small { display: block; overflow-wrap: anywhere; }
+.people-review .face-card .person-placeholder { width: 100%; }
+.people-review .face-card strong { overflow-wrap: anywhere; max-width: 100%; }
+.people-review .face-grid button.remove-clip-person { margin-top: 5px; padding: 4px 8px; }
+.people-review .review-header { flex-wrap: wrap; }
+.people-review .add-to-clip { margin-bottom: 16px; }
+.people-review .add-to-clip button:disabled { opacity: .55; }
+.people-review .face-card { width: 100%; }
+.people-review .face-card strong, .people-review .face-card small { padding-inline: 5px; }
+.people-review .review-layout.no-people { display: block; }
+.people-review .no-people .face-grid { display: none; }
+.people-review .no-people .review-detail { border: 0; padding: 0; }
+.detail-content .people-review { container-type: inline-size; }
+@container (max-width: 680px) {
+  .people-review .review-layout { grid-template-columns: 1fr; }
+  .people-review .review-detail { border: 0; padding: 0; }
+}
+.person-name-options.above { top: auto; bottom: 100%; }
+.person-summary { display:flex; align-items:center; gap:10px; min-width:0; overflow-wrap:anywhere; text-align:left; }
+.person-summary small { display:block; color:#555; }
+.person-summary img,.person-summary .person-placeholder { width:40px; height:40px; object-fit:cover; flex:none; }
+.person-option-heading { padding:5px 9px; color:#555; }
+.person-name-options .person-alternative { position:sticky; bottom:0; width:100%; border:none; border-top:1px solid #ccc; text-align:left; overflow-wrap:anywhere; cursor:pointer; }
+.person-name-options .person-alternative:hover,.person-name-options .person-alternative[aria-selected=true] { background:#eef4fb; }
+.people-duplicates summary { cursor:pointer; font-weight:600; }
+.person-pair { display:grid; align-items:center; grid-template-columns:1fr auto 1fr minmax(120px,auto); gap:12px; padding:10px 0; border-bottom:1px solid #ddd; }
+.person-pair button { cursor:pointer; overflow-wrap:anywhere; max-width:15rem; }
+@media(max-width:950px){
+ .person-pair { grid-template-columns:1fr auto; }
+}

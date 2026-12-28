@@ -14,6 +14,12 @@ class UnifiedPeopleMixin:
    'CREATE TABLE IF NOT EXISTS unified_person_rejections(person_a TEXT NOT NULL,person_b TEXT NOT NULL,rejected_at REAL NOT NULL,PRIMARY KEY(person_a,person_b))',
    'CREATE TABLE IF NOT EXISTS unified_person_notes(person_id TEXT PRIMARY KEY,text TEXT NOT NULL,updated_at REAL NOT NULL)',
    'CREATE TABLE IF NOT EXISTS unified_people(id TEXT PRIMARY KEY,name TEXT,created_at REAL NOT NULL,name_conflict INTEGER NOT NULL DEFAULT 0)',
+   # Keep the original identity on each clip. A merge changes only its
+   # owner, so undo preserves later removals and duplicate consolidation.
+   'CREATE TABLE IF NOT EXISTS manual_people(origin TEXT PRIMARY KEY REFERENCES unified_people(id),person_id TEXT NOT NULL REFERENCES unified_people(id))',
+   'CREATE INDEX IF NOT EXISTS manual_by_person ON manual_people(person_id)',
+   'CREATE TABLE IF NOT EXISTS manual_clip_people(content_id TEXT NOT NULL,origin TEXT NOT NULL REFERENCES manual_people(origin),PRIMARY KEY(content_id,origin))',
+   'CREATE VIEW IF NOT EXISTS manual_person_assignments AS SELECT DISTINCT content_id,person_id FROM manual_clip_people JOIN manual_people USING(origin)',
    '''CREATE TABLE IF NOT EXISTS unified_evidence(modality TEXT NOT NULL CHECK(modality IN ('face','voice')),evidence_id TEXT NOT NULL,person_id TEXT NOT NULL,provenance TEXT NOT NULL,assigned_at REAL NOT NULL,PRIMARY KEY(modality,evidence_id),FOREIGN KEY(person_id) REFERENCES unified_people(id))''',
    'CREATE INDEX IF NOT EXISTS evidence_by_person ON unified_evidence(person_id)',
    '''CREATE TABLE IF NOT EXISTS unified_names(modality TEXT NOT NULL,evidence_id TEXT NOT NULL,name TEXT NOT NULL,created_at REAL NOT NULL,PRIMARY KEY(modality,evidence_id,name))''',
@@ -92,12 +98,15 @@ class UnifiedPeopleMixin:
   if ensure:self.ensure_unified_people()
   if roots is None:_,roots=self._legacy_roots()
   result=[]
-  members={};names={}
+  members={r[0]:[] for r in self.db.execute('SELECT person_id FROM manual_people')};names={}
   for m in self.db.execute('SELECT * FROM unified_evidence ORDER BY modality,evidence_id'):
    if roots[m['modality'],m['evidence_id']]==m['evidence_id']:members.setdefault(m['person_id'],[]).append(dict(m))
   for alias in self.db.execute('''SELECT n.*,e.person_id FROM unified_names n
        JOIN unified_evidence e USING(modality,evidence_id)
        ORDER BY n.created_at,n.modality,n.evidence_id'''):
+   item=dict(alias);owner=item.pop('person_id')
+   names.setdefault(owner,[]).append(item)
+  for alias in self.db.execute("SELECT n.*,m.person_id FROM unified_names n JOIN manual_people m ON n.evidence_id=m.origin WHERE modality='manual' ORDER BY n.created_at,n.evidence_id"):
    item=dict(alias);owner=item.pop('person_id')
    names.setdefault(owner,[]).append(item)
   for person in self.db.execute('''SELECT p.*,COALESCE(n.text,'') AS notes FROM unified_people p
@@ -110,7 +119,7 @@ class UnifiedPeopleMixin:
   row=self.db.execute('SELECT p.id,p.name,p.name_conflict FROM unified_evidence e JOIN unified_people p ON p.id=e.person_id WHERE e.modality=? AND e.evidence_id=?',(modality,evidence_id)).fetchone()
   return dict(row) if row else None
  def _unified_snapshot(self):
-  return {table:[dict(r) for r in self.db.execute('SELECT * FROM '+table+' ORDER BY '+order)] for table,order in [('unified_people','id'),('unified_evidence','modality,evidence_id'),('unified_person_rejections','person_a,person_b'),('unified_person_notes','person_id')]}
+  return {table:[dict(r) for r in self.db.execute('SELECT * FROM '+table+' ORDER BY '+order)] for table,order in [('unified_people','id'),('manual_people','origin'),('unified_evidence','modality,evidence_id'),('unified_person_rejections','person_a,person_b'),('unified_person_notes','person_id')]}
  def _person_event(self,operation,reason,before):
   from .project_store import _id,_json
   event=_id('personedit');after=self._unified_snapshot()
@@ -119,9 +128,51 @@ class UnifiedPeopleMixin:
   return {'event_id':event}
  def _check_unified_person(self,person_id):
   if not isinstance(person_id,str) or not self.db.execute('SELECT 1 FROM unified_people WHERE id=?',(person_id,)).fetchone():raise ValueError('Unknown person')
+ def manual_person_assignments(self,content_id=None):
+  query='SELECT content_id,person_id FROM manual_person_assignments'
+  args=()
+  if content_id is not None:
+   query+=' WHERE content_id=?';args=(self.resolve_content(content_id),)
+  return [dict(row) for row in self.db.execute(query+' ORDER BY content_id,person_id',args)]
+ def assign_clip_person(self,content_id,person_id=None,*,name=None,create_new=False):
+  from .project_store import _id,_text
+  if type(create_new) is not bool or (create_new and name is None):raise ValueError('Enter the new person’s name')
+  if (person_id is None)==(name is None):raise ValueError('Choose a person or enter a name')
+  with self._transaction():
+   content_id=self.resolve_content(_text(content_id))
+   from .people_api import needs_enrollment
+   if needs_enrollment(self):self.ensure_unified_people()
+   named='''SELECT id,name FROM unified_people p WHERE name IS NOT NULL AND name_conflict=0
+     AND (EXISTS (SELECT 1 FROM unified_evidence WHERE person_id=p.id)
+          OR EXISTS (SELECT 1 FROM manual_people WHERE person_id=p.id))'''
+   if name is not None:
+    name=' '.join(_text(name,200).split())
+    matches=[] if create_new else [p['id'] for p in self.db.execute(named) if ' '.join(p['name'].split()).casefold()==name.casefold()]
+    if len(matches)>1:raise ValueError('Several people have this name. Choose one from the list.')
+    if matches:person_id=matches[0]
+    else:
+     person_id=_id('human')
+     self.db.execute('INSERT INTO unified_people VALUES(?,?,?,0)',(person_id,name,time.time()))
+   elif not isinstance(person_id,str) or not self.db.execute(named+' AND p.id=?',(person_id,)).fetchone():
+    raise ValueError('Choose a named person from the list.')
+   if not self.db.execute('SELECT 1 FROM manual_person_assignments WHERE content_id=? AND person_id=?',(content_id,person_id)).fetchone():
+    self.db.execute('INSERT OR IGNORE INTO manual_people VALUES(?,?)',(person_id,person_id))
+    self.db.execute('INSERT INTO manual_clip_people VALUES(?,?)',(content_id,person_id))
+    self._audit('clip_person_assigned',dict(content_id=content_id,person_id=person_id))
+   return dict(saved=True,content_id=content_id,person_id=person_id,revision=self.edit_revision)
+ def unassign_clip_person(self,content_id,person_id):
+  from .project_store import _text
+  with self._transaction():
+   content_id=self.resolve_content(_text(content_id))
+   self._check_unified_person(person_id)
+   if not self.db.execute('SELECT 1 FROM unified_evidence WHERE person_id=? UNION ALL SELECT 1 FROM manual_people WHERE person_id=?',(person_id,person_id)).fetchone():
+    raise ValueError('This person was combined. Review the clip again.')
+   removed=self.db.execute('DELETE FROM manual_clip_people WHERE content_id=? AND origin IN (SELECT origin FROM manual_people WHERE person_id=?)',(content_id,person_id))
+   if removed.rowcount:self._audit('clip_person_unassigned',dict(content_id=content_id,person_id=person_id))
+   return dict(saved=True,content_id=content_id,person_id=person_id,revision=self.edit_revision)
  def _remember_unified_name(self,person_id,name):
   if not name:return
-  for m in self.db.execute('SELECT modality,evidence_id FROM unified_evidence WHERE person_id=?',(person_id,)).fetchall():
+  for m in self.db.execute("SELECT modality,evidence_id FROM unified_evidence WHERE person_id=? UNION ALL SELECT 'manual',origin FROM manual_people WHERE person_id=? AND NOT EXISTS (SELECT 1 FROM unified_evidence WHERE person_id=?)",(person_id,person_id,person_id)).fetchall():
    self.db.execute('INSERT OR IGNORE INTO unified_names VALUES(?,?,?,?)',(m['modality'],m['evidence_id'],name,time.time()))
  def rename_unified_person(self,person_id,name):
   from .project_store import _text
@@ -157,7 +208,7 @@ class UnifiedPeopleMixin:
   with self._transaction():
    for pid in ids:
     self._check_unified_person(pid)
-    if not self.db.execute('SELECT 1 FROM unified_evidence WHERE person_id=?',(pid,)).fetchone():
+    if not self.db.execute('SELECT 1 FROM unified_evidence WHERE person_id=? UNION ALL SELECT 1 FROM manual_people WHERE person_id=?',(pid,pid)).fetchone():
      raise ValueError('A selected person changed. Refresh the selection.')
    before=self._unified_snapshot()
    for source in ids[1:]:
@@ -191,6 +242,7 @@ class UnifiedPeopleMixin:
     combined='\n\n'.join(x for x in [(target_note or [''])[0],source_note[0]] if x)
     self.db.execute('INSERT OR REPLACE INTO unified_person_notes VALUES(?,?,?)',(target_id,combined,time.time()))
    self.db.execute('UPDATE unified_evidence SET person_id=?,provenance=?,assigned_at=? WHERE person_id=?',(target_id,'operator_reviewed',time.time(),source_id))
+   self.db.execute('UPDATE manual_people SET person_id=? WHERE person_id=?',(target_id,source_id))
    self._remember_unified_name(target_id,chosen_name)
    self.db.execute('UPDATE unified_people SET name=?,name_conflict=? WHERE id=?',(chosen_name,int(conflict),target_id))
  def detach_person_evidence(self,person_id,modality,evidence_id,reason):
@@ -211,6 +263,7 @@ class UnifiedPeopleMixin:
  @staticmethod
  def _affected_people(table,row):
   if table=='unified_people':return (row['id'],)
+  if table=='manual_people':return (row['origin'],row['person_id'])
   if table=='unified_person_rejections':return (row['person_a'],row['person_b'])
   return (row['person_id'],)
  def undo_person_edit(self,event_id):
@@ -224,7 +277,7 @@ class UnifiedPeopleMixin:
    before=json.loads(event['before_state'])
    after=json.loads(event['after_state'])
    # Old events also store complete snapshots. Only undo the affected people.
-   keys={'unified_people':('id',),'unified_evidence':('modality','evidence_id'),
+   keys={'manual_people':('origin',),'unified_people':('id',),'unified_evidence':('modality','evidence_id'),
          'unified_person_rejections':('person_a','person_b'),'unified_person_notes':('person_id',)}
    participants=set()
    changes={}
@@ -238,9 +291,16 @@ class UnifiedPeopleMixin:
      for row in (old.get(key),new.get(key)):
       if row:
        participants.update(self._affected_people(table,row))
+   # A first clip assignment to an existing detected identity adds a
+   # self-reference. It can stay in place while undoing an earlier merge.
+   prior_people={r['person_id'] for r in before['unified_evidence']}
+   prior_origins={r['origin'] for r in after.get('manual_people',[])}
    for table in keys:
     def affected(snapshot):
-     return [row for row in snapshot.get(table,[]) if participants.intersection(self._affected_people(table,row))]
+     rows=[row for row in snapshot.get(table,[]) if participants.intersection(self._affected_people(table,row))]
+     if table=='manual_people':
+      rows=[r for r in rows if r['origin']!=r['person_id'] or r['origin'] in prior_origins or r['origin'] not in prior_people]
+     return rows
     if affected(current)!=affected(after):
      raise ValueError('People changed after this edit. Review before undoing.')
    for table,fields in keys.items():
@@ -253,9 +313,11 @@ class UnifiedPeopleMixin:
        row=old[key]
        self.db.execute('UPDATE unified_people SET name=?,created_at=?,name_conflict=? WHERE id=?',
                        (row['name'],row['created_at'],row['name_conflict'],row['id']))
+     elif table=='manual_people':
+      self.db.execute('UPDATE manual_people SET person_id=? WHERE origin=?',(old[key]['person_id'],key[0]))
      else:
       self.db.execute('DELETE FROM '+table+' WHERE '+where,key)
-    if table!='unified_people':
+    if table not in ('unified_people','manual_people'):
      columns=[r[1] for r in self.db.execute('PRAGMA table_info('+table+')')]
      for key in changed & old.keys():
       self.db.execute('INSERT INTO '+table+' VALUES ('+','.join('?' for _ in columns)+')',

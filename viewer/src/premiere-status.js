@@ -53,7 +53,7 @@ export function premiereStatus(state,error){
   }else if(unchanged)title+=' · '+summary.clips+(summary.clips===1?' clip synced':' clips synced');
   const next=[
    unchanged&&(needsClipCheck(summary)?unchanged+(unchanged===1?' clip to check':' clips to check'):unchanged+' left unchanged'),
-   bins&&bins+(bins===1?' tag bin skipped':' tag bins skipped'),
+   bins&&bins+(summary.skipped_bins.some(b=>b.kind==='person')?' search':' tag')+(bins===1?' bin skipped':' bins skipped'),
    takes&&takes+(takes===1?' synced take to retry':' synced takes to retry')
   ].filter(Boolean).join(' · ');
   return {title,next,attention:!!takes,savedAt};

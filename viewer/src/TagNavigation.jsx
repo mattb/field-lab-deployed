@@ -1,7 +1,9 @@
-import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
+import React,{useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react';
 import {apiPath} from './multivolume.js';
 import {tagKey} from './asset-tags.js';
 import {TagOrganizer} from './TagOrganizer.jsx';
+import {TagDuplicates} from './TagDuplicates.jsx';
+import {duplicatePairs} from './name-matches.js';
 import './tag-navigation.css';
 
 // Keep the chooser inside the window even for a tag at the bottom of a long list.
@@ -67,27 +69,31 @@ function TagActions({dialog,tags,groups,onClose,onSave}){
 }
 
 export function TagNavigation({tags,data,selection,onSelect,compare,open,toggle,row,apiBase,chooseVolume,onChanged}){
- const [organizing,setOrganizing]=useState(false);
+ const [panel,setPanel]=useState(null);
  const [folded,setFolded]=useState(new Set()),[dialog,setDialog]=useState(null);
  const [drop,setDrop]=useState(null),drag=useRef(null);
- const [notice,setNotice]=useState(null),[busy,setBusy]=useState(false);
+ const [notice,setNotice]=useState(null),[saving,setSaving]=useState(false);
+ // Undo uses the acknowledged revision. Other edits need the refreshed list.
+ const refreshing=notice?.revision>data.tag_revision;
+ const busy=saving||refreshing;
  useEffect(()=>{
-  if(!notice?.undone)return;
+  if(!notice?.undone||refreshing)return;
   const timer=setTimeout(()=>setNotice(null),2500);
   return ()=>clearTimeout(timer);
- },[notice]);
+ },[notice,refreshing]);
  const lastSelection=useRef(selection),mounted=useRef(true);
  useLayoutEffect(()=>{mounted.current=true;return ()=>{mounted.current=false;};},[]);
  lastSelection.current=selection;
  const groups=[...(data.tag_groups||[])].sort(compare);
  const editable=!!onChanged&&Number.isInteger(data.tag_revision);
+ const pairs=useMemo(()=>editable?duplicatePairs(tags):[],[tags,editable]);
  function openDialog(e,fields={}){
   setDialog({...fields,revision:data.tag_revision,anchor:e.currentTarget.getBoundingClientRect()});
  }
  async function save(change,message){
-  if(busy||!editable)return;
+  if(saving||!editable||(refreshing&&change.action!=='undo'))return;
   setDialog(null);
-  setBusy(true);
+  setSaving(true);
   setNotice({text:'Saving…'});
   const base_revision=change.action==='undo'?notice.revision:dialog?.revision??data.tag_revision;
   const request={...change,base_revision,request_id:crypto.randomUUID?.()};
@@ -131,7 +137,7 @@ export function TagNavigation({tags,data,selection,onSelect,compare,open,toggle,
    return true;
   }catch{
    setNotice({text:'Couldn’t confirm this change. Check the tag list when the connection returns.'});
-  }finally{setBusy(false);onChanged();}
+  }finally{setSaving(false);onChanged();}
  }
  function menu(item,kind){
   return editable&&<button className="tag-options" disabled={busy}
@@ -174,7 +180,7 @@ export function TagNavigation({tags,data,selection,onSelect,compare,open,toggle,
  const loose=[];
  for(const tag of tags)(buckets.get(tag.group_id)||loose).push(tag);
  const status=notice&&<div role="status" className="tag-notice">
-   <span>{notice.text}</span>
+   <span>{notice.text}{refreshing&&' Updating tag list…'}</span>
    {notice.undo&&editable&&data.tag_revision<=notice.revision&&
     <button type="button" onClick={()=>save({action:'undo',event_id:notice.undo},'Change undone.')}>Undo</button>}
    {!busy&&<button type="button" aria-label="Dismiss tag status" onClick={()=>setNotice(null)}>×</button>}
@@ -184,17 +190,21 @@ export function TagNavigation({tags,data,selection,onSelect,compare,open,toggle,
    <button className="nav-disclosure" aria-expanded={open} aria-label={(open?'Collapse':'Expand')+' Tags'} onClick={toggle}>{open?'▾':'▸'}</button>
    <button className="nav-root" onClick={()=>onSelect({type:'tags',id:'',name:'Tags'})}>Tags <small>({tags.length})</small></button>
    {editable&&tags.length>0&&<button className="tag-organize" disabled={busy} aria-haspopup="dialog"
-    onClick={()=>{if(!open)toggle();setOrganizing(true);}}>Organize</button>}
+    onClick={()=>{if(!open)toggle();setPanel('organize');}}>Organize</button>}
    {editable&&<button disabled={busy} className="tag-add" aria-label="New tag group" title="New tag group" onClick={e=>{if(!open)toggle();openDialog(e);}}>+</button>}
   </div>
   {open&&<>
    {chooseVolume&&<p className="tag-volume-hint">Choose a volume to manage tags.</p>}
+   {pairs.length>0&&<button className="nav-entry tag-review" disabled={busy} aria-haspopup="dialog"
+    onClick={()=>setPanel('duplicates')}>Possible duplicates <small>({pairs.length})</small></button>}
    {row('untagged','','Untagged',data.untaggedCount??0,1)}
    {groups.map(g=>groupRows(g,buckets.get(g.id)))}
    {groups.length&&data.ungrouped?groupRows(data.ungrouped,loose):loose.map(t=>tagRow(t,1))}
   </>}
   {dialog&&editable&&<TagActions dialog={dialog} groups={groups} tags={tags} onClose={()=>setDialog(null)} onSave={save}/>}
-  {organizing&&editable?<TagOrganizer tags={tags} groups={groups} busy={busy} save={save}
-   status={status} onClose={()=>setOrganizing(false)}/>:status}
+  {panel==='duplicates'&&editable?<TagDuplicates pairs={pairs} busy={busy} save={save}
+   status={status} onClose={()=>setPanel(null)}/>:
+   panel==='organize'&&editable?<TagOrganizer tags={tags} groups={groups} busy={busy} save={save}
+   status={status} onClose={()=>setPanel(null)}/>:status}
  </section>;
 }

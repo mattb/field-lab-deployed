@@ -63,6 +63,20 @@ def _metadata_text(value):
     if value is None:return ''
     return str(value)
 
+def manual_person_document(asset, person, tags):
+    """A clip-level credit has no observed time, face or speaker."""
+    aid, pid = str(asset['id']), person['id']
+    name = person.get('name')
+    return dict(id=f'{aid}:person:{pid}', kind='person', source='operator_person_assignment',
+                identityBasis='operator_assignment', assetId=aid, contentId=asset.get('content_id') or aid,
+                title=asset['name'], path=asset.get('relative_path', asset['name']),
+                assetKind=asset.get('kind','video'), image=asset.get('poster_url',''),
+                text=name or pid, seconds=0, embed=False, subjectId=pid,
+                personIds=[pid], personNames=[name] if name else [], speakerIds=[],
+                visiblePersonIds=[], heardPersonIds=[], faceIds=[], faceNames=[],
+                tagIds=[t['id'] for t in tags], tagNames=[t['name'] for t in tags])
+
+
 def project_documents(catalog,store):
     names={p['id']:p['name'] for p in store.people() if not p['merged_into']}
     unified=store.unified_people(ensure=False)
@@ -70,6 +84,9 @@ def project_documents(catalog,store):
     unified_map={(m['modality'],m['evidence_id']):p['id'] for p in unified for m in p['members']}
     names.update({p['id']:p['name'] for p in unified})
     face_entities={f['id']:f for f in store.faces() if not f['merged_into']}
+    assigned={}
+    for row in store.manual_person_assignments():
+        assigned.setdefault(row['content_id'],set()).add(row['person_id'])
     tags_by_content={}
     for tag in store.asset_tag_assignments():tags_by_content.setdefault(tag['content_id'],[]).append(tag)
     docs=[]
@@ -111,6 +128,13 @@ def project_documents(catalog,store):
             entity=face_entities.get(face['face_id'],{})
             docs.append(dict(visible(base(face['seconds'],voice_presence=False),[face]),id=f'{asset_id}:face:{face["observation_id"]}',kind='face',text=entity.get('name') or ('Unresolved labels: '+', '.join(a['name'] for a in unified_by_id.get(entity.get('unified_person_id'),{}).get('aliases',[])) if entity.get('name_conflict') else face['face_id']),seconds=face['seconds'],image=face['crop_ref'] or face['frame_ref'],embed=False,source='face_observation'))
         present={unified_map['face',f['face_id']] for f in faces if ('face',f['face_id']) in unified_map}|{unified_map['voice',o['person_id']] for o in observations if ('voice',o['person_id']) in unified_map}
+        for pid in sorted(assigned.get(content, ())):
+            person=unified_by_id[pid]
+            credit=manual_person_document(asset,person,tags)
+            docs.append(credit)
+            if pid not in present and person.get('notes'):
+                docs.append(dict(credit,id=f'{asset_id}:person-note:{pid}',kind='operator',
+                                 source='operator_person_note',text=person['notes'],embed=True))
         for pid in sorted(present):
             person=unified_by_id[pid]
             if person.get('notes'):

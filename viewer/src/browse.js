@@ -10,7 +10,7 @@ export function folderTree(assets,times={}){
 }
 // Count visible clips once even if several tags in one group describe the same clip.
 // In a shoot, the per-volume view uses the IDs the selected volume can edit.
-export function withTagGroups(raw,assets,volumeId=''){
+export function withTagGroups(raw,assets,volumeId='',tagEdits=[]){
  const data={tags:[],asset_times:{},...raw,...raw?.by_primary?.[volumeId]};
  const counts=new Map(),tagged=new Set();
  for(const a of assets){const id=a.content_id||a.id;counts.set(id,(counts.get(id)||0)+1);}
@@ -31,6 +31,10 @@ export function withTagGroups(raw,assets,volumeId=''){
   }
  }
  for(const group of groups.values())group.contents=[...group.contents];
+ for(const [id,edit] of tagEdits){
+  if(edit.tagged)tagged.add(id);
+  else tagged.delete(id);
+ }
  const untaggedCount=raw?assets.filter(a=>!tagged.has(a.content_id||a.id)).length:0;
  return {...data,tagged,untaggedCount,tagsReady:!!raw,ungrouped:groups.get(''),
   tag_groups:[...groups.values()].filter(group=>group.id)};

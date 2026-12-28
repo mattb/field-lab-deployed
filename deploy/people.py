@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Back up and migrate one project to unified People without rewriting legacy data."""
 import argparse,hashlib,json,os,sqlite3,sys,time
+from contextlib import closing
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from ditnotes.atomic import atomic_json,fsync_dir
@@ -24,7 +25,7 @@ def migrate(project):
  if backupdir.is_symlink():raise ValueError('Backup directory cannot be a symlink')
  backup=backupdir/('before-unified-people-'+str(time.time_ns())+'.sqlite3');pending=backup.with_suffix('.pending')
  try:
-  with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True) as source,sqlite3.connect(pending) as target:
+  with closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as source, closing(sqlite3.connect(pending)) as target:
    source.backup(target)
    if target.execute('PRAGMA integrity_check').fetchone()[0]!='ok':raise RuntimeError('Backup integrity check failed')
   with pending.open('rb') as f:os.fsync(f.fileno())

@@ -1564,3 +1564,94 @@ test('updating clips with 200 existing Search Bins reads their Premiere IDs line
  assert.equal((await sync()).bins.length,200);
  assert.ok(calls<3*tags.length,'Read '+calls+' Premiere item IDs');
 });
+
+test('People Search Bins combine visible and speaking clips independently of tags and mentions',async()=>{
+ const {f,sync,root}=tagFixture(),a=f.e.assets[0];
+ const sam={id:'ice',name:'Sam'},other={id:'ice2',name:'Sam'};
+ a.visible_people=[sam];a.people=[sam];
+ f.e.assets.push(
+  {asset_id:'b',name:'b.mp4',path:'/test/media/b.mp4',duration:8,speakers:[sam],people:[sam]},
+  {asset_id:'c',name:'c.mp4',path:'/test/media/c.mp4',duration:8,notes:[{text:'Sam'}],people:[]},
+  {asset_id:'d',name:'d.mp4',path:'/test/media/d.mp4',duration:8,visible_people:[other],speakers:[other],people:[other]});
+ const first=await sync(),people=f.all.find(b=>b.name==='People');
+ assert.equal(first.bins.length,2);
+ assert.equal(first.people_layout.people.length,2);
+ assert.deepEqual(first.person_bins,first.people_layout.people);
+ assert.equal(first.people_layout.root_id,people.getId());
+ const [one,two]=people.items;
+ assert.equal(one.name,'Sam');assert.equal(two.name,'Sam (person)');
+ assert.equal(one.query,'FLPERSON_006900630065_END');
+ assert.deepEqual(await one.getItems(),f.clips.slice(0,2));
+ assert.deepEqual(await two.getItems(),[f.clips[3]]);
+ assert.deepEqual(await root().items[0].getItems(),[f.clips[0]]);
+ sam.name='Sam Chen';a.people=[];a.visible_people=[];
+ await sync();
+ assert.equal(one.name,'Sam Chen');
+ assert.deepEqual(people.items,[one,two]);
+ assert.deepEqual(await one.getItems(),[f.clips[1]]);
+ f.e.assets[1].people=[];f.e.assets[1].speakers=[];
+ await sync();
+ assert.deepEqual(await one.getItems(),[]);
+ f.e.retired_person_ids=['ice'];
+ await sync();
+ assert.deepEqual(people.items,[two]);
+ assert.equal(root().items.length,2);
+ assert.equal(f.clips.length,4);
+});
+
+test('People Search Bins survive lost receipts and respect moved, renamed or removed bins',async()=>{
+ const {f,sync}=tagFixture();
+ await sync(); // Older snapshot without people
+ const people=f.e.assets[0].people=['Sam','Kim','Pat'].map((name,i)=>({id:'p'+i,name}));
+ await f.adapter.apply(f.e); // The reply was lost after Premiere saved.
+ await sync();
+ const parent=f.all.find(b=>b.name==='People');
+ assert.equal(parent.items.length,3);
+ const [sam,kim,pat]=parent.items;
+ parent.name='Cast';
+ sam.name='Lead';
+ f.project.lockedAccess(()=>parent.createMoveItemAction(kim,f.all[0])());
+ parent.createRemoveItemAction(pat)();
+ people[0].name='Samuel';
+ await sync();
+ assert.deepEqual(f.e.base_readback.person_bins.map(b=>b.name),['Lead']);
+ assert.deepEqual(parent.items,[sam]);
+ assert.equal(sam.name,'Lead');
+ assert.ok(f.all[0].items.includes(kim));
+ assert.equal(f.all.filter(b=>b.name==='People').length,0);
+ assert.equal(f.clips.length,1);
+});
+
+test('a failed person bin leaves tag bins and other people available',async()=>{
+ const {f}=tagFixture();
+ const folder=Object.getPrototypeOf(f.all[0]),create=folder.createSmartBinAction;
+ folder.createSmartBinAction=function(name,query){
+  if(name==='Sam')throw Error('Host rejected this bin');
+  return create.call(this,name,query);
+ };
+ f.e.assets[0].people=[{id:'sam',name:'Sam'},{id:'pat',name:'Pat'}];
+ const result=await f.adapter.apply(f.e);
+ assert.equal(result.status,'saved');
+ assert.deepEqual(result.readback.skipped_bins,[{name:'Sam',kind:'person'}]);
+ assert.equal(result.readback.bins.length,2);
+ assert.deepEqual(result.readback.people_layout.people.map(p=>p.name),['Pat']);
+});
+
+test('a master moved into People remains visible to sync and audit without scanning known Search Bins',async()=>{
+ const {f,sync}=tagFixture();
+ f.e.assets[0].people=[{id:'p',name:'Sam'}];
+ await sync();
+ const parent=f.all.find(b=>b.name==='People'),[search]=parent.items;
+ const source=f.clips[0],from=source.getParentBin();
+ f.project.lockedAccess(()=>from.createMoveItemAction(source,parent)());
+ const original=search.getItems;
+ let scans=0;
+ search.getItems=async()=>{scans++;return original.call(search);};
+ const saved=await sync();
+ assert.equal(scans,0);
+ assert.equal(saved.assets.length,1);
+ assert.equal(source.getParentBin(),parent);
+ assert.equal(f.clips.length,1);
+ search.getItems=async()=>[];
+ assert.equal((await f.adapter.audit()).sources.length,1);
+});

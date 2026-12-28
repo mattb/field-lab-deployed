@@ -95,16 +95,29 @@ def review_people(store, catalog, *, content_id=None, person_id=None, summary=Fa
                                            end=min(r['end'], r['start']+8),full_end=r['end'],evidence_id=voice))
             counts['voice',voice] += 1
 
+    for manual in store.manual_person_assignments(content_id):
+        pid, clip = manual['person_id'], manual['content_id']
+        if clip not in known or (person_id is not None and person_id != pid):
+            continue
+        # A clip-level decision supplies no new playback timestamp.
+        row = appearances.setdefault((pid,clip),dict(content_id=clip, visible=False, heard=False, seconds=0))
+        row['manual'] = True
+
     seen = defaultdict(list)
     for (pid,_), row in appearances.items():
         seen[pid].append(row)
     result = [dict(p,face_samples=face_samples[p['id']],voice_samples=voice_samples[p['id']],
+                   manual_contents=sorted(a['content_id'] for a in seen[p['id']] if a.get('manual')),
                    appearances=seen[p['id']]) for p in people
               if (content_id is None or p['id'] in seen) and (person_id is None or p['id']==person_id)]
     candidates = _matches(store,faces,voices,roots,assignment,person_id) if compare else []
     history = [dict(r,undone=bool(r['undone'])) for r in store.db.execute(
         'SELECT id,operation,reason,created_at,undone_by AS undone FROM unified_person_events ORDER BY created_at DESC LIMIT 30')]
-    return dict(people=result,candidates=candidates,history=history,edit_revision=store.edit_revision,summary=summary)
+    review = dict(people=result,candidates=candidates,history=history,edit_revision=store.edit_revision,summary=summary)
+    if content_id is None and person_id is None:
+        review['rejected_pairs'] = [list(row) for row in store.db.execute(
+            'SELECT person_a, person_b FROM unified_person_rejections ORDER BY person_a, person_b')]
+    return review
 
 
 def _matches(store, faces, voices, roots, assignment, person_id):
@@ -188,7 +201,7 @@ def cached_review(snapshot, *, content_id=None,person_id=None,summary=False,matc
                 appearances = [a for a in appearances if a['content_id']==content_id]
                 if not appearances:
                     continue
-            rows.append(dict(p,appearances=appearances,face_samples=p['face_samples'][:1],voice_samples=[]))
+            rows.append(dict(p,appearances=appearances,manual_contents=[a['content_id'] for a in appearances if a.get('manual')],face_samples=p['face_samples'][:1],voice_samples=[]))
         return dict(snapshot,people=rows,candidates=[],summary=True)
     if person_id is not None:
         candidates = [c for c in snapshot['candidates'] if person_id in
@@ -209,7 +222,7 @@ def current_person_edit(store,path,payload):
         return revision == store.edit_revision
     row = store.db.execute('''SELECT p.name,p.name_conflict,COALESCE(n.text,'') AS notes
                               FROM unified_people p LEFT JOIN unified_person_notes n ON n.person_id=p.id
-                              WHERE p.id=? AND EXISTS (SELECT 1 FROM unified_evidence WHERE person_id=p.id)''',
+                              WHERE p.id=? AND (EXISTS (SELECT 1 FROM unified_evidence WHERE person_id=p.id) OR EXISTS (SELECT 1 FROM manual_people WHERE person_id=p.id))''',
                            (payload.get('person_id'),)).fetchone()
     if not row:
         return False

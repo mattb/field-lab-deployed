@@ -1,5 +1,5 @@
 'use strict';
-const BUILD_ID='main-491e9c744887';
+const BUILD_ID='main-3b74cdba2d70';
 const ppro=require('premierepro');
 const {storage,xmp,host}=require('uxp');
 const version=String(host?.version||'0').split('.').map(Number);
@@ -28,6 +28,8 @@ function summary(state){
  const text=[];
  const unchanged=state.state==='unchanged'||saved?.unchanged;
  if(saved&&!unchanged)text.push((saved.asset_count??saved.clips??0)+' clips · '+(saved.tag_bin_count??saved.tag_bins??0)+' tag bins');
+ const people=saved?.person_bin_count??saved?.person_bins;
+ if(!unchanged&&people)text.push(people+(people===1?' person bin':' people bins'));
  const savedAt=unchanged?saved?.imports_saved_at:saved?.saved_at;
  if(savedAt){const date=new Date(savedAt*1000);text.push('saved '+String(date.getHours()).padStart(2,'0')+':'+String(date.getMinutes()).padStart(2,'0'));}
  if(queued)text.push(queued+' queued');
@@ -79,8 +81,9 @@ function showOutcome(report,request,unchanged){
   details.push((check?'Clips to check in Premiere':'Clips left unchanged in Premiere')+'\n\n'+explainClips(rows,request));
  }
  if(bins.length){
-  message.push(bins.length+' tag '+(bins.length===1?'bin':'bins')+' skipped');
-  details.push('Choose Update Premiere in the Library to retry these tag bins\n\n'+bins.map(b=>b.name).join('\n'));
+  const label=bins.some(b=>b.kind==='person')?'Search':'tag';
+  message.push(bins.length+' '+label+' '+(bins.length===1?'bin':'bins')+' skipped');
+  details.push('Choose Update Premiere in the Library to retry these '+label+' bins\n\n'+bins.map(b=>b.name).join('\n'));
  }
  status(message.join(' · ')+(details.length?'. See Details.':'.'));
  show(details.join('\n\n'));

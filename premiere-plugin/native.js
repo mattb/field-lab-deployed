@@ -1,15 +1,15 @@
 'use strict';
-const BUILD_ID='native-a348beb38e0e';
+const BUILD_ID='native-4ba42a331f10';
 // Deterministic native adapter. Source descriptions and transcripts are data.
 const NS='http://ns.adobe.com/premierePrivateProjectMetaData/1.0/';
 // Custom schema fields use their exact registered name; Column.* is for built-ins.
 const PREFIX='';
-const FIELDS=['FieldLabProjectId','FieldLabAssetId','FieldLabTags','FieldLabTagIds','FieldLabNotes','FieldLabVisiblePeople','FieldLabSpeakers','FieldLabManifest'];
+const FIELDS=['FieldLabProjectId','FieldLabAssetId','FieldLabTags','FieldLabTagIds','FieldLabPersonIds','FieldLabNotes','FieldLabVisiblePeople','FieldLabSpeakers','FieldLabManifest'];
 const LABELS={FieldLabTags:'Tags',FieldLabNotes:'Notes',FieldLabVisiblePeople:'Visible people',FieldLabSpeakers:'Speakers'};
 const {stable,fingerprint,transcriptFingerprint}=require('./native-values.js');
 const {commandAdapter}=require('./commands.js');
 function same(a,b){return stable(a)===stable(b);}
-function token(id){if(typeof id!=='string'||!/^[-a-zA-Z0-9_:.]+$/.test(id))throw Error('Invalid tag identity');return 'FLTAG_'+Array.from(id).map(c=>c.charCodeAt(0).toString(16).padStart(4,'0')).join('')+'_END';}
+function token(id,kind='tag'){if(typeof id!=='string'||!/^[-a-zA-Z0-9_:.]+$/.test(id))throw Error('Invalid '+kind+' identity');return (kind==='person'?'FLPERSON_':'FLTAG_')+Array.from(id).map(c=>c.charCodeAt(0).toString(16).padStart(4,'0')).join('')+'_END';}
 function validateTakes(e){
  if(e.synced_takes===undefined)return;
  const assets=new Map(e.assets.map(a=>[a.asset_id,a])),seen=new Set();
@@ -62,7 +62,13 @@ function redirectsFor(e){
  }
  return redirects;
 }
-function validate(e){if(e?.projection_version!=null&&![1,2,3].includes(e.projection_version)&&!(e.projection_version===4&&e.relink===true&&!e.command))throw Error('Unsupported native projection version');if(!e||e.protocol!==1||typeof e.project_id!=='string'||!e.project_id||!Number.isInteger(e.revision)||e.revision<1||!e.operation_id||!e.desired_hash||!Array.isArray(e.assets)||e.assets.length>10000||typeof e.native_project_path!=='string'||!e.native_project_path.startsWith('/')||!e.native_project_path.endsWith('.prproj'))throw Error('Invalid bridge request');const seen=new Set();for(const a of e.assets){if(!a.asset_id||seen.has(a.asset_id)||typeof a.path!=='string'||!a.path.startsWith('/')||(e.projection_version!==4&&(!Number.isFinite(a.duration)||a.duration<=0)))throw Error('Invalid asset');seen.add(a.asset_id);if(e.project_root&&(a.path!==e.project_root&&!a.path.startsWith(e.project_root+'/'))&&!linkedMicrophone(a))throw Error('Source lies outside paired Field Lab project');for(const m of a.markers||[])if(!m.id||typeof m.name!=='string'||!Number.isFinite(m.start)||!Number.isFinite(m.end)||m.start<0||m.end<m.start||m.end>a.duration+0.05)throw Error('Invalid marker range');for(const t of a.tags||[])token(t.id);}validateTakes(e);redirectsFor(e);return e;}
+function validate(e){if(e?.projection_version!=null&&![1,2,3].includes(e.projection_version)&&!(e.projection_version===4&&e.relink===true&&!e.command))throw Error('Unsupported native projection version');if(!e||e.protocol!==1||typeof e.project_id!=='string'||!e.project_id||!Number.isInteger(e.revision)||e.revision<1||!e.operation_id||!e.desired_hash||!Array.isArray(e.assets)||e.assets.length>10000||typeof e.native_project_path!=='string'||!e.native_project_path.startsWith('/')||!e.native_project_path.endsWith('.prproj'))throw Error('Invalid bridge request');const seen=new Set();for(const a of e.assets){if(!a.asset_id||seen.has(a.asset_id)||typeof a.path!=='string'||!a.path.startsWith('/')||(e.projection_version!==4&&(!Number.isFinite(a.duration)||a.duration<=0)))throw Error('Invalid asset');seen.add(a.asset_id);if(e.project_root&&(a.path!==e.project_root&&!a.path.startsWith(e.project_root+'/'))&&!linkedMicrophone(a))throw Error('Source lies outside paired Field Lab project');for(const m of a.markers||[])if(!m.id||typeof m.name!=='string'||!Number.isFinite(m.start)||!Number.isFinite(m.end)||m.start<0||m.end<m.start||m.end>a.duration+0.05)throw Error('Invalid marker range');for(const t of a.tags||[])token(t.id);
+ if(a.people!==undefined&&!Array.isArray(a.people))throw Error('Invalid people');
+ for(const person of a.people||[]){
+  token(person.id,'person');
+  if(typeof person.name!=='string'||!person.name.trim())throw Error('Invalid person name');
+ }
+ }validateTakes(e);redirectsFor(e);return e;}
 function ownership(project,id){return '\n\n[Field Lab '+project+':'+id+']';}
 function transcriptInfo(value){try{const doc=typeof value==='string'?JSON.parse(value):value;if(!doc||!Array.isArray(doc.segments))return null;const words=doc.segments.flatMap(segment=>Array.isArray(segment.words)?segment.words:[]).filter(word=>word.type==='word'&&typeof word.text==='string'&&word.text.trim());if(!words.length||words.some(word=>!Number.isFinite(word.start)||!Number.isFinite(word.duration)||word.start<0||word.duration<0))return null;const speakerNames=new Map((doc.speakers||[]).map(s=>[s.id,String(s.name||'')]));const wordSpeakers=doc.segments.flatMap(segment=>(Array.isArray(segment.words)?segment.words:[]).filter(word=>word.type==='word'&&typeof word.text==='string'&&word.text.trim()).map(()=>segment.speaker==null?'':speakerNames.has(segment.speaker)?speakerNames.get(segment.speaker):null));if(wordSpeakers.some(name=>name===null))return null;return {language:doc.language||null,word_count:words.length,speakers:(doc.speakers||[]).map(s=>({id:s.id,name:s.name})),words,wordSpeakers};}catch{return null;}}
 function transcriptSummary(value){const info=transcriptInfo(value);if(!info)return {verified:false,word_count:0};return {verified:true,language:info.language,word_count:info.word_count,speakers:info.speakers,first_text:info.words[0].text,last_text:info.words[info.words.length-1].text,first_start:info.words[0].start,last_end:info.words[info.words.length-1].start+info.words[info.words.length-1].duration};}
@@ -82,15 +88,20 @@ function nativeAdapter(ppro,xmp,ownershipStore){
  function metaAction(item,doc,values){const fields=[];for(const [key,value]of Object.entries(values)){doc.setProperty(NS,PREFIX+key,String(value));fields.push(PREFIX+key);}return {make:()=>ppro.Metadata.createSetProjectMetadataAction(projectItem(item),doc.serialize(),fields)};}
  async function ensureSchema(){for(const key of FIELDS){try{await ppro.Metadata.addPropertyToProjectMetadataSchema(key,LABELS[key]||key.replace('FieldLab','Field Lab '),ppro.Constants.MetadataType.TEXT);}catch(error){throw Error('Register metadata field '+key+': '+String(error.message||error));}}}
  async function ensureBin(project,parent,name,smartQuery){const items=await parent.getItems();const old=items.filter(i=>i.name===name);if(old.length>1)throw Error('Ambiguous bin: '+name);if(old[0]){const folder=castFolder(old[0]);if(!folder)throw Error('Name is already used by a clip: '+name);return folder;}transact(project,[{make:()=>smartQuery?parent.createSmartBinAction(name,smartQuery):parent.createBinAction(name,false)}],'Field Lab: '+name);const made=(await parent.getItems()).find(i=>i.name===name);if(!made)throw Error('Created bin was not readable: '+name);return castFolder(made);}
- // Track the ordinary group bins separately from the Search Bins. A tag can
- // temporarily have no online clips, so only an explicit retirement removes it.
- async function syncTagBins(project,managed,e,report,checkpoint){
+ // Tags may have groups. People use the same recovery and editor-override
+ // rules, with an independent root, receipt and query namespace.
+ async function syncSearchBins(project,managed,e,report,checkpoint,kind){
+  const people=kind==='person',key=people?'people':'tags',idKey=kind+'_id';
+  const rootName=people?'People':'Tags',layoutKey=people?'people_layout':'tag_layout';
   const desired=new Map();
-  for(const asset of report.assets)for(const tag of asset.tags||[])desired.set(tag.id,tag);
-  const base=e.base_readback||{},layout=base.tag_layout||{};
-  const tags=new Map((layout.tags||base.bins||[]).map(b=>[b.tag_id,b]));
+  for(const asset of report.assets)for(const entry of asset[key]||[])desired.set(entry.id,entry);
+  const base=e.base_readback||{},layout=base[layoutKey]||{};
+  const binKey=people?'person_bins':'bins';
+  const active=report[binKey];
+  const entries=new Map((layout[key]||base[binKey]||[]).map(b=>[b[idKey],b]));
   const groups=new Map((layout.groups||[]).map(g=>[g.id,g]));
-  if(!desired.size&&!tags.size&&!groups.size)return;
+  if(!desired.size&&!entries.size&&!groups.size)return;
+  const skipped=name=>(report.skipped_bins ||= []).push(people?{name,kind}:{name});
   function nativeId(folder){
    try{return projectItem(folder).getId?.()||undefined;}catch{return undefined;}
   }
@@ -105,7 +116,7 @@ function nativeAdapter(ppro,xmp,ownershipStore){
     return item?castFolder(item):null;
    }
    const found=(await parent.getItems()).filter(i=>i.name===prior.name);
-   if(found.length>1)throw Error('Ambiguous tag bin');
+   if(found.length>1)throw Error('Ambiguous Search Bin');
    return found.length===1?castFolder(found[0]):null;
   }
   // When a new label collides, keep the editor's item and create our own.
@@ -125,23 +136,24 @@ function nativeAdapter(ppro,xmp,ownershipStore){
   }
   async function skip(name){
    await checkpoint(true);
-   (report.skipped_bins ||= []).push({name});
+   skipped(name);
   }
   let root;
   try{
    root=layout.root_id?await find(managed,{native_id:layout.root_id}):
-    await ensureBin(project,managed,'Tags');
+    await ensureBin(project,managed,rootName);
   }catch{await checkpoint(true);}
-  report.tag_layout={root_id:root?nativeId(root):layout.root_id,groups:[...groups.values()],tags:[...tags.values()]};
-  // A moved or removed Tags root is an editorial choice.
+  report[layoutKey]={root_id:root?nativeId(root):layout.root_id,[key]:[...entries.values()]};
+  if(!people)report[layoutKey].groups=[...groups.values()];
+  // A moved or removed Search Bin root is an editorial choice.
   if(!root){
-   if(!layout.root_id)for(const tag of desired.values())(report.skipped_bins ||= []).push({name:tag.name});
+   if(!layout.root_id)for(const entry of desired.values())skipped(entry.name);
    return;
   }
   // Premiere can save just before a receipt is lost. On that operation's
   // retry use only the IDs actually found in the saved destination. If a
   // save failed, the last confirmed layout still describes the open file.
-  const replayKey=e.native_project_path+'|'+e.project_id+'|tags';
+  const replayKey=e.native_project_path+'|'+e.project_id+'|'+key;
   let replay;
   try{
    const last=JSON.parse(claims.get(replayKey)||'null');
@@ -174,32 +186,32 @@ function nativeAdapter(ppro,xmp,ownershipStore){
    folders.set(id,folder);
    return folder;
   }
-  for(const t of replay?.tags||[]){
+  for(const t of replay?.[key]||[]){
    const found=t.native_id&&await find(await group(t.group_id),t);
-   if(found&&found.name===t.name)tags.set(t.tag_id,t);
+   if(found&&found.name===t.name)entries.set(t[idKey],t);
   }
-  for(const id of e.removed_tag_ids||[]){
-   const old=tags.get(id);
+  for(const id of (people?e.retired_person_ids:e.removed_tag_ids)||[]){
+   const old=entries.get(id);
    if(!old||desired.has(id))continue;
    await checkpoint();
    try{
     const parent=await group(old.group_id),item=await find(parent,old);
     // Keep editor exceptions across Delete and Undo.
     if(!item){
-     if(replay&&!replay.tags.some(t=>t.tag_id===id))tags.delete(id);
+     if(replay&&!replay[key].some(t=>t[idKey]===id))entries.delete(id);
      continue;
     }
     if(item.name!==old.name||(await item.getItems()).some(i=>directChild(i,item)))continue;
-    transact(project,[{make:()=>parent.createRemoveItemAction(projectItem(item))}],'Field Lab: remove tag bin');
+    transact(project,[{make:()=>parent.createRemoveItemAction(projectItem(item))}],'Field Lab: remove Search Bin');
     ids.delete(parent);
-    if(await find(parent,old))throw Error('Tag bin remains');
-    tags.delete(id);
+    if(await find(parent,old))throw Error('Search Bin remains');
+    entries.delete(id);
    }catch{await skip(old.name);}
   }
-  for(const tag of desired.values()){
+  for(const entry of desired.values()){
    await checkpoint();
    try{
-    const old=tags.get(tag.id);
+    const old=entries.get(entry.id);
     const source=old&&await group(old.group_id);
     let item=old&&await find(source,old);
     // Legacy receipts record a name only. A populated physical bin at
@@ -207,16 +219,16 @@ function nativeAdapter(ppro,xmp,ownershipStore){
     if(item&&!old.native_id&&(await item.getItems()).some(i=>directChild(i,item)))continue;
     if(old&&(!item||item.name!==old.name)){
      // Renamed, moved or removed in Premiere. Never create a second copy.
-     if(item)report.bins.push({...old,name:item.name});
+     if(item)active.push({...old,name:item.name});
      continue;
     }
-    const target=await group(tag.group_id,tag.group_name);
+    const target=await group(entry.group_id,entry.group_name);
     if(!target)continue;
     if(item){
      if(source!==target){
       const actions=[],moving={name:item.name,native_id:nativeId(item)};
       if((await target.getItems()).some(i=>i.name===item.name)){
-       moving.name=await freeName(target,tag.name,'tag',source);
+       moving.name=await freeName(target,entry.name,kind,source);
        actions.push({make:()=>projectItem(item).createSetNameAction(moving.name)});
       }
       actions.push({make:()=>source.createMoveItemAction(projectItem(item),target)});
@@ -226,20 +238,20 @@ function nativeAdapter(ppro,xmp,ownershipStore){
       item=await find(target,moving);
       if(!item)throw Error('Tag bin did not move');
      }
-     if(tag.name!==item.name&&tag.name!==(old.label||old.name))
-      await rename(target,item,await freeName(target,tag.name,'tag'));
+     if(entry.name!==item.name&&entry.name!==(old.label||old.name))
+      await rename(target,item,await freeName(target,entry.name,kind));
     }else{
-     item=await ensureBin(project,target,await freeName(target,tag.name,'tag'),token(tag.id));
+     item=await ensureBin(project,target,await freeName(target,entry.name,kind),token(entry.id,kind));
      ids.delete(target);
     }
-    const row={tag_id:tag.id,name:item.name,native_id:nativeId(item)};
-    if(item.name!==tag.name)row.label=tag.name;
-    if(tag.group_id)Object.assign(row,{group_id:tag.group_id,group_name:tag.group_name});
-    tags.set(tag.id,row);
-    report.bins.push(row);
-   }catch{await skip(tag.name);}
+    const row={[idKey]:entry.id,name:item.name,native_id:nativeId(item)};
+    if(item.name!==entry.name)row.label=entry.name;
+    if(entry.group_id)Object.assign(row,{group_id:entry.group_id,group_name:entry.group_name});
+    entries.set(entry.id,row);
+    active.push(row);
+   }catch{await skip(entry.name);}
   }
-  const inUse=new Set([...tags.values()].map(t=>t.group_id));
+  const inUse=new Set([...entries.values()].map(t=>t.group_id));
   for(const [id,g] of groups){
    if(inUse.has(id))continue;
    await checkpoint();
@@ -250,9 +262,9 @@ function nativeAdapter(ppro,xmp,ownershipStore){
     groups.delete(id);
    }catch{await skip(g.name);}
   }
-  report.tag_layout.tags=[...tags.values()];
-  report.tag_layout.groups=[...groups.values()];
-  try{claims.set(replayKey,JSON.stringify({...report.tag_layout,operation_id:e.operation_id}));}catch{}
+  report[layoutKey][key]=[...entries.values()];
+  if(!people)report[layoutKey].groups=[...groups.values()];
+  try{claims.set(replayKey,JSON.stringify({...report[layoutKey],operation_id:e.operation_id}));}catch{}
  }
  async function readMarkers(clip,projectId){const owner=await ppro.Markers.getMarkers(clip);const list=owner.getMarkers();const owned={};for(const m of list){const comments=m.getComments();const suffix='[Field Lab '+projectId+':';const start=comments.lastIndexOf(suffix);if(start>=0&&comments.endsWith(']')){const id=comments.slice(start+suffix.length,-1);if(owned[id])throw Error('Duplicate owned marker: '+id);owned[id]={object:m,name:m.getName(),start:m.getStart().seconds,end:m.getStart().seconds+m.getDuration().seconds,comments:comments.slice(0,start).trimEnd()};}}return {owner,owned};}
  function cleanMarker(m){const ai=(m.source||'').startsWith('ai_');const human=m.source==='operator';return {id:m.id,name:(ai?'AI: ':'')+m.name,start:m.start,end:m.end,comments:(ai?'AI visual note\n':human?'Human note\n':'')+(m.comments||''),source:m.source||''};}
@@ -264,12 +276,29 @@ function nativeAdapter(ppro,xmp,ownershipStore){
    Math.abs(a.start-b.start)<1e-6&&Math.abs(a.end-b.end)<1e-6;
  }
  async function snapshotAsset(clip,asset,projectId){const m=await metadata(clip);const markerData=await readMarkers(clip,projectId);let baseline=null;const raw=m.read('FieldLabManifest');if(raw){try{baseline=JSON.parse(raw);}catch{throw Error('Unreadable saved Field Lab ownership data');}}let transcript=null,transcriptError=null;try{transcript=await ppro.Transcript.exportToJSON(clip);}catch(error){transcriptError=String(error.message||error);}return {clip,meta:m,markerData,baseline,transcript,transcriptError};}
- function fieldsFor(asset){return {FieldLabTags:(asset.tags||[]).map(t=>t.name).join(', '),FieldLabTagIds:(asset.tags||[]).map(t=>token(t.id)).join(' '),FieldLabNotes:(asset.notes||[]).filter(n=>n.start==null).map(n=>n.text).join('\n'),FieldLabVisiblePeople:(asset.visible_people||[]).map(p=>p.name).filter(Boolean).join(', '),FieldLabSpeakers:(asset.speakers||[]).map(p=>p.name).filter(Boolean).join(', ')};}
+ function fieldsFor(asset,state){
+  const fields={
+   FieldLabTags:(asset.tags||[]).map(t=>t.name).join(', '),
+   FieldLabTagIds:(asset.tags||[]).map(t=>token(t.id)).join(' '),
+   FieldLabNotes:(asset.notes||[]).filter(n=>n.start==null).map(n=>n.text).join('\n'),
+   FieldLabVisiblePeople:(asset.visible_people||[]).map(p=>p.name).filter(Boolean).join(', '),
+   FieldLabSpeakers:(asset.speakers||[]).map(p=>p.name).filter(Boolean).join(', ')
+  };
+  // Don't rewrite every untouched master during upgrade. An explicit empty
+  // list clears old membership, while a pre-upgrade packet leaves it alone.
+  const before=state.baseline?.fields?.FieldLabPersonIds;
+  if(asset.people===undefined){
+   if(before!==undefined)fields.FieldLabPersonIds=before;
+  }else if(asset.people.length||before!==undefined||state.meta.read('FieldLabPersonIds')){
+   fields.FieldLabPersonIds=[...new Set(asset.people.map(p=>token(p.id,'person')))].join(' ');
+  }
+  return fields;
+ }
  function transcriptInput(base){
   return base?.transcript_input_hash||(base?.transcript_input?transcriptFingerprint(base.transcript_input):null);
  }
  function checkConflicts(state,asset){
-  const conflicts=[],base=state.baseline,desired=fieldsFor(asset);
+  const conflicts=[],base=state.baseline,desired=fieldsFor(asset,state);
   for(const key of Object.keys(desired)){
    const actual=state.meta.read(key),before=base?.fields?.[key]??'';
    if(actual!==before&&actual!==desired[key])
@@ -316,6 +345,7 @@ function nativeAdapter(ppro,xmp,ownershipStore){
  function identityError(code,identity,message){
   return Object.assign(Error(message),{code,identity});
  }
+ function searchRoot(item){return item.name==='Tags'||item.name==='People';}
  // First pairing has no saved baseline. Never adopt an unrelated hierarchy.
  async function rootOwnership(folder,projectId,checkpoint,queued,depth=0,inMedia=false){
   let owned=0,mediaBins=0;
@@ -361,8 +391,11 @@ function nativeAdapter(ppro,xmp,ownershipStore){
  // inventory and commands, including masters moved outside the managed bin.
  async function resolveTree(root,e,checkpoint,all=false){
   const bins=[],sources=[],visited=new Set();
+  // The People folder may also hold physical clips or editorial subfolders.
+  // Only known Search Bins can be skipped safely, even after a move.
+  const personBins=new Set((e.base_readback?.people_layout?.people||[]).map(b=>b.native_id).filter(Boolean));
   const paths=new Map(e.assets.map(a=>[a.asset_id,a.relative_path]));
-  // If both bins were renamed and there are no tag bins, the card's
+  // If both bins were renamed and there are no Search Bins, the card's
   // original folder chain still identifies its parent.
   function markLayout(bin,id){
    const parts=paths.get(id)?.split('/');
@@ -379,17 +412,20 @@ function nativeAdapter(ppro,xmp,ownershipStore){
    // The inventory pass reads the standard Media subtree itself.
    if(!all&&name==='Media'&&parent?.name==='Field Lab'&&!parent.parent?.parent)return bin;
    const items=await folder.getItems();
-   bin.tags=items.some(i=>i.name==='Tags'&&castFolder(i));
+   bin.searchRoots=items.some(i=>searchRoot(i)&&castFolder(i));
    const managedShape=name==='Field Lab'||items.some(i=>i.name==='Media'&&castFolder(i));
    // A renamed root can list its search bins before its physical sources.
-   // Visit the sources first, even if Premiere lists Tags first.
-   const ordered=bin.tags?[...items.filter(i=>i.name!=='Tags'),...items.filter(i=>i.name==='Tags')]:items;
+   // Visit the sources first, even if Premiere lists Search Bins first.
+   const ordered=bin.searchRoots?[...items.filter(i=>!searchRoot(i)),...items.filter(i=>searchRoot(i))]:items;
    for(const item of ordered){
     if(!directChild(item,folder))continue;
     await checkpoint();
     const clip=castClip(item);
     if(!clip){
      if(item.name==='Tags'&&(managedShape||bin.children.some(c=>c.layout)))continue;
+     if(personBins.size){
+      try{if(personBins.has(projectItem(item).getId?.()))continue;}catch{}
+     }
      const child=castFolder(item);
      if(child)await visit(child,bin,item.name);
      continue;
@@ -416,13 +452,13 @@ function nativeAdapter(ppro,xmp,ownershipStore){
   }
   const top=await visit(root,null,'');
   const named=bins.filter(b=>b.name==='Field Lab'&&(b.parent===top||b.owned));
-  const shaped=bins.filter(b=>b.owned&&(b.tags||b.children.some(c=>c.name==='Media')));
+  const shaped=bins.filter(b=>b.owned&&(b.searchRoots||b.children.some(c=>c.name==='Media')));
   const candidates=named.length?named:shaped.length?shaped:bins.filter(b=>b.children.some(c=>c.layout));
   const managed=candidates.length===1?candidates[0]:null;
   const children=managed?.children||[];
   const media=children.filter(b=>b.name==='Media');
   const layout=children.filter(b=>b.layout);
-  const options=media.length?media:layout.length?layout:children.filter(b=>b.owned&&b.name!=='Tags');
+  const options=media.length?media:layout.length?layout:children.filter(b=>b.owned&&!searchRoot(b));
   const folder=options.length===1?options[0]:null;
   const external=[],evidence=[];
   for(const source of sources){
@@ -878,7 +914,7 @@ function nativeAdapter(ppro,xmp,ownershipStore){
  }
 
  const manual=await reconnect(e,mapped,redirects,checkpoint,expanded,hold);
- const report={assets:[],bins:[],capabilities:{native_transcript:!!ppro.Transcript?.importFromJSON,smart_bins:typeof managed.createSmartBinAction==='function'},native_project_guid:identity.observed};
+ const report={assets:[],bins:[],person_bins:[],capabilities:{native_transcript:!!ppro.Transcript?.importFromJSON,smart_bins:typeof managed.createSmartBinAction==='function'},native_project_guid:identity.observed};
  if(importsSaved)report.imported_assets=[...newMasters];
  const absent=new Set([...prior,...skipped.keys()]);
  for(const asset of e.assets)absent.delete(asset.asset_id);
@@ -895,7 +931,7 @@ function nativeAdapter(ppro,xmp,ownershipStore){
   const {clip}=mapped.get(asset.asset_id);
   const state=await readSource(asset,clip,existingIds.has(asset.asset_id));
   if(!state)continue;
-  const values=fieldsFor(asset),desiredMarkers=(asset.markers||[]).map(cleanMarker),actions=[];for(const old of state.baseline?.markers||[]){if(!desiredMarkers.some(m=>m.id===old.id)&&state.markerData.owned[old.id])actions.push({make:()=>state.markerData.owner.createRemoveMarkerAction(state.markerData.owned[old.id].object)});}
+  const values=fieldsFor(asset,state),desiredMarkers=(asset.markers||[]).map(cleanMarker),actions=[];for(const old of state.baseline?.markers||[]){if(!desiredMarkers.some(m=>m.id===old.id)&&state.markerData.owned[old.id])actions.push({make:()=>state.markerData.owner.createRemoveMarkerAction(state.markerData.owned[old.id].object)});}
  for(const m of desiredMarkers){const now=state.markerData.owned[m.id];if(now&&markerEqual(now,m))continue;if(now)actions.push({make:()=>state.markerData.owner.createRemoveMarkerAction(now.object)});actions.push({make:()=>{try{return state.markerData.owner.createAddMarkerAction(m.name,'Comment',ppro.TickTime.createWithSeconds(m.start),ppro.TickTime.createWithSeconds(m.end-m.start),m.comments+ownership(e.project_id,m.id));}catch(error){throw Error('Create marker '+m.name+' at '+m.start+'–'+m.end+': '+String(error.message||error));}}});}
  const previousInput=transcriptInput(state.baseline);
  const nextInput=asset.transcript_json?fingerprint(asset.transcript_json):previousInput;
@@ -928,7 +964,7 @@ function nativeAdapter(ppro,xmp,ownershipStore){
   }
   for(const [key,value]of Object.entries(expected))if(after.read(key)!==value)throw Error('Metadata readback failed for '+asset.name+': '+key+' '+JSON.stringify({expected:value,actual:after.read(key),packet:after.doc.serialize()}));
  }
- const markerAfter=unchanged?state.markerData:await readMarkers(state.clip,e.project_id);for(const marker of desiredMarkers)if(!markerEqual(markerAfter.owned[marker.id],marker))throw Error('Marker readback failed: '+marker.name);if(!asset.alias)report.assets.push({asset_id:asset.asset_id,path:await state.clip.getMediaFilePath(),tags:asset.tags,notes:asset.notes,markers:desiredMarkers,transcript_imported:baseline.transcript_imported,transcript_verified:!!transcriptInfo(state.transcript),transcript_summary:transcriptSummary(state.transcript),transcript_input_hash:baseline.transcript_input_hash,transcript_export_hash:baseline.transcript_export_hash,fields:values});}
+ const markerAfter=unchanged?state.markerData:await readMarkers(state.clip,e.project_id);for(const marker of desiredMarkers)if(!markerEqual(markerAfter.owned[marker.id],marker))throw Error('Marker readback failed: '+marker.name);if(!asset.alias)report.assets.push({asset_id:asset.asset_id,path:await state.clip.getMediaFilePath(),tags:asset.tags,people:asset.people,notes:asset.notes,markers:desiredMarkers,transcript_imported:baseline.transcript_imported,transcript_verified:!!transcriptInfo(state.transcript),transcript_summary:transcriptSummary(state.transcript),transcript_input_hash:baseline.transcript_input_hash,transcript_export_hash:baseline.transcript_export_hash,fields:values});}
   catch(error){
    if(error.code==='PROJECT_CHANGED')throw error;
    await checkpoint(true);
@@ -946,7 +982,8 @@ function nativeAdapter(ppro,xmp,ownershipStore){
   }
  }
  await progress('tags');
- await syncTagBins(project,managed,e,report,checkpoint);
+ await syncSearchBins(project,managed,e,report,checkpoint,'tag');
+ await syncSearchBins(project,managed,e,report,checkpoint,'person');
  if(e.synced_takes?.length){
   await progress('takes',0,e.synced_takes.length);
   const editor=commandAdapter(ppro,helpers);

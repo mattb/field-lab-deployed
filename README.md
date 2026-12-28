@@ -20,14 +20,14 @@ On the Field Lab laptop, type only:
 Update this laptop’s Field Lab installation from https://github.com/mattb/field-lab-deployed
 ```
 
-Codex follows the repository's [update entry point](docs/UPDATE.md), resolves the newest published release including prereleases and deploys that exact version. Alpha.24 [updates the existing Premiere panel](docs/PREMIERE-UPDATE.md) to 0.1.13 and uses [preservation-only adoption](docs/MULTI-PRIMARY-ADOPTION.md): **your current ingest destination, CCC tasks and Backup binding remain unchanged**. No tag, separate skill-install prompt or long prompt is required. The new multi-volume capabilities are installed without enrolling a primary or cutting over to another drive; those actions need a later explicit request. Old migration instructions are history, not authorization to alter CCC during this update.
+Codex follows the repository's [update entry point](docs/UPDATE.md), resolves the newest published release including prereleases and deploys that exact version. Alpha.25 [updates the existing Premiere panel](docs/PREMIERE-UPDATE.md) to 0.1.14 and uses [preservation-only adoption](docs/MULTI-PRIMARY-ADOPTION.md): **your current ingest destination, CCC tasks and Backup binding remain unchanged**. No tag, separate skill-install prompt or long prompt is required. The new multi-volume capabilities are installed without enrolling a primary or cutting over to another drive; those actions need a later explicit request. Old migration instructions are history, not authorization to alter CCC during this update.
 
 ## Install with Codex
 
 Paste this single prompt into Codex on the Mac you want to set up:
 
 ```text
-Install the field-lab Codex skill from https://github.com/mattb/field-lab-deployed/tree/v0.1.0-alpha.24/.agents/skills/field-lab, then read its SKILL.md directly and start the first-time install process for that same release on this Mac. Continue in this turn rather than waiting for automatic skill discovery. OffShoot Pro and CCC are already installed.
+Install the field-lab Codex skill from https://github.com/mattb/field-lab-deployed/tree/v0.1.0-alpha.25/.agents/skills/field-lab, then read its SKILL.md directly and start the first-time install process for that same release on this Mac. Continue in this turn rather than waiting for automatic skill discovery. OffShoot Pro and CCC are already installed.
 ```
 
 This pins both the skill and application to the same tested release. Codex installs the skill, finds or clones the source checkout, checks the Mac, prepares the local software/models, and guides the drive configuration and acceptance tests. It asks for the ingest destination when the actual drive cannot be established from your session. No API key is needed. CCC task setup follows separately after the second physical drive is chosen.
@@ -67,9 +67,13 @@ Open **Tags** in the sidebar. Choose **Organize** to sort existing tags. Check t
 For one tag, choose **+** to make a group and drag the tag into it. You can also use **… → Move to group**. Select a group to see all its clips. A clip with two tags in the group counts once.
 
 - For a typo, choose **… → Rename**. If the right spelling already exists, choose **Merge into…** to combine the two across the library. **Delete tag** removes the tag from all its clips. Use **Undo** to reverse the last change. To take a tag off just one clip, remove it in that clip’s Tags field.
+- Click an empty name or tag field for recent choices. Type part of a name to find it, even with a misspelling. Pick a suggestion or choose **Create** to keep a new spelling.
+- To tidy existing names, open **People** or expand **Tags** in the sidebar and choose **Possible duplicates** when it appears. Check the proposed survivor, use **Swap** if needed, then choose **Combine into** for people or **Merge into** for tags. **Undo** restores the two entries.
 - Choose **Untagged** for the whole library or open a card and check **Untagged only**. The clip stays open as you add tags so you can finish the shot before moving on.
 - When browsing several drives, select the drive you want to organize before editing its tags. Each keeps its own groups. Premiere sync places managed tag Search Bins inside the corresponding groups.
-- Open **People** under a clip to see who appears in it. Open a person for more detail. If the Library briefly loses contact, it retries automatically.
+- Adding a tag clears **Untagged** right away. **Saved** confirms the Library has recorded it. If a connection drops, the Library retries and keeps your draft.
+- Open **People** under a clip. In **Add person to clip**, choose an existing name or type a new one and click **Add to clip**. This works even when a hood or goggles hide someone’s face.
+- In Premiere’s Project panel, expand **Field Lab → People**. Double-click a name to find clips linked by hand, by a named face or by a named voice. [More about People](docs/PEOPLE.md)
 
 ## Development
 
@@ -81,7 +85,7 @@ Source code is MIT licensed. See [THIRD-PARTY.md](THIRD-PARTY.md) for downloaded
 
 See [alpha.8 changes and compatibility](docs/RELEASE-v0.1.0-alpha.8.md) and [read-only static sharing](docs/STATIC-SHARING.md).
 
-The [alpha.24 adoption procedure](docs/MULTI-PRIMARY-ADOPTION.md) preserves the established workflow during an ordinary update. [Backup setup/adoption](docs/BACKUP-ADOPTION.md) remains available for a separately requested configuration change. See [alpha.24 compatibility](docs/RELEASE-v0.1.0-alpha.24.md).
+The [alpha.25 adoption procedure](docs/MULTI-PRIMARY-ADOPTION.md) preserves the established workflow during an ordinary update. [Backup setup/adoption](docs/BACKUP-ADOPTION.md) remains available for a separately requested configuration change. See [alpha.25 compatibility](docs/RELEASE-v0.1.0-alpha.25.md).
 
 ### Additional ingest primaries
 

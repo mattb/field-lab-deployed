@@ -366,7 +366,8 @@ class _Handler(BaseHTTPRequestHandler):
                 pointer = library._root(pid) / 'current.json'
                 signature.append((pid, library.available(pid), pointer.stat().st_mtime_ns if pointer.exists() else None))
                 if path == '/api/shoot/browse' and pid in library.contexts:
-                    signature.append(library.contexts[pid].metadata.tag_change)
+                    metadata = library.contexts[pid].metadata
+                    signature.append((metadata.tag_change, metadata.people_change))
         elif library:
             return False  # the compatibility route may switch to an offline cache
         else:

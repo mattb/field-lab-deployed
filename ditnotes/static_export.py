@@ -151,10 +151,10 @@ def export(project,output,*,tool_root,ui_dist):
    for f in faces:
     for k in ('crop_ref','frame_ref'):
      if f.get(k):f[k]=note(f[k])
-   people.append({'id':p['id'],'name':p['name'],'name_conflict':p['name_conflict'],'notes':p['notes'],'face_samples':faces,'voice_samples':[{k:v[k] for k in ('content_id','start','end') if k in v} for v in p['voice_samples']],'appearances':p['appearances'],'created_at':p['created_at']})
+   people.append({'id':p['id'],'name':p['name'],'name_conflict':p['name_conflict'],'notes':p['notes'],'face_samples':faces,'voice_samples':[{k:v[k] for k in ('content_id','start','end') if k in v} for v in p['voice_samples']],'appearances':p['appearances'],'manual_contents':p['manual_contents'],'created_at':p['created_at']})
   browse={'asset_times':{},'tags':[],'tag_groups':groups,'tag_revision':tag_revision,'people':[]}
   for t in tags:browse['tags'].append({**t,'contents':sorted(assigned.get(t['id'],set()).intersection(contents))})
-  for p in people:browse['people'].append({'id':p['id'],'name':p['name'],'name_conflict':p['name_conflict'],'contents':sorted({a['content_id'] for a in p['appearances']}),'sample':p['face_samples'][0] if p['face_samples'] else None,'created_at':p['created_at']})
+  for p in people:browse['people'].append({'id':p['id'],'name':p['name'],'name_conflict':p['name_conflict'],'contents':sorted({a['content_id'] for a in p['appearances']}),'manual_contents':p['manual_contents'],'sample':p['face_samples'][0] if p['face_samples'] else None,'created_at':p['created_at']})
   for a in assets:browse['asset_times'][a['id']]=(project/a['relative_path']).stat().st_mtime
   result={'schema_version':1,'readonly':True,'catalog_revision':catalog['catalog_revision'],'project':{'id':catalog['project']['id'],'name':catalog['project']['name']},'assets':assets,'search_projection':{'schema_version':1,'edit_revision':base_revision,'documents':docs}}
   atomic_json(stage/'data/catalog.json',result);atomic_json(stage/'data/browse.json',browse);atomic_json(stage/'data/people.json',{'people':people})

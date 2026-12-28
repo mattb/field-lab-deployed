@@ -73,3 +73,65 @@ test('reopening or copying from a departed clip waits for that clip only',async(
  assert.equal(reopened,true);
  assert.equal(copied,true);
 });
+
+test('a reversal after a lost reply resumes only against the exact submitted edit',()=>{
+ const draft={revision:3,submitted:['Momentary'],value:''};
+ assert.deepEqual(restoreTagDraft(draft,[],3),{value:'',conflict:false,keep:true,replay:['Momentary']});
+ assert.deepEqual(restoreTagDraft(draft,['Momentary'],4),{value:'',conflict:false,keep:true});
+ assert.equal(restoreTagDraft(draft,['Another editor'],4).conflict,true);
+ assert.equal(restoreTagDraft(draft,['Momentary'],5).conflict,true);
+});
+
+test('interrupted saves retry the original revision and accept a matching saved snapshot',async()=>{
+ const {postTags}=await import('../src/asset-tags.js');
+ const body={tags:['Ice'],base_revision:2},current={revision:3,tags:[{name:'Ice'}]};
+ const requests=[],delays=[];
+ const result=await postTags('/api/asset-tags',body,async(url,options)=>{
+  requests.push(JSON.parse(options.body));
+  if(requests.length===1)throw TypeError('Connection interrupted');
+  if(requests.length===2)return new Response('busy',{status:503});
+  return Response.json({current},{status:409});
+ },delay=>delays.push(delay));
+ assert.deepEqual(result,current);
+ assert.deepEqual(requests,[body,body,body]);
+ assert.deepEqual(delays,[350,1200]);
+});
+
+test('validation and real conflicts stop immediately, outages stop after three tries',async()=>{
+ const {postTags}=await import('../src/asset-tags.js');
+ for(const status of [400,409,503]){
+  let calls=0;
+  await assert.rejects(postTags('/api/asset-tags',{tags:['Ice']},async()=>{
+   calls++;
+   return Response.json({current:{revision:3,tags:['Snow']}},{status});
+  },()=>{}),err=>!!err.conflict===(status===409)&&!!err.interrupted===(status===503));
+  assert.equal(calls,status===503?3:1);
+ }
+});
+
+test('typos stay separate from confirmed tags, including within a paste',async()=>{
+ const {resolveTagInput,tagChoices}=await import('../src/asset-tags.js');
+ const vocabulary=[{id:'1',name:'Interview',count:18,group_name:'Story'},{id:'2',name:'Café'}];
+ assert.deepEqual(resolveTagInput('Interview, Interveiw, Forest',[],[]),{value:'Interview, Forest',query:'Interveiw'});
+ assert.deepEqual(resolveTagInput('Interveiw, forest, INTERVIEW, cafe',vocabulary,[]),{value:'forest, Interview',query:'Interveiw, cafe'});
+ assert.deepEqual(resolveTagInput('Interveiw, cafe',vocabulary,[],'Interview'),{value:'Interview',query:'cafe'});
+ assert.deepEqual(resolveTagInput('Interveiw',vocabulary,['Interview'],'Interveiw'),{value:'Interview, Interveiw',query:''});
+ const suggestions=tagChoices('Interveiw',vocabulary,[],'test');
+ assert.equal(suggestions[0].count,18);
+ assert.equal(suggestions[0].group_name,'Story');
+ assert.equal(suggestions.at(-1).create,true);
+ assert.deepEqual(tagChoices(' INTERVIEW ',vocabulary,[],'test').map(t=>t.name),['Interview']);
+ assert.deepEqual(tagChoices('Interview',vocabulary,['Interview'],'test'),[]);
+});
+
+test('an unconfirmed query can follow a rename while pending chip edits still conflict',()=>{
+ const draft={query:'Shaak',value:'Shork',base:['Shork'],revision:1};
+ assert.deepEqual(restoreTagDraft(draft,['Shark'],2),{value:'Shark',conflict:false,keep:false});
+ assert.equal(restoreTagDraft({...draft,value:'Shork, Sea'},['Shark'],2).conflict,true);
+});
+
+test('a merge removing a close match must not make a held typo safe to autosave',async()=>{
+ const {resolveTagInput}=await import('../src/asset-tags.js');
+ assert.deepEqual(resolveTagInput('Shorc, Sunset',[{name:'Shark'}],['Shark'],undefined,['Shorc']),{value:'Shark, Sunset',query:'Shorc'});
+ assert.deepEqual(resolveTagInput('Shorc',[{name:'Shark'}],['Shark'],'Shorc',['Shorc']),{value:'Shark, Shorc',query:''});
+});

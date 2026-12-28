@@ -14,10 +14,14 @@ const tag={id:'t',name:'Hut',group_id:'g',group_name:'Location'};
   const page=await browser.newPage({viewport:{width:1350,height:850}});
   page.setDefaultTimeout(6000);
   const errors=[];
-  let shoot=false;
+  let shoot=false,attempts=0,release;
+  const hold=new Promise(resolve=>{release=resolve;});
+  let finishFirst;
+  const delayFirst=new Promise(resolve=>{finishFirst=resolve;});
+  const writes=[];
   const local=()=>({tags:[{...tag,contents:[...tagged]}],tag_groups:[{id:'g',name:'Location'}],tag_revision:1});
   page.on('pageerror',e=>{console.error(e);errors.push(String(e));});
-  await page.route('**/*',route=>{
+  await page.route('**/*',async route=>{
    const req=route.request(),url=new URL(req.url()),p=url.pathname;
    if(p==='/api/catalog')return route.fulfill({json:{project:{id:'test'},assets}});
    if(p==='/api/shoot')return route.fulfill(shoot?{json:{profiles:[{id:'p',label:'Laptop',available:true},{id:'off',label:'Annex',available:false}]}}:{status:404});
@@ -34,7 +38,16 @@ const tag={id:'t',name:'Hut',group_id:'g',group_name:'Location'};
    ]}});
    if(p==='/api/asset-tags'){
     const id=url.searchParams.get('content_id')||req.postDataJSON().content_id;
-    if(req.method()==='POST')tagged.add(id);
+    if(req.method()==='POST'){
+     if(++attempts===1){await hold;return route.abort();}
+     if(id==='C'){
+      const names=req.postDataJSON().tags;
+      writes.push(names);
+      if(writes.length===1)await delayFirst;
+      return route.fulfill({json:{content_id:id,tags:names.map(name=>({name})),revision:2+writes.length,tag_revision:1}});
+     }
+     tagged.add(id);
+    }
     return route.fulfill({json:{content_id:id,tags:tagged.has(id)?[tag]:[],vocabulary:[tag],revision:tagged.size,tag_revision:1}});
    }
    if(p.startsWith('/api/'))return route.fulfill({json:{}});
@@ -55,7 +68,13 @@ const tag={id:'t',name:'Hut',group_id:'g',group_name:'Location'};
   await input.press('Enter');
   await page.getByText('No untagged files').waitFor();
   assert.equal(await title.innerText(),'B.MOV');
+  assert.deepEqual([...tagged],['A']);
+  assert.match(await nav('Untagged').innerText(),/\(1\)/);
+  await page.locator('.asset-tags-status').filter({hasText:'Saving…'}).waitFor();
+  release();
+  await page.locator('.asset-tags-status').filter({hasText:'Saved'}).waitFor();
   assert.deepEqual([...tagged],['A','B']);
+  assert.equal(attempts,2);
   await nav('Untagged').click();
   await title.filter({hasText:'C.MOV'}).waitFor();
   await nav('Location').click();
@@ -70,6 +89,25 @@ const tag={id:'t',name:'Hut',group_id:'g',group_name:'Location'};
   await title.filter({hasText:'C.MOV'}).waitFor();
   await page.locator('.asset-card.selected').filter({hasText:'C.MOV'}).waitFor();
   assert.equal(await page.locator('.asset-card').count(),1);
+  // Restore a draft, queue a second chip and keep typing while the
+  // first response arrives. The third name must stay a single tag.
+  // Seed only while C is unmounted. A late GET before reload can otherwise
+  // consume the held request in the previous page.
+  await page.reload({waitUntil:'domcontentloaded'});
+  await title.filter({hasText:'A.MOV'}).waitFor();
+  await page.evaluate(()=>localStorage.setItem('fieldlab:asset-tags-draft:v1:'+JSON.stringify(['test','C']),
+    JSON.stringify({revision:2,value:'First'})));
+  await page.locator('.asset-card').filter({hasText:'C.MOV'}).click();
+  await page.locator('.asset-tags-status').filter({hasText:'Saving…'}).waitFor();
+  await input.fill('Second');await input.press('Enter');
+  await input.fill('Par');
+  const second=page.waitForResponse(r=>r.url().endsWith('/api/asset-tags')&&r.request().postDataJSON().tags.includes('Second'));
+  finishFirst();
+  await second;
+  assert.equal(await input.inputValue(),'Par');
+  await input.pressSequentially('tial');await input.press('Enter');
+  await page.locator('.asset-tags-status').filter({hasText:'Saved'}).waitFor();
+  assert.deepEqual(writes,[['First'],['First','Second'],['First','Second','Partial']]);
   shoot=true;
   await page.reload({waitUntil:'domcontentloaded'});
   const volume=page.getByLabel('Browse volume');

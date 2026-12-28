@@ -295,6 +295,61 @@ class MultiVolumeTests(unittest.TestCase):
             self.assertGreater(cleaned['tag_revision'],tagged['tag_revision'])
             self.assertFalse(self.library.cached('annex')['browse']['tags'])
 
+    def test_manual_people_are_scoped_live_and_offline_before_reindex(self):
+        server = self.server()
+        path = '/primaries/old/api/people/'
+        with patch.object(self.library, 'schedule_refresh'):
+            status, body = self.request(server, 'POST', path+'assign',
+                                        dict(content_id='same-content', name='Jo'))
+            self.assertEqual(status, 200, body)
+            pid = json.loads(body)['person_id']
+            person, = self.library.browse()['people']
+            self.assertEqual(person['id'], 'old::'+pid)
+            self.assertEqual(person['contents'], ['old::same-content'])
+            self.assertEqual(person['manual_contents'], person['contents'])
+            self.assertFalse(person['visible_contents'] or person['heard_contents'])
+            self.assertFalse(self.library.people({'content_id':['annex::same-content']})['people'])
+            self.assertEqual(self.library.people({'content_id':['old::same-content']})['people'][0]['id'], person['id'])
+            self.library.refresh('old')
+            self.connected['old'] = False
+            status, body = self.request(server, 'POST', path+'unassign', dict(content_id='same-content', person_id=pid))
+            self.assertEqual(status, 409, body)
+            local = self.library.cached_api('old', '/api/catalog')
+            self.assertTrue(local['readonly'])
+            docs = local['search_projection']['documents']
+            self.assertEqual([d['personIds'] for d in docs if d['kind']=='person'], [[pid]])
+            catalog, vectors = self.library._shoot_pair(with_vectors=True)
+            credit, = [d for d in catalog['search_projection']['documents'] if d['kind']=='person']
+            self.assertEqual(credit['subjectId'], person['id'])
+            self.assertEqual(credit['personIds'], [person['id']])
+            self.assertEqual(credit['personNames'], ['Jo'])
+            self.assertFalse(credit['available'])
+            self.assertEqual(len(vectors['vectors']), 2)
+            self.connected['old'] = True
+            status, body = self.request(server, 'POST', path+'unassign', dict(content_id='same-content', person_id=pid))
+            self.assertEqual(status, 200, body)
+            self.assertFalse(self.library.people({'content_id':['old::same-content']})['people'])
+            self.library.refresh('old')
+            self.assertFalse(any(d['kind']=='person' for d in self.library.catalog()['search_projection']['documents']))
+
+    def test_offline_manual_rename_and_removal_replace_stale_search_rows(self):
+        from ditnotes.search_projection import manual_person_document
+        from ditnotes.multivolume import _shoot_documents
+        asset = dict(id='a', name='clip.mp4')
+        person = dict(id='p', name='Jo', notes='Guide', manual_contents=['a'])
+        credit = manual_person_document(asset, person, [])
+        note = dict(credit, id='a:person-note:p', kind='operator', source='operator_person_note',
+                    text='Guide', embed=True)
+        catalog = dict(assets=[asset], search_projection=dict(edit_revision=1, documents=[credit,note]))
+        cached = dict(catalog=catalog, state=dict(edit_revision=2), people=dict(people=[person]))
+        person['name'] = 'Jordan'
+        result = list(_shoot_documents(cached))
+        self.assertEqual(len(result), 2)
+        self.assertTrue(all(d['personNames']==['Jordan'] for d in result))
+        self.assertEqual(next(d for d in result if d['kind']=='person')['text'], 'Jordan')
+        person['manual_contents'] = []
+        self.assertEqual(list(_shoot_documents(cached)), [])
+
     def test_unpublished_tag_edits_replace_stale_search_labels_without_touching_evidence(self):
         from ditnotes.multivolume import _shoot_documents
         old = dict(contentId='c',assetId='a',tagNames=['Typoo'],tagIds=['id'],personIds=['guide'])

@@ -1,0 +1,22 @@
+name: Verify published Premiere installer
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+jobs:
+  verify-ccx:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check the published installer against the tagged source and guide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          dir=$(mktemp -d)
+          gh release download "$TAG" --pattern 'Field-Lab-Premiere-*.ccx' --dir "$dir"
+          python deploy/check_premiere_release.py --tag "$TAG" --ccx "$dir"/*.ccx

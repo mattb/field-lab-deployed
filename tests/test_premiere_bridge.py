@@ -39,6 +39,52 @@ class BridgeTests(unittest.TestCase):
     def receipt(self, op, status='saved', **kwargs):
         return {key: op[key] for key in ('protocol', 'project_id', 'operation_id', 'desired_hash', 'native_project_path')} | {'status': status, 'readback': {'assets': [{'asset_id': 'asset-1', 'path': str(self.project.resolve() / 'clip.mp4')}]}} | kwargs
 
+    def test_people_bins_manual_visible_and_heard_are_distinct(self):
+        with ProjectStore(self.notes / 'project.sqlite3', project_id='synthetic') as store:
+            face = store.assign_face('sha', 2, None, 'test', .5, bbox=[.1,.1,.5,.5])['face_id']
+            store.assign_speaker('sha', 'one', 1, 4, [1,0], 'test', .9)
+            visual = store.person_for_evidence('face', face)
+            heard = store.person_for_evidence('voice', store.observations('sha')[0]['person_id'])
+            store.rename_unified_person(visual, 'Jo')
+            store.rename_unified_person(heard, 'Sam')
+            store.assign_clip_person('sha', visual)
+            manual = store.assign_clip_person('sha', name='Casey')['person_id']
+        op = self.bridge.queue_snapshot()
+        asset = op['assets'][0]
+        self.assertEqual([p['name'] for p in asset['visible_people']], ['Jo'])
+        self.assertEqual([p['name'] for p in asset['speakers']], ['Sam'])
+        self.assertCountEqual([p['name'] for p in asset['people']], ['Jo','Sam','Casey'])
+        receipt = self.receipt(op)
+        layout = {'root_id':'root', 'people':[dict(person_id=p['id'],name=p['name'],native_id=p['id'])
+                                             for p in asset['people']]}
+        receipt['readback'].update(people_layout=layout, person_bins=layout['people'])
+        receipt['readback']['assets'][0]['notes'] = ['x' * 270000]
+        self.bridge.acknowledge(receipt)
+        self.assertEqual(self.bridge.status()['snapshot_summary']['person_bins'], 3)
+        with ProjectStore(self.notes / 'project.sqlite3', project_id='synthetic') as store:
+            store.unassign_clip_person('sha', manual)
+            store.combine_people([visual, heard], 'Jo')
+        second = self.bridge.queue_snapshot()
+        self.assertEqual(second['base_readback']['people_layout'], layout)
+        self.assertCountEqual(second['retired_person_ids'], [heard,manual])
+        self.assertEqual(second['assets'][0]['people'], [{'id':visual,'name':'Jo'}])
+
+    def test_person_removed_before_first_save_retires_only_the_empty_bin(self):
+        with ProjectStore(self.notes / 'project.sqlite3', project_id='synthetic') as store:
+            person = store.assign_clip_person('sha', name='Jo')['person_id']
+            store.assign_clip_person('on-an-offline-card', name='Sam')
+        first = self.bridge.queue_snapshot()
+        with ProjectStore(self.notes / 'project.sqlite3', project_id='synthetic') as store:
+            store.unassign_clip_person('sha', person)
+        self.bridge.queue_snapshot()
+        receipt = self.receipt(first)
+        layout = dict(root_id='root', people=[dict(person_id=person, name='Jo', native_id='bin')])
+        receipt['readback'].update(native_project_guid='native', people_layout=layout)
+        self.bridge.acknowledge(receipt)
+        packet = json.loads((self.bridge.exchange / 'request.json').read_text())
+        self.assertEqual(packet['base_readback']['people_layout'], layout)
+        self.assertEqual(packet['retired_person_ids'], [person])
+
     def test_tag_changes_project_without_media_reindex(self):
         def saved_tags():
             op = self.bridge.queue_snapshot()

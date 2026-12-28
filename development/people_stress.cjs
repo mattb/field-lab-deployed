@@ -94,7 +94,7 @@ async function server(command) {
     console.log("Recovered after restart without page reload in", Date.now() - resume, "ms");
     await page.locator(".people-review .face-card").first().click();
     await page.locator(".person-appearance").first().waitFor();
-    await page.locator(".person-name-picker input").fill("Face 399");
+    await page.locator(".review-detail .person-name-picker input").fill("Face 399");
     await page.locator(".person-candidate").filter({ hasText: "Face 399" }).waitFor();
     const matches = page.waitForResponse((r) => r.url().includes("matches=1"));
     await page.getByText("Review matches", { exact: true }).click();

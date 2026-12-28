@@ -23,6 +23,8 @@ class OperatorEdits:
                 raise ValueError('The clip changed during indexing. Refresh before continuing.')
             self.db.execute('INSERT INTO clip_bindings VALUES(?,?)', (asset_id, sha))
             notes = self.db.execute('UPDATE annotations SET content_id=? WHERE content_id=?', (sha, asset_id))
+            self.db.execute('INSERT OR IGNORE INTO manual_clip_people SELECT ?,origin FROM manual_clip_people WHERE content_id=?', (sha, asset_id))
+            people = self.db.execute('DELETE FROM manual_clip_people WHERE content_id=?', (asset_id,))
             # A provisional clip has no embeddings or inheritance suggestions.
             provisional = self.db.execute('SELECT revision FROM asset_tag_state WHERE content_id=?', (asset_id,)).fetchone()
             if provisional:
@@ -37,7 +39,7 @@ class OperatorEdits:
                 self.db.execute('''INSERT INTO asset_tag_state VALUES(?,?) ON CONFLICT(content_id)
                     DO UPDATE SET revision=max(revision+1,excluded.revision+1)''',
                     (sha, (provisional[0] if provisional else 0) + 1))
-            if notes.rowcount or provisional:
+            if notes.rowcount or people.rowcount or provisional:
                 self._audit('early_edits_bound', {'asset_id':asset_id, 'content_id':sha})
 
     def apply_once(self, path, request, action):
