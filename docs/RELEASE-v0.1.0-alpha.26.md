@@ -1,4 +1,4 @@
-# Field Lab alpha.26 — Premiere sync recovery and better face grouping
+# v0.1.0-alpha.26 — Premiere sync recovery and better face grouping
 
 - A marker or transcript running past the end of a clip can no longer hold up the rest of the shoot. Field Lab retries automatically after restart. The original Library notes and analysis stay intact.
 - **Update Premiere** shows when the update is queued and when Premiere saves it. The Library shows the People bin count after a successful sync.
