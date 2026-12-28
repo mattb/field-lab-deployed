@@ -259,7 +259,7 @@ for(const http of [false,true])test('the 637/789 recovery keeps skipped clips vi
   return {status:'saved',identity,readback:{assets:Array(637).fill({}),imported_assets:["new"],skipped_assets:rows}};
  },{http});
  const verify=()=>{
-  assert.match(p.elements.status.textContent,/637 clips synced · 152 left unchanged/);
+  assert.match(p.elements.status.textContent,/^Saved to Premiere · 637 clips synced\.$/);
   assert.match(p.elements.details.textContent,/Interview 0.MOV — Linked to a different file/);
   assert.match(p.elements.details.textContent,/Interview 151.MOV — Moved or removed in Premiere/);
  };
@@ -292,7 +292,7 @@ test('manual exception details identify an alias without exposing technical code
  const op=request();
  op.assets=[{asset_id:'one',name:'Original.wav',native_aliases:[{asset_id:'two',relative_path:'Day2/Copy.wav'}]}];
  const p=await panel(op,async()=>({status:'saved',readback:{assets:[{}],skipped_aliases:[{asset_id:'two',reason:'edited'}]}}));
- assert.match(p.elements.status.textContent,/1 clip synced · 1 left unchanged/);
+ assert.match(p.elements.status.textContent,/^Saved to Premiere · 1 clip synced\.$/);
  assert.equal(p.elements.details.textContent,'Clips left unchanged in Premiere\n\nDay2/Copy.wav — Edited in Premiere');
 });
 
@@ -339,7 +339,7 @@ for(const http of [false,true]){
   const readback={assets:[],skipped_assets:[{asset_id:'a',reason:added?'metadata':'import'}],imported_assets:added?['a']:[]};
   const p=await panel(op,async()=>({status:'unchanged',readback}),{http});
   const verify=()=>{
-   assert.match(p.elements.status.textContent,/1 clip to check/);
+   assert.doesNotMatch(p.elements.status.textContent,/to check|See Details/);
    if(added)assert.match(p.elements.status.textContent,/Saved to Premiere · 1 new clip/);
    else {
     assert.doesNotMatch(p.elements.status.textContent,/saved|paused/i);
@@ -375,7 +375,7 @@ for(const http of [false,true]){
   p.files['request.json']=null;
   p.files['status.json']={native_project_path:path,state:'saved',snapshot_summary:{clips:1,person_bin_count:2,skipped_bins:readback.skipped_bins}};
   await p.poll(2000);
-  assert.match(p.elements.status.textContent,/1 Search bin skipped/);
+  assert.match(p.elements.status.textContent,/^Saved to Premiere · 1 clip synced\.$/);
   assert.match(p.elements.details.textContent,/Update Premiere.*\n\nSam/);
   assert.match(p.elements.summary.textContent,/2 people bins/);
  });
@@ -384,7 +384,7 @@ for(const http of [false,true]){
   const readback={assets:[{}],skipped_bins:[{name:'Interview'}]};
   const p=await panel(request(),async()=>({status:'saved',readback}),{http});
   const verify=()=>{
-   assert.match(p.elements.status.textContent,/1 clip synced · 1 tag bin skipped/);
+   assert.match(p.elements.status.textContent,/^Saved to Premiere · 1 clip synced\.$/);
    assert.match(p.elements.details.textContent,/Update Premiere.*\n\nInterview/);
   };
   verify();
@@ -394,3 +394,20 @@ for(const http of [false,true]){
   verify();
  });
 }
+
+test('a saved field project keeps 264 routine exceptions behind Details',async()=>{
+ const skipped_assets=Array.from({length:264},(_,i)=>({name:'Clip '+i,reason:i<216?'metadata':i<259?'path':'edited'}));
+ const p=await panel(request(),async()=>({status:'saved',readback:{assets:Array(671).fill({}),skipped_assets}}));
+ const display=()=>assert.equal(p.elements.status.textContent,'Saved to Premiere · 671 clips synced.');
+ display();
+ await p.click('toggle-details');
+ assert.equal(p.elements.advanced.style.display,'block');
+ assert.match(p.elements.details.textContent,/Clip 263 — Edited in Premiere/);
+ await p.click('toggle-details');
+ p.files['request.json']=null;
+ p.files['status.json']={state:'saved',snapshot_summary:{clips:671,skipped_assets,tag_bins:25}};
+ await p.poll(2000);
+ display();
+ assert.equal(p.elements.advanced.style.display,'none');
+ assert.equal(p.elements.summary.textContent,'25 tag bins');
+});

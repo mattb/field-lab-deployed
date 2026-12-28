@@ -1,11 +1,11 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {apiPath} from './multivolume.js';
-import {updateGuidance,updateFeedback,premiereStatus,unchangedClips,unchangedConflict,needsClipCheck} from './premiere-status.js';
+import {updateGuidance,updateFeedback,premiereStatus,unchangedClips,unchangedConflict} from './premiere-status.js';
 
 function guidance(message){
  const hint=updateGuidance(message);if(hint)return hint;
  if(/paired project was replaced by a different Premiere project/i.test(message))return 'Open the paired project and the updated Field Lab panel in Premiere. Keep automatic sync on while Field Lab checks your clips.';
- if(/Requires locked access/i.test(message))return 'Premiere paused while creating a bin. Open the updated Field Lab panel in Premiere, then choose Retry sync here.';
+ if(/Requires locked access/i.test(message))return 'Open the Field Lab panel in Premiere, then choose Retry sync here.';
  return message;
 }
 
@@ -19,10 +19,9 @@ function conflictValue(value){
 function UnchangedClips({summary,blocked=false,takes=[]}){
  const groups=unchangedClips(summary);
  const bins=summary?.skipped_bins||[];
- const check=needsClipCheck(summary);
- if(!groups.length&&!bins.length)return null;
+ if(!groups.length&&!bins.length&&!takes.length)return null;
  return <div className="premiere-unchanged">
-  {!!groups.length&&<strong>{check?'Clips to check in Premiere':'Clips left unchanged in Premiere'}</strong>}
+  {!!groups.length&&<strong>Clips left unchanged in Premiere</strong>}
   {!!bins.length&&<details><summary>{bins.some(b=>b.kind==='person')?'Search':'Tag'} bins skipped ({bins.length})</summary>
    <ul>{bins.map((bin,i)=><li key={i}>{bin.name}</li>)}</ul>
   </details>}
@@ -33,9 +32,7 @@ function UnchangedClips({summary,blocked=false,takes=[]}){
   {takes.length>0&&<details><summary>Synced takes waiting for these clips ({takes.length})</summary>
    <ul>{takes.map(take=><li key={take.id}>{take.name}</li>)}</ul>
   </details>}
-  {blocked?<p>Check the clips in Premiere, then choose <strong>Retry after review</strong> to resume sync.</p>:
-   (check||bins.length)?<p>You can keep editing. Choose <strong>Update Premiere</strong> to retry.</p>:
-   <p>If these changes are yours, you can keep editing. After relinking or correcting a clip, choose <strong>Update Premiere</strong> to check again.</p>}
+  {blocked&&<p>Check the links for these clips, then choose <strong>Retry after review</strong>.</p>}
  </div>;
 }
 
@@ -54,7 +51,7 @@ function TakeAction({takes,retry,busy,restore=false}) {
   <button disabled={busy} onClick={()=>retry(take.id)}>{restore?'Restore missing sequence':'Retry take'}</button>
  </>;
  return restore?<details><summary>{label}</summary>{controls}</details>:
-  <div><p>{takes.length===1?'One synced take needs attention':takes.length+' synced takes need attention'}. Other clips can still sync.</p>{controls}</div>;
+  <div>{controls}</div>;
 }
 
 export function PremiereBridge({apiBase=''}){
@@ -97,8 +94,17 @@ export function PremiereBridge({apiBase=''}){
  const blocked=unchangedConflict(state);
  const held=state?.state==='unchanged'||state?.snapshot_summary?.unchanged;
  const pending=state?.pending?.[0],receipt=state?.last_receipt;
+ const reviewing=pending?.status==='conflict'&&pending.operation_id===receipt?.operation_id&&!blocked;
+ const edits=receipt?.readback?.conflicts||[];
+ const compareEdits=edits.length>0&&(
+    <details open={reviewing}>
+     <summary>Compare edits</summary>
+     {edits.map((c,i)=><div className="premiere-conflict" key={i}><strong>{c.native?.name||c.requested?.name||c.field||'Premiere edit'}</strong><p>{c.message}</p><p>Premiere: {conflictValue(c.native)}</p><p>Field Lab: {conflictValue(c.requested)}</p></div>)}
+    </details>
+ );
  const feedback=updateFeedback(state,request,pollError);
- const issue=error||(!pending&&!request?.preparing&&!pollError&&state?.journal?.error);
+ const journal=!pending&&!request?.preparing&&!pollError&&state?.journal?.error;
+ const issue=error||(display.attention&&journal);
  const summary=state?.snapshot_summary;
  return <section className="premiere-bridge" aria-label="Premiere synchronization">
   <button className="premiere-status-button" aria-expanded={open} onClick={()=>{if(open&&!busy)setRequest(null);setOpen(v=>!v);}}>
@@ -113,18 +119,19 @@ export function PremiereBridge({apiBase=''}){
      {summary.person_bins>0&&` · ${summary.person_bins} ${summary.person_bins===1?'person bin':'People bins'}`}</p>}
     {summary?.person_bins>0&&!held&&<p>In Premiere’s Project panel, open <strong>Field Lab → People</strong>.</p>}
     {!pending&&<button disabled={busy} onClick={()=>action('queue')}>{request?.preparing?'Preparing update…':'Update Premiere'}</button>}
+    {pending&&['error','conflict'].includes(pending.status)&&<><p>{blocked?'Your edits are preserved.':guidance(pending.message)}</p>{blocked?<UnchangedClips summary={blocked} blocked/>:pending.status==='conflict'&&<p>Review the changes in Premiere, then choose Retry after review.</p>}<button disabled={busy} onClick={()=>action('retry',{operation_id:pending.operation_id})}>{pending.status==='conflict'?'Retry after review':'Retry sync'}</button></>}
+    {pending?.operation_kind==='command'&&['queued','error','conflict'].includes(pending.status)&&<><p>Cancelling keeps any partial output already created in Premiere.</p><button disabled={busy} onClick={()=>action('cancel',{operation_id:pending.operation_id,reason:'Operator cancelled the request and kept Premiere changes'})}>Cancel request; keep Premiere changes</button></>}
+    {reviewing&&compareEdits}
+    <details className="sync-details"><summary>Details</summary>
     {!pending&&<UnchangedClips summary={state.snapshot_summary} takes={state.deferred_takes?.filter(t=>t.reason==='source')}/>}
     {!pending&&<TakeAction takes={state.deferred_takes?.filter(t=>t.reason!=='source')} busy={busy} retry={retryTake}/>}
-    {pending&&['error','conflict'].includes(pending.status)&&<><p>{guidance(pending.message)}</p>{blocked?<UnchangedClips summary={blocked} blocked/>:pending.status==='conflict'&&<p>Both versions are retained. Reconcile the note in Premiere before retrying. Retry does not merge or choose a version.</p>}<button disabled={busy} onClick={()=>action('retry',{operation_id:pending.operation_id})}>{pending.status==='conflict'?'Retry after review':'Retry sync'}</button></>}
-    {pending?.operation_kind==='command'&&['queued','error','conflict'].includes(pending.status)&&<><p>Cancelling keeps any partial output already created in Premiere.</p><button disabled={busy} onClick={()=>action('cancel',{operation_id:pending.operation_id,reason:'Operator cancelled the request and kept Premiere changes'})}>Cancel request; keep Premiere changes</button></>}
-    {!!receipt?.readback?.conflicts?.length&&<details open={!blocked}>
-     <summary>Compare edits</summary>
-     {receipt.readback.conflicts.map((c,i)=><div className="premiere-conflict" key={i}><strong>{c.native?.name||c.requested?.name||c.field||'Premiere edit'}</strong><p>{c.message}</p><p>Premiere: {conflictValue(c.native)}</p><p>Field Lab: {conflictValue(c.requested)}</p></div>)}
-    </details>}
+    {!pending&&!reviewing&&compareEdits}
     {!pending&&<TakeAction takes={state.delivered_takes} busy={busy} retry={retryTake} restore/>}
+    {journal&&!issue&&<p>{guidance(journal)}</p>}
     <details><summary>Connection details</summary><p>{state.native_project_path}</p>
      <p>Saved revision {state.saved_revision} · requested revision {state.desired_revision}</p>
      {state.exchange_directory&&<p>{state.exchange_directory}</p>}
+    </details>
     </details>
    </>:<><label>Premiere project path<input value={path} onChange={e=>setPath(e.target.value)} placeholder="/…/Shoot.prproj"/></label><button disabled={busy||!path.trim()} onClick={()=>action('prepare',{native_project_path:path.trim()})}>Pair Premiere project</button></>}
    {pair&&<p>In Premiere, choose this Field Lab project folder once.</p>}

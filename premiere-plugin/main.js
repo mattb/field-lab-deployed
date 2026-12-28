@@ -1,5 +1,5 @@
 'use strict';
-const BUILD_ID='main-3b74cdba2d70';
+const BUILD_ID='main-d965288127f9';
 const ppro=require('premierepro');
 const {storage,xmp,host}=require('uxp');
 const version=String(host?.version||'0').split('.').map(Number);
@@ -11,7 +11,10 @@ const adapter=nativeAdapter(ppro,xmp,{sourceSeek,get:key=>localStorage.getItem('
 const fs=storage.localFileSystem;
 const el=id=>document.getElementById(id);
 let folder=null,busy=false,timer=null;
-function show(value){el('details').textContent=typeof value==='string'?value:JSON.stringify(value,null,2);}
+function show(value){
+ const text=typeof value==='string'?value:JSON.stringify(value,null,2);
+ if(el('details').textContent!==text)el('details').textContent=text;
+}
 function status(value){el('status').textContent=String(value).split('\n')[0].split(' {')[0].slice(0,220);}
 function error(error){status(error?.message||error);show(String(error?.stack||error));}
 function projectLabel(request){if(request?.project_root){el('project-label').textContent=request.project_root.split('/').filter(Boolean).pop();el('folder').textContent='Change project';}}
@@ -27,7 +30,11 @@ function summary(state){
  const queued=(state.pending||[]).filter(op=>op.status==='queued'||op.status==='applied').length;
  const text=[];
  const unchanged=state.state==='unchanged'||saved?.unchanged;
- if(saved&&!unchanged)text.push((saved.asset_count??saved.clips??0)+' clips · '+(saved.tag_bin_count??saved.tag_bins??0)+' tag bins');
+ if(saved&&!unchanged){
+  const tags=saved.tag_bin_count??saved.tag_bins??0;
+  if(state.state!=='saved')text.push((saved.asset_count??saved.clips??0)+' clips');
+  text.push(tags+(tags===1?' tag bin':' tag bins'));
+ }
  const people=saved?.person_bin_count??saved?.person_bins;
  if(!unchanged&&people)text.push(people+(people===1?' person bin':' people bins'));
  const savedAt=unchanged?saved?.imports_saved_at:saved?.saved_at;
@@ -60,33 +67,25 @@ function showHeld(receipt,request){
   const labels=clipLabels(request);
   for(const row of rows)row.name=labels.get(row.asset_id);
  }
- status('Your Premiere edits are unchanged. See Details to check the clips before syncing again.');
+ status('Your Premiere edits are unchanged. Open Details here, then choose Retry after review in the Library.');
  show('Clips left unchanged in Premiere\n\n'+explainClips(rows));
  return true;
 }
 function showOutcome(report,request,unchanged){
  const rows=[...(report?.skipped_assets||[]),...(report?.skipped_aliases||[])];
  const bins=report?.skipped_bins||[];
- if(!unchanged&&!rows.length&&!bins.length)return false;
- const synced=report?.clips??report?.assets?.length??0;
+ if(!unchanged&&!rows.length&&!bins.length&&report?.clips==null&&report?.asset_count==null&&!Array.isArray(report?.assets))return false;
+ const synced=report?.clips??report?.asset_count??report?.assets?.length??0;
  const added=report?.imported_assets?.length||0;
  const message=[],details=[];
  if(!unchanged)message.push('Saved to Premiere',synced+' '+(synced===1?'clip':'clips')+' synced');
  else if(added)message.push('Saved to Premiere',added+' new '+(added===1?'clip':'clips'));
  else if(rows.length&&rows.every(row=>row.reason==='import'))message.push('No new clips added');
  else message.push('Your Premiere edits are unchanged');
- if(rows.length){
-  const check=rows.some(row=>['import','metadata'].includes(row.reason));
-  message.push(rows.length+(check?(rows.length===1?' clip to check':' clips to check'):' left unchanged'));
-  details.push((check?'Clips to check in Premiere':'Clips left unchanged in Premiere')+'\n\n'+explainClips(rows,request));
- }
- if(bins.length){
-  const label=bins.some(b=>b.kind==='person')?'Search':'tag';
-  message.push(bins.length+' '+label+' '+(bins.length===1?'bin':'bins')+' skipped');
-  details.push('Choose Update Premiere in the Library to retry these '+label+' bins\n\n'+bins.map(b=>b.name).join('\n'));
- }
- status(message.join(' · ')+(details.length?'. See Details.':'.'));
- show(details.join('\n\n'));
+ if(rows.length)details.push('Clips left unchanged in Premiere\n\n'+explainClips(rows,request));
+ if(bins.length)details.push('Search bins left unchanged. Choose Update Premiere in the Library to retry.\n\n'+bins.map(b=>b.name).join('\n'));
+ status(message.join(' · ')+'.');
+ show(details.join('\n\n')||'No clips or bins were skipped.');
  return true;
 }
 async function probe(){const project=await ppro.Project.getActiveProject();const report={plugin_build:buildInfo(),host:host?.version||ppro.app?.version||'Premiere',project:project?{name:project.name,path:project.path,guid:String(project.guid)}:null,marker_comment_constant:ppro.Marker?.MARKER_TYPE_COMMENT,capabilities:{bins:!!ppro.FolderItem,markers:!!ppro.Markers,metadata:!!ppro.Metadata,transcript:!!ppro.Transcript?.importFromJSON}};show(report);return report;}
@@ -130,9 +129,10 @@ function progressFor(request,local){
 }
 async function sendReceipt(receipt){const local=await bridgeFolder();if(local){const temp=await local.createFile('receipt.pending.json',{overwrite:true});await temp.write(JSON.stringify(receipt));await temp.moveTo(local,{newName:'receipt.json',overwrite:true});return;}return requestJSON('/api/premiere/receipt',receipt);}
 function syncIssue(message){
+ if(/source time exceeds clip duration|invalid source time/i.test(message||''))return 'Open Field Lab Library and choose Update Premiere.';
  if(/paired project was replaced/i.test(message||''))return 'Open Field Lab Library and the paired project. Leave automatic sync on while Field Lab checks your clips.';
  return /Requires locked access/i.test(message||'')?'Sync paused. In the Library, open Premiere and choose Retry sync.':message;}
-function statusMessage(state){if(state.state==='cancelled'||state.last_receipt?.status==='cancelled')return 'Cancelled; Premiere changes kept';if(state.native_project_path&&el('project-label').textContent==='Choose a project to sync')projectLabel({project_root:state.native_project_path.split('/').slice(0,-1).join('/')});if(state.state==='saved')return 'Saved to Premiere · revision '+state.saved_revision;if(state.state==='unpaired')return 'Prepare this project in Field Lab';if(['attention','error','conflict'].includes(state.state))return syncIssue(state.pending?.find(op=>op.status==='error'||op.status==='conflict')?.message)||'Sync needs attention';if(state.state==='queued')return 'Waiting for queued changes';if(state.state==='applied')return 'Applied in Premiere; waiting for save';return 'No queued changes';}
+function statusMessage(state){if(state.state==='cancelled'||state.last_receipt?.status==='cancelled')return 'Cancelled; Premiere changes kept';if(state.native_project_path&&el('project-label').textContent==='Choose a project to sync')projectLabel({project_root:state.native_project_path.split('/').slice(0,-1).join('/')});if(state.state==='saved')return 'Saved to Premiere';if(state.state==='unpaired')return 'Prepare this project in Field Lab';if(['attention','error','conflict'].includes(state.state))return syncIssue(state.pending?.find(op=>op.status==='error'||op.status==='conflict')?.message)||'Sync needs attention';if(state.state==='queued')return 'Waiting for queued changes';if(state.state==='applied')return 'Waiting for Premiere to save…';return 'No queued changes';}
 // A disconnected journal may keep the last saved request in the exchange.
 // Leave its receipt in place. Manual Sync now and new requests always run.
 let lastSaved=null,waitingForProject=null;
@@ -214,7 +214,7 @@ async function sync(automatic=false,approval=null){
    waitForProject();
    return;
   }
-  status('Syncing revision '+request.revision);
+  status('Updating Premiere…');
   let result;
   try{result=await adapter.apply(request,progress,active,approval);}
   catch(reason){
@@ -251,9 +251,15 @@ async function sync(automatic=false,approval=null){
   const complete=result.status==='saved'||result.status==='unchanged';
   lastSaved=complete?request.operation_id:null;
   await progress('finished');
-  if(held||(complete&&showOutcome(result.readback,request,result.status==='unchanged')))return;
+  if(held)return;
+  if(complete&&!request.command&&!request.relink){
+   // The previous save's counts and time no longer describe this receipt.
+   // The next poll supplies the confirmed summary.
+   el('summary').textContent='';
+   if(showOutcome(result.readback,request,result.status==='unchanged'))return;
+  }
   show(receipt);
-  status(result.status==='saved'?'Saved to Premiere · revision '+request.revision:syncIssue(result.message)||result.status);
+  status(result.status==='saved'?'Saved to Premiere':syncIssue(result.message)||result.status);
  }finally{busy=false;}
 }
 function pause(){if(timer)clearInterval(timer);timer=null;localStorage.setItem('fieldlab-autosync','0');el('start').textContent='Start sync';el('sync-mode').textContent='Paused';}
@@ -269,7 +275,11 @@ function bind(id,fn){
   }catch(reason){error(reason);}
  });
 }
-el('toggle-details').addEventListener('click',()=>{el('advanced').style.display=el('advanced').style.display==='block'?'none':'block';});
+el('toggle-details').addEventListener('click',()=>{
+ const open=el('advanced').style.display!=='block';
+ el('advanced').style.display=open?'block':'none';
+ el('toggle-details').textContent=open?'Hide details':'Details';
+});
 bind('confirm-project',()=>confirmation&&sync(false,confirmation));
 bind('recheck',()=>sync(false));
 bind('audit',async()=>{const local=await bridgeFolder();if(!local)throw Error('Choose a Field Lab project first');const paired=JSON.parse(await (await local.getEntry('status.json')).read()),active=await ppro.Project.getActiveProject();if(!active||active.path!==paired.native_project_path)throw Error('Open the paired Premiere project to audit');const report={...await adapter.audit(),plugin_build:buildInfo()};const temp=await local.createFile('audit.pending.json',{overwrite:true});await temp.write(JSON.stringify(report,null,2));await temp.moveTo(local,{newName:'audit.json',overwrite:true});show(report);status('Premiere audit saved');});bind('columns',async()=>{const result=await adapter.showColumns();localStorage.setItem('fieldlab-previous-columns',localStorage.getItem('fieldlab-previous-columns')||result.previous);show(result);status('Field Lab metadata columns added');});bind('probe',probe);bind('folder',choose);bind('connect',connect);bind('sync',sync);bind('start',()=>timer?pause():start());

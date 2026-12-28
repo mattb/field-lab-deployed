@@ -34,3 +34,6 @@
 .backup-sets{flex-basis:100%;color:#333}.backup-sets summary{cursor:pointer}.backup-sets p{max-width:760px;font-size:13px}.backup-set{display:flex;align-items:center;gap:16px;margin:10px 0}.backup-set button{font:inherit;background:white;border:1px solid #aaa;padding:6px 10px}.backup-set button:disabled{opacity:.5;cursor:default}
 
 .people-feedback:not(:empty) {position:sticky;top:8px;z-index:5;display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 14px;background:#f1f6fa;color:#17344b;border:1px solid #c6d6e2;border-radius:6px}
+
+.premiere-controls .sync-details{margin-top:10px}
+.premiere-controls summary{cursor:pointer;padding:4px 0}

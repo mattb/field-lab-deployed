@@ -8,7 +8,7 @@ Set `APP_HOME` to the managed application home found during discovery. Run the f
 
 ```sh
 bash deploy/bootstrap.sh premiere --home "$APP_HOME" status
-bash deploy/bootstrap.sh premiere --home "$APP_HOME" stage --version 0.1.14
+bash deploy/bootstrap.sh premiere --home "$APP_HOME" stage --version 0.1.15
 ```
 
 Use the returned `candidate_id` as `CANDIDATE`. Inspect the Adobe registration with the returned UPIA executable and `--list all`. If an attempt is outstanding, run `bash deploy/bootstrap.sh premiere --home "$APP_HOME" reconcile` first. An unresolved attempt, unexpected registration, higher installed version, or different build at this version needs review. Leave the current installation intact. If the exact candidate is current and Adobe lists it as enabled, resume at verification.
@@ -16,10 +16,10 @@ Use the returned `candidate_id` as `CANDIDATE`. Inspect the Adobe registration w
 Download the CCX from the selected release. With a previously downloaded copy, set `CCX` to its path and skip the download. Use `gh release download` with the same repository, tag and filename if the network requires authenticated access.
 
 ```sh
-CCX="$(mktemp -d)/Field-Lab-Premiere-0.1.14.ccx"
+CCX="$(mktemp -d)/Field-Lab-Premiere-0.1.15.ccx"
 curl --fail --location --retry 3 --output "$CCX" \
-  'https://github.com/mattb/field-lab-deployed/releases/download/v0.1.0-alpha.26/Field-Lab-Premiere-0.1.14.ccx'
-printf '%s  %s\n' '8e66f3deca1481e0865a562d2da7f9a69bbbb4cb0bc25f1850aa7724eb5b39c8' "$CCX" | shasum -a 256 -c - &&
+  'https://github.com/mattb/field-lab-deployed/releases/download/v0.1.0-alpha.27/Field-Lab-Premiere-0.1.15.ccx'
+printf '%s  %s\n' '3e40e6ac46a2e66e59d36b595e222d4bdf1c0ae4875f66838c878447abbb9187' "$CCX" | shasum -a 256 -c - &&
   bash deploy/bootstrap.sh premiere --home "$APP_HOME" attach-ccx --candidate "$CANDIDATE" --ccx "$CCX"
 ```
 
@@ -43,7 +43,7 @@ A recovered project can have a new Premiere ID. At the paired path the panel che
 
 Leave the paired project active while catching up. Switching to another project pauses delivery until you return. The first save puts new footage on disk. A later save includes annotations and synced takes. Search Bins can take longer to display their results. The panel reports skipped bin creation separately.
 
-**Left unchanged** means Field Lab preserved those clips and continued with the others. Check **Details** in the panel or the Premiere status in the Library for filenames and reasons. Intentional edits can stay as they are. After reconnecting missing footage, choose **Update Premiere** in the Library to check it again. New imports continue automatically. If every clip was left unchanged, Field Lab can still receive the next card. Check separately for saved imports and the latest confirmed revision. Keep the last confirmed revision when no annotations could be verified. Earlier requests blocked by Search Bin results, changed projects during sync or edited clips can retry automatically after the update.
+**Left unchanged** means Field Lab preserved those clips and continued with the others. Intentional edits can stay as they are. To look up a specific clip, choose **Details** in the panel or open the Premiere status at the top right of the Library and choose **Details**. After reconnecting missing footage, choose **Update Premiere** in the Library to check it again. New imports continue automatically. If every clip was left unchanged, Field Lab can still receive the next card. Check separately for saved imports and the latest confirmed revision. Keep the last confirmed revision when no annotations could be verified. Earlier requests blocked by Search Bin results, changed projects during sync or edited clips can retry automatically after the update.
 
 1. Reopen the existing paired project. Choose **Window → UXP Plugins → Field Lab** and check automatic sync is on. Confirm the panel points to the intended ingest root and project. If access needs renewing, have the operator select that same folder. Do not create another project or reset the pairing.
 2. Open **Field Lab Library** from the Desktop and expand the Premiere status at the upper right. Inspect the active project's local `/api/premiere/status` response. For a first pending operation with `operation_kind=snapshot`, `status=error` and the specific message `Requires locked access`, choose **Retry sync** once after the updated panel loads. Leave already queued work to run. Keep conflicts and other failed operations pending for diagnosis. Never cancel an operation or run duplicate cleanup during an update.

@@ -20,7 +20,7 @@ test('a blocked first import takes priority over background retry',()=>{
 
 test('an isolated take failure leaves other Premiere saves visible',()=>{
  const s={paired:true,state:'saved',last_saved_at:100,deferred_takes:[{id:'a'}]};
- assert.deepEqual(premiereStatus(s,''),{title:'Premiere',next:'1 synced take to retry',attention:true,savedAt:100});
+ assert.deepEqual(premiereStatus(s,''),{title:'Premiere',next:'',attention:false,savedAt:100});
  assert.equal(premiereStatus({...s,state:'queued',pending:[{}]},'').title,'1 pending for Premiere');
 });
 test('old rendering progress does not appear in Premiere status',()=>{
@@ -32,15 +32,15 @@ test('a partial save distinguishes actual saves from clips and old links left al
  const summary={clips:637,saved_at:18,imported_assets:["new"],skipped_assets:Array.from({length:151},(_,i)=>({asset_id:'a'+i,reason:'path',name:'Card/'+i+'.mov'})),
   skipped_aliases:[{asset_id:'old',reason:'edited',name:'Other/0.mov'}]};
  const s={paired:true,state:'saved',snapshot_summary:summary,pending:[]};
- assert.deepEqual(premiereStatus(s,''),{title:'Premiere · 637 clips synced',next:'152 left unchanged',attention:false,savedAt:18});
+ assert.deepEqual(premiereStatus(s,''),{title:'Premiere · 637 clips synced',next:'',attention:false,savedAt:18});
  const groups=unchangedClips(summary);
  assert.deepEqual(groups.map(([title,clips])=>[title,clips.length]),[['Linked to a different file',151],['Edited in Premiere',1]]);
  assert.equal(groups[0][1][0].name,'Card/0.mov');
  assert.equal(groups[1][1][0].name,'Other/0.mov');
  assert.equal(premiereStatus({...s,state:'queued',pending:[{}]},'').title,'1 pending for Premiere');
- assert.equal(premiereStatus({...s,journal:{error:'error'}},'').title,'Premiere sync needs attention');
- assert.equal(premiereStatus({...s,deferred_takes:[{}]},'').next,'152 left unchanged · 1 synced take to retry');
- assert.equal(premiereStatus({...s,deferred_takes:[{reason:'source'}]},'').next,'152 left unchanged');
+ assert.equal(premiereStatus({...s,journal:{error:'error'}},'').title,'Premiere');
+ assert.equal(premiereStatus({...s,deferred_takes:[{}]},'').next,'');
+ assert.equal(premiereStatus({...s,deferred_takes:[{reason:'source'}]},'').next,'');
  assert.equal(premiereStatus({...s,snapshot_summary:{clips:789}},'').next,'');
  assert.deepEqual(unchangedClips(null),[]);
 });
@@ -50,7 +50,7 @@ test('an all-skipped conflict gives the editor a path forward without claiming a
  const s={paired:true,state:'conflict',last_saved_at:1,pending:[{operation_id:'op',status:'conflict'}],
   last_receipt:{operation_id:'op',status:'conflict',readback:report}};
  assert.equal(unchangedConflict(s),report);
- assert.deepEqual(premiereStatus(s,''),{title:'Premiere · no clips updated',next:'See which clips to check',attention:true,savedAt:1});
+ assert.deepEqual(premiereStatus(s,''),{title:'Premiere · no clips updated',next:'Open to review and retry',attention:true,savedAt:1});
  assert.equal(unchangedConflict({...s,pending:[{operation_id:'another',status:'conflict'}]}),null);
  assert.equal(unchangedConflict({...s,pending:[]}),null);
  assert.equal(unchangedConflict({...s,last_receipt:null}),null);
@@ -59,24 +59,24 @@ test('an all-skipped conflict gives the editor a path forward without claiming a
 test('unchanged edits leave sync available without inventing a save',()=>{
  const summary={clips:789,skipped_assets:[{asset_id:'a',reason:'edited'}],saved_at:12};
  const s={paired:true,state:'unchanged',snapshot_summary:summary};
- assert.deepEqual(premiereStatus(s,''),{title:'Premiere · edits kept',next:'1 left unchanged',attention:false,savedAt:12});
+ assert.deepEqual(premiereStatus(s,''),{title:'Premiere · edits kept',next:'',attention:false,savedAt:12});
  const first={clips:0,skipped_assets:[{asset_id:'x',reason:'import'}],saved_at:null};
  assert.equal(premiereStatus({...s,snapshot_summary:first},'').savedAt,null);
  assert.match(unchangedClips(first)[0][0],/couldn’t import/);
  assert.equal(premiereStatus({...s,snapshot_summary:first},'').title,'Premiere · no new clips added');
  const imported={...first,skipped_assets:[{asset_id:'x',reason:'metadata'}],imported_assets:['x']};
  assert.deepEqual(premiereStatus({...s,snapshot_summary:imported,last_saved_at:22},''),{
-  title:'Premiere · 1 new clip saved',next:'1 clip to check',attention:false,savedAt:22});
+  title:'Premiere · 1 new clip saved',next:'',attention:false,savedAt:22});
  const afterCancel={...s,state:'cancelled',cancel_event:{code:'source_unavailable'},last_saved_at:12,
    snapshot_summary:{...imported,clips:789,unchanged:true,imports_saved_at:22}};
  assert.deepEqual(premiereStatus(afterCancel,''),premiereStatus({...s,snapshot_summary:imported,last_saved_at:22},''));
 });
 
-test('a skipped tag bin is visible even with no clip issues',()=>{
+test('skipped bins stay out of the summary',()=>{
  const s={paired:true,state:'saved',snapshot_summary:{clips:3,saved_at:15,skipped_bins:[{name:'Work'}]}};
- assert.deepEqual(premiereStatus(s,''),{title:'Premiere',next:'1 tag bin skipped',attention:false,savedAt:15});
+ assert.deepEqual(premiereStatus(s,''),{title:'Premiere · 3 clips synced',next:'',attention:false,savedAt:15});
  s.snapshot_summary.skipped_bins[0].kind='person';
- assert.equal(premiereStatus(s,'').next,'1 search bin skipped');
+ assert.equal(premiereStatus(s,'').next,'');
  assert.equal(premiereStatus({...s,pending:[{}],state:'queued'},'').next,'Waiting for Premiere panel');
 });
 
@@ -100,4 +100,14 @@ test('Update Premiere distinguishes the previous save, preparation, delivery and
  assert.doesNotMatch(updateFeedback({...old,pending:[{status:'queued',operation_kind:'command'}]},null),/Update queued/);
  assert.match(updateFeedback(old,{previous:3,failed:true}),/Couldn’t confirm/);
  assert.match(updateFeedback(saved,{previous:3,failed:true}),/saved the update/);
+});
+
+test('routine exceptions stay in Details, but a drive needing reconnection stays visible',()=>{
+ const skipped_assets=Array.from({length:264},(_,i)=>({reason:i<216?'metadata':i<259?'path':'edited'}));
+ const state={paired:true,state:'saved',snapshot_summary:{clips:671,saved_at:10,skipped_assets},
+  deferred_takes:[{reason:'review'},...Array(12).fill({reason:'source'})]};
+ assert.deepEqual(premiereStatus(state),{title:'Premiere · 671 clips synced',next:'',attention:false,savedAt:10});
+ assert.deepEqual(unchangedClips(state.snapshot_summary).map(([,rows])=>rows.length),[216,43,5]);
+ assert.equal(premiereStatus({...state,journal:{error:'Clips changed during sync'}}).attention,false);
+ assert.equal(premiereStatus({...state,journal:{error:'Reconnect the footage drive.'}}).attention,true);
 });

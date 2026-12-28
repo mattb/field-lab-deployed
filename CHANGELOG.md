@@ -2,6 +2,14 @@
 
 Read the entries after the installed version through the selected target before updating. Version boundaries below were checked against Git commits, remote tag targets and published GitHub release metadata; dates for published releases use America/Los_Angeles. A withdrawn draft is not an install target. Detailed historical documents may describe development evidence rather than recipient-machine acceptance.
 
+## v0.1.0-alpha.27 — 2026-12-28
+
+[Release notes](docs/RELEASE-v0.1.0-alpha.27.md) · [Changes since alpha.26](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.26...v0.1.0-alpha.27)
+
+Reload the Library and update the existing Premiere panel to 0.1.15. Keep the pairing and queued changes. No rescan, ingest destination or CCC changes. Rolling back the software leaves saved project edits intact.
+
+- **Quieter Premiere updates** — The Library and Premiere panel show what synced and when it saved. Open **Details** for clips or bins left unchanged. The Library also keeps individual take retries there. A paused sync still shows what to do next.
+
 ## v0.1.0-alpha.26 — 2026-12-28
 
 [Release notes](docs/RELEASE-v0.1.0-alpha.26.md) · [Changes since alpha.25](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.25...v0.1.0-alpha.26)
