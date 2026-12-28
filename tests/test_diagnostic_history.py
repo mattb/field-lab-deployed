@@ -11,6 +11,20 @@ from ditnotes.diagnostics import Diagnostics, audio_summary
 
 
 class SupportHistory(unittest.TestCase):
+    def test_people_scopes_and_tag_edits_report_timings_without_identifiers(self):
+        d = Diagnostics()
+        for query,category in [('summary=1','summary'),('content_id=PRIVATE','clip'),
+                               ('person_id=PRIVATE','details'),('person_id=PRIVATE&matches=1','matches')]:
+            request = SimpleNamespace(path='/primaries/PRIVATE/api/people/review?'+query, command='GET', response_code=200)
+            d.begin(request)
+            d.end(request)
+            self.assertEqual(d.samples[-1][1], 'people/'+category)
+        request = SimpleNamespace(path='/primaries/PRIVATE/api/tags/manage', command='POST', response_code=200)
+        d.begin(request)
+        d.end(request)
+        self.assertEqual(d.edits[-1]['category'], 'tags/manage')
+        self.assertNotIn('PRIVATE',str((d.samples,d.edits)))
+
     def test_panel_activity_is_optional_bounded_and_private(self):
         from ditnotes.diagnostics import panel_activity
         with TemporaryDirectory() as temp:

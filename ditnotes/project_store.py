@@ -54,7 +54,9 @@ from .unified_people import UnifiedPeopleMixin
 
 from .operator_edits import OperatorEdits
 
-class ProjectStore(OperatorEdits,UnifiedPeopleMixin,FaceStoreMixin):
+from .tag_catalog import TagCatalog, TAG_DATA, SCHEMA as TAG_SCHEMA, tag_data
+
+class ProjectStore(TagCatalog,OperatorEdits,UnifiedPeopleMixin,FaceStoreMixin):
     def __init__(self,db_path,project_id=None):
         from .sqlite_safety import require_safe_sqlite
         require_safe_sqlite()
@@ -126,7 +128,7 @@ class ProjectStore(OperatorEdits,UnifiedPeopleMixin,FaceStoreMixin):
           content_id TEXT NOT NULL,tag_id TEXT NOT NULL,position INTEGER NOT NULL,
           PRIMARY KEY(content_id,tag_id),FOREIGN KEY(tag_id) REFERENCES tag_vocabulary(id));
         CREATE INDEX IF NOT EXISTS asset_tags_by_tag ON asset_tags(tag_id,content_id);
-        ''')
+        ''' + TAG_SCHEMA)
         self._init_faces()
         self._init_unified_people()
         if 'annotation_snapshot' not in {r[1] for r in self.db.execute('PRAGMA table_info(links)')}:
@@ -195,10 +197,20 @@ class ProjectStore(OperatorEdits,UnifiedPeopleMixin,FaceStoreMixin):
             if revision<0 or revision>self.edit_revision:raise ValueError('Invalid indexed edit revision')
             if revision>self.indexed_edit_revision:self.db.execute("UPDATE meta SET value=? WHERE key='indexed_edit_revision'",(str(revision),))
     def _tag_id(self,key):
-        return 'tag_'+uuid.uuid5(uuid.NAMESPACE_URL,self.project_id+'\0'+key).hex
+        # Retain IDs across spelling changes. The original spelling may
+        # later be reused by a different tag in the same project.
+        existing=self.db.execute('SELECT id FROM tag_vocabulary WHERE canonical_key=?',(key,)).fetchone()
+        if existing:return existing[0]
+        seed=self.project_id+'\0'+key
+        while True:
+            candidate='tag_'+uuid.uuid5(uuid.NAMESPACE_URL,seed).hex
+            if not self.db.execute('SELECT 1 FROM tag_vocabulary WHERE id=?',(candidate,)).fetchone():
+                return candidate
+            seed+='\0'
     def tag_vocabulary(self):
         """Project tag history, plus safe operator-note suggestions, without promotion."""
-        vocabulary={r['canonical_key']:{'id':r['id'],'name':r['name']} for r in self.db.execute('SELECT id,canonical_key,name FROM tag_vocabulary')}
+        vocabulary={r['canonical_key']:tag_data(r) for r in self.db.execute(TAG_DATA)}
+        hidden={row[0] for row in self.db.execute('SELECT canonical_key FROM tag_suppression')}
         for row in self.db.execute("SELECT metadata FROM annotations WHERE source='operator' ORDER BY created_at,id"):
             try:values=json.loads(row[0]).get('tags',[])
             except (ValueError,TypeError,AttributeError):continue
@@ -206,11 +218,13 @@ class ProjectStore(OperatorEdits,UnifiedPeopleMixin,FaceStoreMixin):
             for value in values:
                 try:key,name=normalized_tag(value)
                 except ValueError:continue
-                vocabulary.setdefault(key,{'id':self._tag_id(key),'name':name})
+                if key not in hidden and key not in vocabulary:
+                    vocabulary[key]={'id':self._tag_id(key),'name':name}
         return [vocabulary[k] for k in sorted(vocabulary)]
     def asset_tag_assignments(self):
-        return [dict(r) for r in self.db.execute('''SELECT a.content_id,t.id,t.name FROM asset_tags a
-          JOIN tag_vocabulary t ON t.id=a.tag_id ORDER BY a.content_id,a.position,t.id''')]
+        return [dict(tag_data(r),content_id=r['content_id']) for r in self.db.execute(
+            'SELECT tags.*,a.content_id FROM ('+TAG_DATA+') tags JOIN asset_tags a ON tags.id=a.tag_id '
+            'ORDER BY a.content_id,a.position,tags.id')]
     def asset_tags(self,content_id,*,vocabulary=True):
         content_id=_text(content_id,128)
         if not self.db.in_transaction:
@@ -221,10 +235,10 @@ class ProjectStore(OperatorEdits,UnifiedPeopleMixin,FaceStoreMixin):
             finally:self.db.rollback()
         content_id=self.resolve_content(content_id)
         row=self.db.execute('SELECT revision FROM asset_tag_state WHERE content_id=?',(content_id,)).fetchone()
-        tags=[dict(r) for r in self.db.execute('''SELECT t.id,t.name FROM asset_tags a
-          JOIN tag_vocabulary t ON t.id=a.tag_id WHERE a.content_id=? ORDER BY a.position,t.id''',(content_id,))]
-        return {'content_id':content_id,'tags':tags,'vocabulary':self.tag_vocabulary() if vocabulary else [],'revision':row[0] if row else 0}
-    def set_asset_tags(self,content_id,tags,base_revision,*,vocabulary=True,base_content_id=None,base_tags=None):
+        tags=[tag_data(r) for r in self.db.execute(TAG_DATA+
+            ' JOIN asset_tags a ON t.id=a.tag_id WHERE a.content_id=? ORDER BY a.position,t.id',(content_id,))]
+        return {'content_id':content_id,'tags':tags,'tag_revision':self.tag_revision,'vocabulary':self.tag_vocabulary() if vocabulary else [],'revision':row[0] if row else 0}
+    def set_asset_tags(self,content_id,tags,base_revision,*,vocabulary=True,base_content_id=None,base_tags=None,base_tag_revision=None):
         content_id=_text(content_id,128)
         if not isinstance(tags,list) or len(tags)>MAX_ASSET_TAGS:raise ValueError('Provide at most 64 tags')
         if isinstance(base_revision,bool) or not isinstance(base_revision,int) or base_revision<0:
@@ -247,6 +261,11 @@ class ProjectStore(OperatorEdits,UnifiedPeopleMixin,FaceStoreMixin):
                 if len(merged)>MAX_ASSET_TAGS:raise ValueError('Provide at most 64 tags')
                 requested=merged
             elif current['revision']!=base_revision:raise TagConflict(current)
+            if base_tag_revision is not None and base_tag_revision!=current['tag_revision']:
+                # An old picker should never resurrect a removed spelling.
+                hidden={r[0] for r in self.db.execute(
+                    'SELECT canonical_key FROM tag_suppression EXCEPT SELECT canonical_key FROM tag_vocabulary')}
+                if hidden.intersection(requested):raise TagConflict(current)
             wanted_ids=[self._tag_id(key) for key in requested]
             if wanted_ids==[r['id'] for r in current['tags']]:return current
             # Suggestions retain the first project spelling once selected. Their
@@ -260,6 +279,10 @@ class ProjectStore(OperatorEdits,UnifiedPeopleMixin,FaceStoreMixin):
             for position,key in enumerate(requested):
                 row=self.db.execute('SELECT id FROM tag_vocabulary WHERE canonical_key=?',(key,)).fetchone()
                 self.db.execute('INSERT INTO asset_tags(content_id,tag_id,position) VALUES(?,?,?)',(content_id,row[0],position))
+            # If the editor removes a merged tag then adds it back, it is
+            # their own assignment. Undo should leave it in place.
+            self.db.execute('''UPDATE tag_restore SET remove_target=NULL WHERE content_id=?
+              AND remove_target NOT IN (SELECT tag_id FROM asset_tags WHERE content_id=?)''',(content_id,content_id))
             revision=current['revision']+1
             self.db.execute('INSERT INTO asset_tag_state(content_id,revision) VALUES(?,?) ON CONFLICT(content_id) DO UPDATE SET revision=excluded.revision',(content_id,revision))
             self._audit('asset_tags_updated',{'content_id':content_id,'old_tags':current['tags'],

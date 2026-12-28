@@ -11,7 +11,7 @@ import platform
 import shutil
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 
 CLIP_REASONS = ('missing', 'path', 'duplicate', 'owner', 'edited', 'ambiguous', 'offline', 'metadata', 'alias', 'import')
@@ -241,7 +241,7 @@ def prior_session(data):
         {'issue':ISSUES,'component':('metadata','indexer','premiere','http')}) for f in data['failures'][-8:]]
     result['edits'] = [clean(e, ('at','status','milliseconds'), {'issue':ISSUES,
         'category':('people','people/name','people/note','people/combine','people/combine-many','people/detach',
-                    'people/undo','metadata','asset-tags','annotation')}) for e in data['edits'][-8:]]
+                    'people/undo','metadata','asset-tags','tags/manage','annotation')}) for e in data['edits'][-8:]]
     result['premiere'] = clean(data['premiere'], ('at','desired_revision','applied_revision','saved_revision','paired',
                                'imported_assets_count','skipped_bins_count'),
                                {'issue':ISSUES,'last_receipt_issue':ISSUES,'failure_step':('create_bin',)})
@@ -346,6 +346,8 @@ class Diagnostics:
         if category not in ('media','notes','annotations-state','annotation','asset-tags',
                             'catalog','browse','shoot','people','premiere','status','search-vectors','duplicates','metadata'):
             category = 'other'
+        if parts[1:] == ['api','tags','manage']:
+            category = 'tags/manage'
         if category == 'media':
             if url.query == 'osmo=proxy':
                 category = 'media/lrf'
@@ -354,6 +356,14 @@ class Diagnostics:
         with self.lock:
             if category == 'people' and parts[3:4] and parts[3] in ('name','combine','combine-many','detach','note','undo','review'):
                 category += '/' + parts[3]
+                if category == 'people/review':
+                    query = parse_qs(url.query)
+                    if 'content_id' in query:
+                        category = 'people/clip'
+                    elif 'person_id' in query:
+                        category = 'people/matches' if query.get('matches') == ['1'] else 'people/details'
+                    elif query.get('summary') == ['1']:
+                        category = 'people/summary'
             self.active[id(request)] = (request.command, category, time.monotonic())
 
     def response(self, request, value, code):
@@ -422,7 +432,7 @@ class Diagnostics:
             if method == 'POST' or code >= 400 or not code or ms >= 5000:
                 self.events.append(dict(at=int(time.time()), category=category, method=method,
                                         status=code, milliseconds=ms, issue=getattr(request,'support_issue',None)))
-                if method == 'POST' and category.split('/')[0] in ('people','asset-tags','annotation','metadata'):
+                if method == 'POST' and category.split('/')[0] in ('people','asset-tags','tags','annotation','metadata'):
                     self.edits.append(self.events[-1])
                     self.dirty.set()
 

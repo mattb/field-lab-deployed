@@ -125,6 +125,44 @@ def _rewrite(value,primary):
     return result
 
 
+def _shoot_documents(cached):
+    """An unplugged primary can have newer tag edits than its search publication."""
+    from .search_projection import _tag_text
+    catalog, state = cached['catalog'], cached['state']
+    projection = catalog.get('search_projection', {})
+    documents = projection.get('documents', [])
+    if not state.get('edit_revision') or state['edit_revision'] == projection.get('edit_revision'):
+        yield from documents
+        return
+
+    # Only tags are overlaid. They have no embeddings, so speech and image
+    # vectors still correspond to their original document IDs.
+    assignments = {}
+    for tag in state.get('asset_tags', []):
+        assignments.setdefault(tag['content_id'], []).append(tag)
+    fields = {cid:dict(tagIds=[t['id'] for t in tags], tagNames=[t['name'] for t in tags])
+              for cid, tags in assignments.items()}
+    empty = dict(tagIds=[], tagNames=[])
+    represented = set()
+    for doc in documents:
+        content = doc.get('contentId')
+        if doc['kind'] == 'tag':
+            if content in assignments:
+                represented.add(doc['assetId'])
+                yield {**doc, **fields[content], 'text':_tag_text(assignments[content])}
+        else:
+            yield {**doc, **fields.get(content, empty)}
+    for asset in catalog.get('assets', []):
+        aid = asset['id']
+        content = asset.get('content_id') or aid
+        if content in assignments and aid not in represented:
+            yield dict(id=aid+':tags', kind='tag', assetId=aid, contentId=content,
+                       title=asset['name'], path=asset.get('relative_path', asset['name']),
+                       assetKind=asset.get('kind','video'), image=asset.get('poster_url',''),
+                       text=_tag_text(assignments[content]), seconds=0, embed=False,
+                       source='asset_tag', **fields[content])
+
+
 def _shoot_speech(cameras, documents):
     """Project aligned lines onto the camera timeline, preserving every WAV result."""
     from .search_projection import _transcript_passages
@@ -515,8 +553,8 @@ class MultiVolumeLibrary:
                 src.backup(dst)
                 if dst.execute('PRAGMA quick_check').fetchone()[0]!='ok':raise ValueError('Cached metadata database failed integrity check')
         self.checkpoint('database_copied')
-        state={'people':[],'observations':[],'faces':[],'face_observations':[],'annotations':[],'links':[],'asset_tags':[],'tag_vocabulary':[],'edit_revision':0,'indexed_edit_revision':0,'index_error':None}
-        browse={'tags':[],'faces':[],'people':[],'asset_times':{}}
+        state={'people':[],'observations':[],'faces':[],'face_observations':[],'annotations':[],'links':[],'asset_tags':[],'tag_vocabulary':[],'tag_groups':[],'tag_revision':0,'edit_revision':0,'indexed_edit_revision':0,'index_error':None}
+        browse={'tags':[],'tag_groups':[],'tag_revision':0,'faces':[],'people':[],'asset_times':{}}
         people={'people':[],'candidates':[],'history':[],'edit_revision':0}
         if db.exists():
             from .metadata_api import MetadataAPI
@@ -611,7 +649,7 @@ class MultiVolumeLibrary:
             cached=self._snapshot(pid)
             if not cached:continue
             payloads[pid] = cached['vectors']
-            available=self.available(pid);catalog=cached['catalog'];revisions.append((pid,available,catalog.get('catalog_revision') or catalog.get('inventory_revision'),cached['vectors'].get('catalog_revision')))
+            available=self.available(pid);catalog=cached['catalog'];revisions.append((pid,available,catalog.get('catalog_revision') or catalog.get('inventory_revision'),cached['vectors'].get('catalog_revision'),cached['state'].get('edit_revision')))
             for original in catalog.get('assets',[]):
                 if pending is not None:
                     if not available:continue
@@ -623,7 +661,7 @@ class MultiVolumeLibrary:
                     original_relative_path=original.get('relative_path',''),metadata_base='/primaries/'+pid)
                 asset['id']=_ns(pid,asset['original_asset_id']);asset['content_id']=_ns(pid,asset['original_content_id']);assets.append(asset)
             if pending is not None:continue
-            for original in catalog.get('search_projection',{}).get('documents',[]):
+            for original in _shoot_documents(cached):
                 doc=_rewrite(original,pid);doc.update(primary_id=pid,primary_label=profile.get('label',pid),available=available,
                     original_document_id=original.get('id'),original_path=original.get('path',''))
                 doc['path']=pid+'/'+original.get('path','');documents.append(doc)
@@ -694,28 +732,69 @@ class MultiVolumeLibrary:
                          'vectors':vectors,'partial':conflict}
 
     def browse(self):
-        combined={'tags':[],'faces':[],'people':[],'asset_times':{}};tags={}
+        combined={'tags':[],'tag_groups':[],'by_primary':{},'faces':[],'people':[],'asset_times':{}}
+        tags, groups, revisions = {}, {}, []
         for pid,profile in self.registry()['profiles'].items():
             cached=self._snapshot(pid)
             if not cached:continue
             available=self.available(pid)
-            value=_rewrite(cached['browse'],pid)
-            for row in value.get('tags',[]):
-                key=' '.join(row.get('name','').split()).casefold();entry=tags.setdefault(key,{**row,'id':'shoot-tag-'+hashlib.sha256(key.encode()).hexdigest()[:20],'contents':[]})
+            browse = cached['browse']
+            revisions.append((pid, available, browse.get('revision', 0), cached['catalog'].get('catalog_revision')))
+            context = self.contexts.get(pid)
+            if context and available and context.metadata.tag_change != context.metadata.cached_tags:
+                # A full cache refresh may still be copying previews. Read only
+                # the tag tables for the edited primary until it catches up.
+                from .metadata_api import tag_browse
+                known = {a.get('content_id') or a['id'] for a in cached['catalog']['assets']}
+                change = context.metadata.tag_change
+                with context.metadata.store(cached['catalog']) as store:
+                    store.db.execute('BEGIN')
+                    if store.edit_revision != browse.get('revision'):
+                        browse = {**browse, **tag_browse(store, known)}
+                    else:
+                        context.metadata.cached_tags = change
+            value=_rewrite(browse,pid)
+            # A specific volume edits its own vocabulary. Only the content IDs
+            # need to match the shoot's namespaced asset list in that view.
+            local = {'tags':[], 'tag_groups':copy.deepcopy(browse.get('tag_groups', [])),
+                     'tag_revision':browse.get('tag_revision', 0)}
+            combined['by_primary'][pid] = local
+            group_ids = {}
+            for group in local['tag_groups']:
+                key = ' '.join(group['name'].split()).casefold()
+                shared = groups.setdefault(key, {**group, 'id':'shoot-group-' + hashlib.sha256(key.encode()).hexdigest()[:20]})
+                group_ids[group['id']] = shared['id']
+            for row, original in zip(value.get('tags', []), browse.get('tags', [])):
+                local['tags'].append({**original, 'contents':row.get('contents', [])})
+                key = ' '.join(row['name'].split()).casefold()
+                if row.get('group_id') in group_ids:
+                    row['group_id'] = group_ids[row['group_id']]
+                    key = row['group_id'] + '\0' + key
+                entry=tags.setdefault(key,{**row,'id':'shoot-tag-'+hashlib.sha256(key.encode()).hexdigest()[:20],'contents':[]})
                 entry['contents']=sorted(set(entry['contents'])|set(row.get('contents',[])))
             for kind in ['faces','people']:
                 for row in value.get(kind,[]):row.update(primary_id=pid,primary_label=profile.get('label',pid),available=available);combined[kind].append(row)
             combined['asset_times'].update({_ns(pid,key):stamp for key,stamp in cached['browse'].get('asset_times',{}).items()})
-        combined['tags']=list(tags.values());return combined
+        combined['tags']=list(tags.values())
+        combined['tag_groups']=list(groups.values())
+        combined['revision'] = json.dumps(revisions)
+        return combined
 
-    def people(self):
-        result={'people':[],'candidates':[],'history':[],'edit_revision':0,'readonly':True}
+    def people(self,query=None):
+        from .people_api import cached_review,review_query
+        args=review_query(query or {})
+        result={'people':[],'candidates':[],'history':[],'edit_revision':0,'readonly':True,
+                'summary':args['content_id'] is not None or (args['summary'] and args['person_id'] is None)}
         for pid,profile in self.registry()['profiles'].items():
+            if any(key is not None and not key.startswith(pid+'::') for key in (args['person_id'],args['content_id'])):
+                continue
             cached=self._snapshot(pid)
             if not cached:continue
             available=self.available(pid)
-            value=_rewrite(cached['people'],pid)
-            for person,original in zip(value['people'],cached['people']['people']):
+            local={k:v.removeprefix(pid+'::') if isinstance(v,str) else v for k,v in args.items()}
+            snapshot=cached_review(cached['people'],**local)
+            value=_rewrite(snapshot,pid)
+            for person,original in zip(value['people'],snapshot['people']):
                 person.update(primary_id=pid,primary_label=profile.get('label',pid),original_person_id=original['id'],available=available)
             for key in ['people','candidates','history']:result[key].extend(value.get(key,[]))
         return result
@@ -724,14 +803,22 @@ class MultiVolumeLibrary:
         cached=self.cached(primary)
         if not cached:raise FileNotFoundError('No cached metadata for this primary')
         key={'/api/catalog':'catalog','/api/metadata':'state','/api/annotations-state':'state','/api/browse':'browse','/api/people/review':'people','/api/search-vectors':'vectors'}.get(path)
-        if key:return {**copy.deepcopy(cached[key]),'primary_id':primary,'available':self.available(primary),'readonly':not self.available(primary)}
+        if key:
+            value=cached[key]
+            if key=='people':
+                from .people_api import cached_review,review_query
+                value=cached_review(value,**review_query(query or {}))
+            return {**copy.deepcopy(value),'primary_id':primary,'available':self.available(primary),'readonly':not self.available(primary)}
         if path=='/api/asset-tags':
             content=(query or {}).get('content_id',[])
             if len(content)!=1:raise ValueError('One original content_id is required')
             known={str(a.get('content_id',a.get('id'))) for a in cached['catalog'].get('assets',[])}
             if content[0] not in known:raise ValueError('Unknown source clip')
-            state=cached['state'];rows=[{'id':r['id'],'name':r['name']} for r in state.get('asset_tags',[]) if r['content_id']==content[0]]
-            return {'content_id':content[0],'tags':rows,'vocabulary':state.get('tag_vocabulary',[]),'revision':0,'readonly':not self.available(primary)}
+            state=cached['state']
+            rows=[{k:r[k] for k in ('id','name','group_id','group_name') if k in r}
+                  for r in state.get('asset_tags',[]) if r['content_id']==content[0]]
+            return {'content_id':content[0],'tags':rows,'vocabulary':state.get('tag_vocabulary',[]),
+                    'tag_revision':state.get('tag_revision',0),'revision':0,'readonly':not self.available(primary)}
         raise FileNotFoundError('Offline operation unavailable')
 
     def resolve_image(self,url):
@@ -785,6 +872,14 @@ class _PrimaryContext:
         self.chat_init_lock=threading.Lock()
         from .metadata_api import MetadataAPI
         class GuardedMetadata(MetadataAPI):
+            tag_change = cached_tags = 0
+
+            def mutate(api,path,v):
+                result = super().mutate(path,v)
+                if path in ('/api/tags/manage','/api/asset-tags','/api/metadata/copy','/api/metadata/undo-copy'):
+                    api.tag_change = time.monotonic_ns()
+                return result
+
             def store(api,catalog=None):
                 library.require_profile(primary)
                 return super().store(catalog)

@@ -4,6 +4,16 @@ Read the entries after the installed version through the selected target before 
 
 ## Unreleased
 
+## v0.1.0-alpha.24 — 2026-12-28
+
+[Release notes](docs/RELEASE-v0.1.0-alpha.24.md) · [Changes since alpha.23](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.23...v0.1.0-alpha.24)
+
+From alpha.23 or earlier, refresh the Library and update existing Premiere panels to 0.1.13. Keep the current project, pending edits, ingest destination and backup tasks. Read intervening entries for older installs. Verified on disposable libraries and Premiere 25.6.6 projects. The installed panel and first fresh save still need verification on each recipient Mac.
+
+- **Library** — Find untagged footage across a shoot or within a card. Organize tags in groups and correct, merge or delete a tag across clips with Undo. Existing tags start ungrouped. Choose Organize to move several into a new or existing group at once. Tag changes leave media and note text alone.
+- **People** — Opening a clip loads its people first. Details and suggested matches load on demand. Brief interruptions retry automatically. Diagnostics include timings for the separate requests.
+- **Premiere** — Managed tag Search Bins follow Library groups and spelling changes. Update the panel alongside the Library and reopen Premiere before syncing. Verify a fresh save on the recipient Mac. Existing projects gain tag tables and indexes on first use. No media reindex or model download is required for these changes. An older build cannot manage groups. Rolling back the software does not undo tag edits.
+
 - The [backup rotation guide](docs/BACKUP-ROTATION.md#short-requests-for-codex) gives Codex short requests for advance setup, switching disks and finishing an offline switch. It preserves the prepared date boundary across sessions. These are documentation and skill updates only. Offline backups use the prepared CCC task directly until the Desktop shortcut is rebound. No automatic switch, installation or change to existing tasks.
 
 ## v0.1.0-alpha.23 — 2026-12-25

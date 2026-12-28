@@ -207,7 +207,7 @@ class FootageTools:
     def person(self,name):
         self.notify('Resolving person',{'name':name})
         state=self.refresh_identity();needle=name.strip().casefold()
-        return {'people':[{'id':p['id'],'name':p['name'],'name_conflict':p['name_conflict'],'face_ids':[m['evidence_id'] for m in p['members'] if m['modality']=='face'],'voice_ids':[m['evidence_id'] for m in p['members'] if m['modality']=='voice']} for p in self.server.metadata.people_review()['people'] if p.get('name') and needle in p['name'].casefold()],
+        return {'people':[{'id':p['id'],'name':p['name'],'name_conflict':p['name_conflict'],'face_ids':[m['evidence_id'] for m in p['members'] if m['modality']=='face'],'voice_ids':[m['evidence_id'] for m in p['members'] if m['modality']=='voice']} for p in self.server.metadata.people_review(summary=True)['people'] if p.get('name') and needle in p['name'].casefold()],
                 'voices':[{'id':p['id'],'name':p['name']} for p in state['people'] if p.get('name') and needle in p['name'].casefold()],
                 'faces':[{'id':p['id'],'name':p['name'],'name_source':'operator_face_group_label','voice_link':p.get('voice_link')} for p in state['faces'] if p.get('name') and needle in p['name'].casefold()],
                 'interpretation':'A unified Person owns reviewed image and audio evidence. These legacy face and voice IDs are evidence groups attached to that Person, not separate named people. Visible face matches prove sampled visual appearances; audio evidence only proves the person was heard. A name-conflict record has no confirmed name until reviewed.'}

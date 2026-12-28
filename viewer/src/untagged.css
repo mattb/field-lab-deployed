@@ -1,0 +1,5 @@
+.untagged-filter{display:inline-flex;align-items:center;gap:5px;font-size:13px;color:#444;cursor:pointer;white-space:nowrap}
+.untagged-filter input{margin:0;accent-color:#222}
+.untagged-badge{display:inline-block;align-self:flex-start;font-size:12px;font-weight:500;line-height:1.4;padding:2px 6px;background:#f6f1df;color:#51451c;border-radius:3px}
+.asset-image .untagged-badge{position:absolute;top:6px;left:6px}
+@media(max-width:680px){.collection-bar,.static-filters{flex-wrap:wrap}}

@@ -1,5 +1,5 @@
 'use strict';
-const BUILD_ID='native-4d40f7fe2165';
+const BUILD_ID='native-a348beb38e0e';
 // Deterministic native adapter. Source descriptions and transcripts are data.
 const NS='http://ns.adobe.com/premierePrivateProjectMetaData/1.0/';
 // Custom schema fields use their exact registered name; Column.* is for built-ins.
@@ -82,6 +82,178 @@ function nativeAdapter(ppro,xmp,ownershipStore){
  function metaAction(item,doc,values){const fields=[];for(const [key,value]of Object.entries(values)){doc.setProperty(NS,PREFIX+key,String(value));fields.push(PREFIX+key);}return {make:()=>ppro.Metadata.createSetProjectMetadataAction(projectItem(item),doc.serialize(),fields)};}
  async function ensureSchema(){for(const key of FIELDS){try{await ppro.Metadata.addPropertyToProjectMetadataSchema(key,LABELS[key]||key.replace('FieldLab','Field Lab '),ppro.Constants.MetadataType.TEXT);}catch(error){throw Error('Register metadata field '+key+': '+String(error.message||error));}}}
  async function ensureBin(project,parent,name,smartQuery){const items=await parent.getItems();const old=items.filter(i=>i.name===name);if(old.length>1)throw Error('Ambiguous bin: '+name);if(old[0]){const folder=castFolder(old[0]);if(!folder)throw Error('Name is already used by a clip: '+name);return folder;}transact(project,[{make:()=>smartQuery?parent.createSmartBinAction(name,smartQuery):parent.createBinAction(name,false)}],'Field Lab: '+name);const made=(await parent.getItems()).find(i=>i.name===name);if(!made)throw Error('Created bin was not readable: '+name);return castFolder(made);}
+ // Track the ordinary group bins separately from the Search Bins. A tag can
+ // temporarily have no online clips, so only an explicit retirement removes it.
+ async function syncTagBins(project,managed,e,report,checkpoint){
+  const desired=new Map();
+  for(const asset of report.assets)for(const tag of asset.tags||[])desired.set(tag.id,tag);
+  const base=e.base_readback||{},layout=base.tag_layout||{};
+  const tags=new Map((layout.tags||base.bins||[]).map(b=>[b.tag_id,b]));
+  const groups=new Map((layout.groups||[]).map(g=>[g.id,g]));
+  if(!desired.size&&!tags.size&&!groups.size)return;
+  function nativeId(folder){
+   try{return projectItem(folder).getId?.()||undefined;}catch{return undefined;}
+  }
+  // One host lookup per sibling on steady-state saves. Mutations below
+  // invalidate only the affected parent folders for this snapshot.
+  const ids=new Map();
+  async function find(parent,prior){
+   if(!parent)return null;
+   if(prior.native_id){
+    if(!ids.has(parent))ids.set(parent,new Map((await parent.getItems()).map(i=>[nativeId(i),i])));
+    const item=ids.get(parent).get(prior.native_id);
+    return item?castFolder(item):null;
+   }
+   const found=(await parent.getItems()).filter(i=>i.name===prior.name);
+   if(found.length>1)throw Error('Ambiguous tag bin');
+   return found.length===1?castFolder(found[0]):null;
+  }
+  // When a new label collides, keep the editor's item and create our own.
+  async function freeName(parent,label,suffix,other){
+   const names=new Set((await parent.getItems()).map(i=>i.name));
+   if(other)for(const sibling of await other.getItems())names.add(sibling.name);
+   if(!names.has(label))return label;
+   let name=label+' ('+suffix+')',n=2;
+   while(names.has(name))name=label+' ('+suffix+' '+(n++)+')';
+   return name;
+  }
+  async function rename(parent,item,name){
+   if(item.name===name)return;
+   if((await parent.getItems()).some(i=>i.name===name))throw Error('Bin name in use');
+   transact(project,[{make:()=>projectItem(item).createSetNameAction(name)}],'Field Lab: rename '+name);
+   if(item.name!==name)throw Error('Bin name did not update');
+  }
+  async function skip(name){
+   await checkpoint(true);
+   (report.skipped_bins ||= []).push({name});
+  }
+  let root;
+  try{
+   root=layout.root_id?await find(managed,{native_id:layout.root_id}):
+    await ensureBin(project,managed,'Tags');
+  }catch{await checkpoint(true);}
+  report.tag_layout={root_id:root?nativeId(root):layout.root_id,groups:[...groups.values()],tags:[...tags.values()]};
+  // A moved or removed Tags root is an editorial choice.
+  if(!root){
+   if(!layout.root_id)for(const tag of desired.values())(report.skipped_bins ||= []).push({name:tag.name});
+   return;
+  }
+  // Premiere can save just before a receipt is lost. On that operation's
+  // retry use only the IDs actually found in the saved destination. If a
+  // save failed, the last confirmed layout still describes the open file.
+  const replayKey=e.native_project_path+'|'+e.project_id+'|tags';
+  let replay;
+  try{
+   const last=JSON.parse(claims.get(replayKey)||'null');
+   if(last?.operation_id===e.operation_id&&last.root_id===nativeId(root))replay=last;
+  }catch{}
+  const folders=new Map();
+  for(const g of replay?.groups||[]){
+   const found=g.native_id&&await find(root,g);
+   if(found&&found.name===g.name)groups.set(g.id,g);
+  }
+  async function group(id,name){
+   if(!id)return root;
+   if(!name&&folders.has(id))return folders.get(id);
+   const old=groups.get(id);
+   if(!old&&!name)return null;
+   let folder;
+   if(old){
+    folder=folders.get(id)||await find(root,old);
+    if(!folder)return null;
+    // An editor-renamed group remains the parent of future matches.
+    if(name&&folder.name===old.name&&name!==(old.label||old.name)){
+     if(name!==folder.name)await rename(root,folder,await freeName(root,name,'group'));
+     groups.set(id,{...old,name:folder.name,label:name});
+    }
+   }else{
+    folder=await ensureBin(project,root,await freeName(root,name,'group'));
+    ids.delete(root);
+    groups.set(id,{id,name:folder.name,label:name,native_id:nativeId(folder)});
+   }
+   folders.set(id,folder);
+   return folder;
+  }
+  for(const t of replay?.tags||[]){
+   const found=t.native_id&&await find(await group(t.group_id),t);
+   if(found&&found.name===t.name)tags.set(t.tag_id,t);
+  }
+  for(const id of e.removed_tag_ids||[]){
+   const old=tags.get(id);
+   if(!old||desired.has(id))continue;
+   await checkpoint();
+   try{
+    const parent=await group(old.group_id),item=await find(parent,old);
+    // Keep editor exceptions across Delete and Undo.
+    if(!item){
+     if(replay&&!replay.tags.some(t=>t.tag_id===id))tags.delete(id);
+     continue;
+    }
+    if(item.name!==old.name||(await item.getItems()).some(i=>directChild(i,item)))continue;
+    transact(project,[{make:()=>parent.createRemoveItemAction(projectItem(item))}],'Field Lab: remove tag bin');
+    ids.delete(parent);
+    if(await find(parent,old))throw Error('Tag bin remains');
+    tags.delete(id);
+   }catch{await skip(old.name);}
+  }
+  for(const tag of desired.values()){
+   await checkpoint();
+   try{
+    const old=tags.get(tag.id);
+    const source=old&&await group(old.group_id);
+    let item=old&&await find(source,old);
+    // Legacy receipts record a name only. A populated physical bin at
+    // the old location belongs to the editor, even if its name matches.
+    if(item&&!old.native_id&&(await item.getItems()).some(i=>directChild(i,item)))continue;
+    if(old&&(!item||item.name!==old.name)){
+     // Renamed, moved or removed in Premiere. Never create a second copy.
+     if(item)report.bins.push({...old,name:item.name});
+     continue;
+    }
+    const target=await group(tag.group_id,tag.group_name);
+    if(!target)continue;
+    if(item){
+     if(source!==target){
+      const actions=[],moving={name:item.name,native_id:nativeId(item)};
+      if((await target.getItems()).some(i=>i.name===item.name)){
+       moving.name=await freeName(target,tag.name,'tag',source);
+       actions.push({make:()=>projectItem(item).createSetNameAction(moving.name)});
+      }
+      actions.push({make:()=>source.createMoveItemAction(projectItem(item),target)});
+      transact(project,actions,'Field Lab: move tag bin');
+      ids.delete(source);
+      ids.delete(target);
+      item=await find(target,moving);
+      if(!item)throw Error('Tag bin did not move');
+     }
+     if(tag.name!==item.name&&tag.name!==(old.label||old.name))
+      await rename(target,item,await freeName(target,tag.name,'tag'));
+    }else{
+     item=await ensureBin(project,target,await freeName(target,tag.name,'tag'),token(tag.id));
+     ids.delete(target);
+    }
+    const row={tag_id:tag.id,name:item.name,native_id:nativeId(item)};
+    if(item.name!==tag.name)row.label=tag.name;
+    if(tag.group_id)Object.assign(row,{group_id:tag.group_id,group_name:tag.group_name});
+    tags.set(tag.id,row);
+    report.bins.push(row);
+   }catch{await skip(tag.name);}
+  }
+  const inUse=new Set([...tags.values()].map(t=>t.group_id));
+  for(const [id,g] of groups){
+   if(inUse.has(id))continue;
+   await checkpoint();
+   try{
+    const folder=await find(root,g);
+    if(folder&&folder.name===g.name&&!(await folder.getItems()).length)
+     transact(project,[{make:()=>root.createRemoveItemAction(projectItem(folder))}],'Field Lab: remove empty group');
+    groups.delete(id);
+   }catch{await skip(g.name);}
+  }
+  report.tag_layout.tags=[...tags.values()];
+  report.tag_layout.groups=[...groups.values()];
+  try{claims.set(replayKey,JSON.stringify({...report.tag_layout,operation_id:e.operation_id}));}catch{}
+ }
  async function readMarkers(clip,projectId){const owner=await ppro.Markers.getMarkers(clip);const list=owner.getMarkers();const owned={};for(const m of list){const comments=m.getComments();const suffix='[Field Lab '+projectId+':';const start=comments.lastIndexOf(suffix);if(start>=0&&comments.endsWith(']')){const id=comments.slice(start+suffix.length,-1);if(owned[id])throw Error('Duplicate owned marker: '+id);owned[id]={object:m,name:m.getName(),start:m.getStart().seconds,end:m.getStart().seconds+m.getDuration().seconds,comments:comments.slice(0,start).trimEnd()};}}return {owner,owned};}
  function cleanMarker(m){const ai=(m.source||'').startsWith('ai_');const human=m.source==='operator';return {id:m.id,name:(ai?'AI: ':'')+m.name,start:m.start,end:m.end,comments:(ai?'AI visual note\n':human?'Human note\n':'')+(m.comments||''),source:m.source||''};}
  function readMarker(id,m,source=''){return {id,name:m.name,start:m.start,end:m.end,comments:m.comments,source};}
@@ -774,21 +946,7 @@ function nativeAdapter(ppro,xmp,ownershipStore){
   }
  }
  await progress('tags');
- const tags=new Map();
- for(const asset of report.assets)for(const tag of asset.tags||[])tags.set(tag.id,tag);
- // Search results update asynchronously in Premiere. Never poll them for save permission.
- let tagsBin;
- for(const tag of tags.values()){
-  await checkpoint();
-  try{
-   tagsBin ||= await ensureBin(project,managed,'Tags');
-   await ensureBin(project,tagsBin,tag.name,token(tag.id));
-   report.bins.push({tag_id:tag.id,name:tag.name});
-  }catch{
-   await checkpoint(true);
-   (report.skipped_bins ||= []).push({name:tag.name});
-  }
- }
+ await syncTagBins(project,managed,e,report,checkpoint);
  if(e.synced_takes?.length){
   await progress('takes',0,e.synced_takes.length);
   const editor=commandAdapter(ppro,helpers);

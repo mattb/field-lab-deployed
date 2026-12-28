@@ -8,6 +8,10 @@ from copy import deepcopy
 import json
 
 
+def _tag_text(tags):
+    return ', '.join(f"{t['group_name']}: {t['name']}" if t.get('group_name') else t['name'] for t in tags)
+
+
 def _chunks(text,size=85):
     words=text.strip().split()
     return [' '.join(words[i:i+size]) for i in range(0,len(words),size)]
@@ -67,7 +71,7 @@ def project_documents(catalog,store):
     names.update({p['id']:p['name'] for p in unified})
     face_entities={f['id']:f for f in store.faces() if not f['merged_into']}
     tags_by_content={}
-    for tag in store.asset_tag_assignments():tags_by_content.setdefault(tag['content_id'],[]).append({'id':tag['id'],'name':tag['name']})
+    for tag in store.asset_tag_assignments():tags_by_content.setdefault(tag['content_id'],[]).append(tag)
     docs=[]
     for asset in catalog.get('assets',[]):
         asset_id=str(asset['id']);content=asset.get('content_id') or asset_id
@@ -97,7 +101,7 @@ def project_documents(catalog,store):
         if tags:
             # Labels may come from an operator or an explicitly reviewed AI plan.
             # Their origin remains in the durable edit audit, not inferred here.
-            docs.append(dict(base(all_people=True),id=asset_id+':tags',kind='tag',text=', '.join(t['name'] for t in tags),seconds=0,image=poster,embed=False,source='asset_tag'))
+            docs.append(dict(base(all_people=True),id=asset_id+':tags',kind='tag',text=_tag_text(tags),seconds=0,image=poster,embed=False,source='asset_tag'))
         highlights=sorted(asset.get('highlights',[]),key=lambda h:float(h.get('seconds',h.get('start',0))))
         for i,h in enumerate(highlights):
             note=h.get('note',h.get('text','')).strip();start=float(h.get('seconds',h.get('start',0)))

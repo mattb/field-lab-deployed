@@ -5,6 +5,16 @@ from urllib.parse import urlsplit
 from .project_store import ProjectStore,TagConflict
 from .search_projection import project_documents
 
+def tag_browse(store,known):
+    result={}
+    result.update(tag_groups=store.tag_groups(),tag_revision=store.tag_revision)
+    times={r['id']:r['created_at'] for r in store.db.execute('SELECT id,created_at FROM tag_vocabulary')}
+    assigned={}
+    for row in store.asset_tag_assignments():
+     if row['content_id'] in known:assigned.setdefault(row['id'],set()).add(row['content_id'])
+    result['tags']=[dict(t,created_at=times.get(t['id'],0),contents=sorted(assigned.get(t['id'],set()))) for t in store.tag_vocabulary()]
+    return result
+
 class MetadataAPI:
  def __init__(self,server):
   self.people_migration_lock=threading.Lock();self.people_migration_ready=False
@@ -131,6 +141,23 @@ class MetadataAPI:
  def asset_tags(self,content_id):
   self._known_asset(content_id)
   with self.store() as store:return store.asset_tags(content_id)
+ def _people_snapshot(self,store):
+  from .people_api import directory,needs_enrollment
+  # A normal read must remain available while indexing holds the writer.
+  # Only legacy projects or freshly arrived evidence need enrollment.
+  while True:
+   store.db.execute('BEGIN')
+   key=(store.project_id,store.edit_revision)
+   cached=getattr(self,'_people_directory',None)
+   if cached and cached[0]==key:
+    return cached
+   if not needs_enrollment(store):
+    registry=directory(store)
+    self._people_directory=(key,registry)
+    return key,registry
+   store.db.rollback()
+   store.ensure_unified_people()
+   self.changed.set()
  def browse(self):
   self.ensure_people_ready()
   """Cached navigation projection, with no embeddings or voice windows."""
@@ -139,12 +166,10 @@ class MetadataAPI:
   routes={(a.get('content_id') or a['id']):voice_routes(a) for a in assets}
   known=routes.keys()
   signature=tuple((a['id'],a.get('content_id'),a.get('relative_path')) for a in assets)
-  if not (self.server.project/'_DIT_NOTES/project.sqlite3').is_file():return {'tags':[],'faces':[],'asset_times':{}}
+  if not (self.server.project/'_DIT_NOTES/project.sqlite3').is_file():return {'tags':[],'tag_groups':[],'tag_revision':0,'faces':[],'asset_times':{}}
   with self.store(catalog) as store:
-   store.ensure_unified_people()
-   store.db.execute('BEGIN')
+   (_,revision),(subjects,_,_)=self._people_snapshot(store)
    try:
-    revision=store.edit_revision
     cached=getattr(self,'_browse_cache',None)
     if cached and cached[0]==(signature,revision,routes):return cached[1]
     if getattr(self,'_browse_time_signature',None)!=signature:
@@ -154,11 +179,7 @@ class MetadataAPI:
       except (KeyError,OSError):pass
      self._browse_time_signature=signature
     result={'tags':[],'faces':[],'asset_times':self._browse_times,'revision':revision}
-    times={r['id']:r['created_at'] for r in store.db.execute('SELECT id,created_at FROM tag_vocabulary')}
-    assigned={}
-    for row in store.asset_tag_assignments():
-     if row['content_id'] in known:assigned.setdefault(row['id'],set()).add(row['content_id'])
-    result['tags']=[dict(t,created_at=times.get(t['id'],0),contents=sorted(assigned.get(t['id'],set()))) for t in store.tag_vocabulary()]
+    result.update(tag_browse(store,known))
     faces={r['id']:dict(r) for r in store.db.execute('SELECT id,name,merged_into,created_at FROM faces')}
     canonical={}
     for face in faces:
@@ -175,7 +196,7 @@ class MetadataAPI:
      if face['merged_into']:continue
      group=observed.get(face['id'],{'contents':set(),'sample':None})
      result['faces'].append(dict(id=face['id'],name=face['name'],created_at=face['created_at'],contents=sorted(group['contents']),sample=group['sample']))
-    subjects=store.unified_people(ensure=False);face_subject={m['evidence_id']:p['id'] for p in subjects for m in p['members'] if m['modality']=='face'};voice_subject={m['evidence_id']:p['id'] for p in subjects for m in p['members'] if m['modality']=='voice'}
+    face_subject={m['evidence_id']:p['id'] for p in subjects for m in p['members'] if m['modality']=='face'};voice_subject={m['evidence_id']:p['id'] for p in subjects for m in p['members'] if m['modality']=='voice'}
     present={p['id']:{'visible':set(),'heard':set(),'sample':None} for p in subjects}
     for f in result['faces']:
      pid=face_subject.get(f['id'])
@@ -191,27 +212,28 @@ class MetadataAPI:
     self._browse_cache=((signature,revision,routes),result)
     return result
    finally:store.db.rollback()
- def people_review(self):
-  self.ensure_people_ready()
+ def people_review(self,content_id=None,person_id=None,summary=False,matches=False):
   from .people_api import review_people
+  from .transcript_health import voice_routes
+  self.ensure_people_ready()
   catalog=self._inventory()
   with self.store(catalog) as store:
-   store.ensure_unified_people()
-   from .transcript_health import voice_routes
-   revision=store.edit_revision;signature=(revision,tuple((a['id'],a.get('content_id'),voice_routes(a)) for a in catalog.get('assets',[])))
+   key,registry=self._people_snapshot(store)
+   if content_id is not None or person_id is not None:
+    return review_people(store,catalog,content_id=content_id,person_id=person_id,summary=summary,matches=matches,registry=registry)
+   signature=(key,summary,tuple((a['id'],a.get('content_id'),voice_routes(a)) for a in catalog.get('assets',[])))
    cached=getattr(self,'_people_review_cache',None)
    if cached and cached[0]==signature:return cached[1]
-   with store._transaction():result=review_people(store,catalog)
+   result=review_people(store,catalog,summary=summary,registry=registry)
    self._people_review_cache=(signature,result)
-   self.changed.set()
    return result
  def state(self):
   if not (self.server.project/'_DIT_NOTES/project.sqlite3').is_file() and not self._inventory().get('assets'):
-   return {'people':[],'observations':[],'faces':[],'face_observations':[],'annotations':[],'links':[],'asset_tags':[],'tag_vocabulary':[],'edit_revision':0,'indexed_edit_revision':0,'index_error':None}
+   return {'people':[],'observations':[],'faces':[],'face_observations':[],'annotations':[],'links':[],'asset_tags':[],'tag_vocabulary':[],'tag_groups':[],'tag_revision':0,'edit_revision':0,'indexed_edit_revision':0,'index_error':None}
   with self.store() as store:
    # A controller publication may resolve our revision gap after a retry failed.
    if store.edit_revision<=store.indexed_edit_revision:self.error=None
-   return {'people':store.people(),'observations':[{k:v for k,v in o.items() if k!='embedding'} for o in store.observations()],'faces':store.faces(),'face_observations':[{k:v for k,v in o.items() if k!='embedding'} for o in store.face_observations()],'annotations':store.annotations(),'links':store.links(status='suggested'),'asset_tags':store.asset_tag_assignments(),'tag_vocabulary':store.tag_vocabulary(),'edit_revision':store.edit_revision,'indexed_edit_revision':store.indexed_edit_revision,'index_error':self.error}
+   return {'people':store.people(),'observations':[{k:v for k,v in o.items() if k!='embedding'} for o in store.observations()],'faces':store.faces(),'face_observations':[{k:v for k,v in o.items() if k!='embedding'} for o in store.face_observations()],'annotations':store.annotations(),'links':store.links(status='suggested'),'asset_tags':store.asset_tag_assignments(),'tag_vocabulary':store.tag_vocabulary(),'tag_groups':store.tag_groups(),'tag_revision':store.tag_revision,'edit_revision':store.edit_revision,'indexed_edit_revision':store.indexed_edit_revision,'index_error':self.error}
  def face_review(self):
   import numpy as np
   from .features import features
@@ -232,6 +254,13 @@ class MetadataAPI:
   av=[r for r in proposals(state) if (r['face_id'],r['person_id']) not in rejected]
   return {**state,'similar_faces':suggestions,'matching_feedback':feedback,'voice_candidates':av,'features':features()}
  def mutate(self,path,v):
+  if path=='/api/tags/manage':
+   with self.store() as store:
+    if 'request_id' in v:
+     result=store.apply_once(path,v,lambda:store.manage_tags(v))
+    else:result=store.manage_tags(v)
+   self.changed.set()
+   return result
   if path in ('/api/annotation','/api/annotation/update','/api/metadata/copy','/api/metadata/undo-copy'):
    return self._edit_clips(path,v)
   if path in ('/api/people/combine-many','/api/people/name','/api/people/note','/api/people/combine','/api/people/detach','/api/people/undo','/api/people/reject'):
@@ -239,7 +268,8 @@ class MetadataAPI:
    with self.store() as s:
     s.ensure_unified_people()
     with s._transaction():
-     if type(v.get('base_revision')) is not int or v['base_revision']!=s.edit_revision:raise TagConflict({'revision':s.edit_revision,'entity':'people'})
+     from .people_api import current_person_edit
+     if not current_person_edit(s,path,v):raise TagConflict({'revision':s.edit_revision,'entity':'people'})
      if path=='/api/people/name':result=s.rename_unified_person(v['person_id'],v.get('name') or None)
      elif path=='/api/people/note':result=s.note_unified_person(v['person_id'],v.get('text',''))
      elif path=='/api/people/combine-many':result=s.combine_people(v['person_ids'],v['name'])
@@ -250,7 +280,7 @@ class MetadataAPI:
    self.changed.set();return result
   if path=='/api/asset-tags':self._known_asset(v.get('content_id'))
   with self.store() as s:
-   if path=='/api/asset-tags':result=s.set_asset_tags(v['content_id'],v.get('tags'),v.get('base_revision'),base_content_id=v.get('base_content_id'),base_tags=v.get('base_tags'))
+   if path=='/api/asset-tags':result=s.set_asset_tags(v['content_id'],v.get('tags'),v.get('base_revision'),base_content_id=v.get('base_content_id'),base_tags=v.get('base_tags'),base_tag_revision=v.get('base_tag_revision'))
    elif path=='/api/name':s.name_person(v['person_id'],v.get('name') or None);result={'saved':True}
    elif path=='/api/face/name':s.name_face(v['face_id'],v.get('name') or None);result={'saved':True}
    elif path=='/api/face/link':s.link_face_voice(v['face_id'],v['person_id'],v.get('reason') or 'Operator verified face and voice');result={'saved':True}
@@ -290,7 +320,7 @@ class MetadataAPI:
     # Revision gap is durable; retry periodically without dropping edits.
     if self.stop.wait(5):break
 
-ACTIONS={'/api/synced-audio','/api/people/combine-many','/api/metadata/copy','/api/metadata/undo-copy','/api/people/note','/api/people/reject','/api/people/name','/api/people/combine','/api/people/detach','/api/people/undo','/api/asset-tags','/api/face/reject-voice','/api/face/review','/api/people/merge','/api/face/merge','/api/people/split','/api/face/split','/api/name','/api/face/name','/api/face/link','/api/face/unlink','/api/annotation','/api/annotation/update','/api/annotation/remove-inherited','/api/link/accept','/api/link/reject'}
+ACTIONS={'/api/tags/manage','/api/synced-audio','/api/people/combine-many','/api/metadata/copy','/api/metadata/undo-copy','/api/people/note','/api/people/reject','/api/people/name','/api/people/combine','/api/people/detach','/api/people/undo','/api/asset-tags','/api/face/reject-voice','/api/face/review','/api/people/merge','/api/face/merge','/api/people/split','/api/face/split','/api/name','/api/face/name','/api/face/link','/api/face/unlink','/api/annotation','/api/annotation/update','/api/annotation/remove-inherited','/api/link/accept','/api/link/reject'}
 def handle_post(handler):
  path=urlsplit(handler.path).path
  if path not in ACTIONS:return False

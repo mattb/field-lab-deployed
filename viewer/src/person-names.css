@@ -1,6 +1,6 @@
-.person-name-picker { flex: 1 1 14rem; min-width: 0; max-width: 28rem; }
+.person-name-picker { position: relative; flex: 1 1 14rem; min-width: 0; max-width: 28rem; }
 .person-name-picker input { width: 100%; }
-.person-name-options { max-height: 15rem; overflow-y: auto; border: 1px solid #bbb; }
+.person-name-options { position: absolute; left: 0; right: 0; top: 100%; z-index: 4; background: white; max-height: 15rem; overflow-y: auto; border: 1px solid #bbb; }
 .person-name-options .person-candidate { border: none; border-bottom: 1px solid #eee; cursor: pointer; }
 .person-name-options .person-candidate[aria-selected=true],
 .person-name-options .person-candidate:hover { background: #eef4fb; }

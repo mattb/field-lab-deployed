@@ -24,3 +24,16 @@ The automated deployment suite must exercise: interrupted staging, partial/tampe
 If installation fails before activation, the previous release must remain current. If the Mac loses power around activation, inspect the current/previous pointers and readiness before restarting. Do not guess a release path, delete lock files to bypass a live update, discard a queue or overwrite a metadata database.
 
 Test overlapping background indexing in a disposable project: while an ingest is running, save an operator note that requests an index refresh. The status endpoint must remain reachable. A brief project-lock collision should show "Waiting for project" and recover automatically; a longer collision must leave the job pending for another attempt. If analysis was already sealed before publication became busy, the retry must reuse it. Stop during a wait and restart; the queued work must resume without deleting a lock file or resetting the project. The automated Controller tests exercise these paths with real file locks and an HTTP status server; repeat the ordinary concurrent-edit case on the recipient laptop before field use.
+
+## Library regression checks for developers
+
+Use a development checkout with the application Python environment, FFmpeg, Node, Playwright and Chrome. These checks generate temporary data or intercept requests. They do not need a shoot drive or production credentials. Build the viewer after changing it so Chrome tests the same version as the server.
+
+```sh
+(cd viewer && npm test && npm run build && node tests/tag-navigation.cjs dist && node tests/untagged.cjs dist)
+python development/people_stress.py
+python development/library_stress.py
+node --test premiere-plugin/tests/*.test.cjs
+```
+
+The People test uses 5,000 clips and simulated face and voice observations. Check the time to the **correct person** while changing clips, recovery after a server restart and the saved name in the database. The Library test covers navigation, drafts, lost save responses and duplicate cleanup. Neither measures model inference. For native tag changes, repeat the [Premiere 25.6.6 trial](PREMIERE-NATIVE-VALIDATION.md#library-groups-and-tag-edits-in-premiere-2566) on disposable projects.

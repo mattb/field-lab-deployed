@@ -105,13 +105,14 @@ def _baseline(row):
         return None
     readback = json.loads(row['receipt']).get('readback')
     # The native manifest owns conflict detection. For large libraries only
-    # pass the GUID and identities needed to detect a replaced/missing source.
+    # retain source and bin identities so later edits target the same items.
     if readback and len(row['receipt']) > 256 * 1024:
         # A skipped master is not evidence of identity, but neither is it
         # a new import. Preserve this distinction after compacting a large save.
-        return {key: readback[key] for key in ('native_project_guid', 'skipped_assets', 'skipped_aliases', 'imported_assets', 'absent_assets', 'skipped_bins')
-                if key in readback} | {'assets': [dict(asset_id=a['asset_id'], path=a['path'])
-                                                 for a in readback['assets']]}
+        keys = ('native_project_guid', 'skipped_assets', 'skipped_aliases', 'imported_assets',
+                'absent_assets', 'skipped_bins', 'bins', 'tag_layout')
+        return {key: readback[key] for key in keys if key in readback} | {
+            'assets': [dict(asset_id=a['asset_id'], path=a['path']) for a in readback['assets']]}
     return readback
 
 
@@ -184,6 +185,9 @@ def _summary(assets, revision, saved_at, readback, offline=()):
     result = {'clips': len(assets) - len(skipped),
               'tag_bins': len({t['id'] for a in assets if a['asset_id'] not in skipped for t in a['tags'] if t['name'] not in skipped_bins}),
               'saved_at': saved_at, 'revision': revision}
+    # The editor may have removed or moved a bin since the last save.
+    if 'tag_layout' in readback and isinstance(readback.get('bins'), list):
+        result['tag_bins'] = len(readback['bins'])
     for key in ('skipped_assets', 'skipped_aliases'):
         if readback.get(key):
             sources = assets if key == 'skipped_assets' else [
@@ -417,7 +421,9 @@ def build_snapshot(project, catalog, store):
         raise ValueError('Invalid asset count')
     tags = {}
     for tag in store.asset_tag_assignments():
-        tags.setdefault(tag['content_id'], []).append({'id': tag['id'], 'name': tag['name']})
+        tags.setdefault(tag['content_id'], []).append({
+            key: tag[key] for key in ('id', 'name', 'group_id', 'group_name') if key in tag
+        })
     all_people = store.people()
     people = {p['id']: p for p in all_people if not p['merged_into']}
     faces = {p['id']: p for p in store.faces() if not p['merged_into']}
@@ -538,6 +544,11 @@ def build_snapshot(project, catalog, store):
                 target.setdefault('native_aliases', []).append(linked)
     snapshot = {'project_id': store.project_id, 'project_root': str(project),
                 'projection_version': PREMIERE_PROJECTION_VERSION, 'assets': sorted(assets, key=lambda a: a['asset_id'])}
+    # An offline clip can hide its tags temporarily. Only explicit removals
+    # from the catalog retire a tag in Premiere.
+    removed_tags = store.removed_tag_ids()
+    if removed_tags:
+        snapshot['removed_tag_ids'] = removed_tags
     if offline:
         snapshot['offline_assets'] = offline
     takes = _synced_takes(source_assets, assets)
@@ -962,10 +973,14 @@ class PremiereBridge:
         # A queued command or later snapshot can predate an earlier save. Use
         # the newly confirmed project identity at delivery, keeping the desired
         # content immutable. Legacy retries can also have a sparse command base.
+        # Older versions compacted away the bins of large projects. Recover
+        # them from the full receipt before replaying a pre-upgrade snapshot.
+        base = request.get('base_readback') or {}
+        legacy_base = 'native_project_guid' in base and 'bins' not in base and 'tag_layout' not in base
         previous = store.db.execute("""SELECT revision, CASE WHEN ? OR updated_at>=? THEN receipt END AS receipt
             FROM premiere_bridge_operations WHERE revision<? AND status='saved'
             AND operation_kind='snapshot' ORDER BY revision DESC LIMIT 1""",
-            (bool(retry), row['created_at'], row['revision'])).fetchone()
+            (bool(retry) or legacy_base, row['created_at'], row['revision'])).fetchone()
         if (previous and previous['receipt']) or store.db.execute(
                 "SELECT 1 FROM premiere_bridge_operations WHERE status='unchanged' AND updated_at>=?",
                 (row['created_at'],)).fetchone():
@@ -1223,7 +1238,7 @@ class PremiereBridge:
         config = PremiereBridge._config(store)
         rows = store.db.execute("""SELECT revision,operation_id,status,
             CASE WHEN status='saved' AND length(receipt)>262144
-            THEN json_remove(receipt,'$.readback.assets','$.readback.bins','$.readback.synced_takes') ELSE receipt END AS receipt,
+            THEN json_remove(receipt,'$.readback.assets','$.readback.bins','$.readback.tag_layout','$.readback.synced_takes') ELSE receipt END AS receipt,
             operation_kind,updated_at
             FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled','unchanged') OR revision IN
             (SELECT max(revision) FROM premiere_bridge_operations GROUP BY status) OR revision =

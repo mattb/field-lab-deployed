@@ -8,7 +8,44 @@ export function folderTree(assets,times={}){
  function finish(node){return {...node,count:node.contents.size,contents:[...node.contents],children:[...node.children.values()].map(finish)};}
  return finish(root);
 }
-export function matchesBrowse(asset,selection,data){
+// Count visible clips once even if several tags in one group describe the same clip.
+// In a shoot, the per-volume view uses the IDs the selected volume can edit.
+export function withTagGroups(raw,assets,volumeId=''){
+ const data={tags:[],asset_times:{},...raw,...raw?.by_primary?.[volumeId]};
+ const counts=new Map(),tagged=new Set();
+ for(const a of assets){const id=a.content_id||a.id;counts.set(id,(counts.get(id)||0)+1);}
+ const groups=new Map();
+ function add(group){
+  groups.set(group.id,{...group,contents:new Set(),created_at:group.created_at||0,count:0});
+ }
+ add({id:'',name:'Ungrouped'});
+ for(const group of data.tag_groups||[])add(group);
+ for(const tag of data.tags){
+  const group=groups.get(tag.group_id)||groups.get('');
+  group.created_at=Math.max(group.created_at,tag.created_at||0);
+  for(const id of tag.contents){
+   tagged.add(id);
+   if(group.contents.has(id))continue;
+   group.contents.add(id);
+   group.count+=counts.get(id)||0;
+  }
+ }
+ for(const group of groups.values())group.contents=[...group.contents];
+ const untaggedCount=raw?assets.filter(a=>!tagged.has(a.content_id||a.id)).length:0;
+ return {...data,tagged,untaggedCount,tagsReady:!!raw,ungrouped:groups.get(''),
+  tag_groups:[...groups.values()].filter(group=>group.id)};
+}
+export function isUntagged(asset,data){
+ return data.tagsReady&&!data.tagged.has(asset.content_id||asset.id);
+}
+export function matchesBrowse(asset,selection,data,untaggedOnly=false){
+ if(selection?.type==='untagged')return isUntagged(asset,data);
+ if(untaggedOnly&&!isUntagged(asset,data))return false;
+ if(selection?.type==='tags'&&!selection.id)return data.tagged.has(asset.content_id||asset.id);
+ if(selection?.type==='tag-groups'){
+  const group=selection.id?data.tag_groups.find(g=>g.id===selection.id):data.ungrouped;
+  return !!group?.contents.includes(asset.content_id||asset.id);
+ }
  if(!selection||selection.type==='files')return !selection?.id||asset.relative_path.startsWith(selection.id+'/');
  const entries=selection.type==='tags'?data.tags:selection.type==='people'?data.people:data.faces;
  return !!entries?.find(entry=>entry.id===selection.id)?.contents.includes(asset.content_id||asset.id);

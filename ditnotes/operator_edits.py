@@ -27,6 +27,7 @@ class OperatorEdits:
             provisional = self.db.execute('SELECT revision FROM asset_tag_state WHERE content_id=?', (asset_id,)).fetchone()
             if provisional:
                 offset = self.db.execute('SELECT COALESCE(MAX(position)+1,0) FROM asset_tags WHERE content_id=?', (sha,)).fetchone()[0]
+                self._bind_tag_restore(asset_id,sha,offset)
                 self.db.execute('''INSERT OR IGNORE INTO asset_tags
                     SELECT ?,tag_id,position+? FROM asset_tags WHERE content_id=?''', (sha, offset, asset_id))
                 self.db.execute('DELETE FROM asset_tags WHERE content_id=?', (asset_id,))

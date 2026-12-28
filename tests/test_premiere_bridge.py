@@ -39,6 +39,81 @@ class BridgeTests(unittest.TestCase):
     def receipt(self, op, status='saved', **kwargs):
         return {key: op[key] for key in ('protocol', 'project_id', 'operation_id', 'desired_hash', 'native_project_path')} | {'status': status, 'readback': {'assets': [{'asset_id': 'asset-1', 'path': str(self.project.resolve() / 'clip.mp4')}]}} | kwargs
 
+    def test_tag_changes_project_without_media_reindex(self):
+        def saved_tags():
+            op = self.bridge.queue_snapshot()
+            self.bridge.acknowledge(self.receipt(op))
+            return {tag['name']: tag for tag in op['assets'][0]['tags']}, op.get('removed_tag_ids', [])
+
+        tags, removed = saved_tags()
+        self.assertEqual(removed, [])
+        self.assertEqual(set(tags['Interview']), {'id', 'name'})
+        source = tags['Wildlife']['id']
+        with ProjectStore(self.notes / 'project.sqlite3', project_id='synthetic') as store:
+            def edit(action, **options):
+                return store.manage_tags(dict(action=action, base_revision=store.tag_revision, **options))
+
+            edit('create_group', name='Subjects')
+            group = store.tag_groups()[0]['id']
+            edit('move', tag_id=source, group_id=group)
+            self.assertEqual(saved_tags()[0]['Wildlife'],
+                             dict(id=source, name='Wildlife', group_id=group, group_name='Subjects'))
+            edit('rename_group', group_id=group, name='Topics')
+            self.assertEqual(saved_tags()[0]['Wildlife']['group_name'], 'Topics')
+            edit('rename', tag_id=source, name='Fish')
+            previous, _ = saved_tags()
+            self.assertEqual(previous['Fish']['id'], source)
+            self.assertNotIn('Wildlife', previous)
+            deleted = edit('delete', tag_id=source)
+            remaining = {'Interview': tags['Interview']}
+            self.assertEqual(saved_tags(), (remaining, [source]))
+            edit('undo', event_id=deleted['event_id'])
+            self.assertEqual(saved_tags(), (previous, []))
+            edit('delete_group', group_id=group)
+            self.assertEqual(saved_tags()[0]['Fish'], dict(id=source, name='Fish'))
+            edit('merge', tag_id=source, target_id=tags['Interview']['id'])
+            self.assertEqual(saved_tags(), (remaining, [source]))
+
+    def test_queued_tag_update_retains_bin_identity_after_large_save(self):
+        first = self.bridge.queue_snapshot()
+        tag = first['assets'][0]['tags'][0]
+        with ProjectStore(self.notes / 'project.sqlite3', project_id='synthetic') as store:
+            store.manage_tags(dict(action='rename', tag_id=tag['id'], name='Fish',
+                                   base_revision=store.tag_revision))
+        second = self.bridge.queue_snapshot()
+        receipt = self.receipt(first)
+        bins = [dict(tag_id=tag['id'], name=tag['name'], native_id='bin')]
+        layout = dict(root_id='root', groups=[], tags=bins)
+        receipt['readback'].update(native_project_guid='native', bins=bins, tag_layout=layout)
+        receipt['readback']['assets'][0]['detail'] = 'x' * (257 * 1024)
+        self.bridge.acknowledge(receipt)
+        self.assertEqual(self.bridge.status()['snapshot_summary']['tag_bins'], 1)
+        delivered = json.loads((self.bridge.exchange / 'request.json').read_text())
+        self.assertEqual(delivered['operation_id'], second['operation_id'])
+        base = delivered['base_readback']
+        self.assertNotIn('detail', base['assets'][0])
+        self.assertEqual(base['bins'], bins)
+        self.assertEqual(base['tag_layout'], layout)
+
+    def test_upgrade_recovers_legacy_bins_omitted_from_queued_snapshot(self):
+        first = self.bridge.queue_snapshot()
+        tag = first['assets'][0]['tags'][0]
+        bins = [dict(tag_id=tag['id'], name=tag['name'])]
+        receipt = self.receipt(first)
+        receipt['readback'].update(native_project_guid='native', bins=bins)
+        receipt['readback']['assets'][0]['detail'] = 'x' * (257 * 1024)
+        self.bridge.acknowledge(receipt)
+        with self.bridge._store() as store:
+            store.add_annotation('sha', 'A note while Premiere was closed')
+        second = self.bridge.queue_snapshot()
+        with self.bridge._store() as store, store._transaction():
+            store.db.execute("""UPDATE premiere_bridge_operations
+                SET payload=json_remove(payload,'$.base_readback.bins') WHERE revision=?""",
+                (second['revision'],))
+        delivered = self.bridge.next_operation(self.pair['token'], self.pair['native_project_path'])
+        self.assertEqual(delivered['base_readback']['bins'], bins)
+        self.assertEqual(delivered['desired_hash'], second['desired_hash'])
+
     def test_new_metadata_while_take_is_pending_does_not_schedule_that_take_twice(self):
         (self.project/'TX01.wav').write_bytes(b'mic')
         self.cat['assets'][0].update(synced_audio=[dict(asset_id='mic',start=0,end=10,offset_seconds=0)],

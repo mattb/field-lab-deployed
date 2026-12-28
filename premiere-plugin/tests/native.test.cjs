@@ -1,6 +1,6 @@
 const {test}=require('node:test');const assert=require('node:assert/strict');const {nativeAdapter,validate,token}=require('../native.js');
 class XMPMeta{constructor(packet){this.data=packet?JSON.parse(packet):{};}getProperty(ns,key){return key in this.data?{value:this.data[key]}:null;}setProperty(ns,key,value){this.data[key]=value;}serialize(){return JSON.stringify(this.data);}}
-function fixture(){let current,locked=false;const all=[],transcriptImports=[];class Folder{constructor(name){this.name=name;this.items=[];this.metadata='';all.push(this);}async getItems(){return this.query?all.filter(i=>i instanceof Clip&&Object.values(JSON.parse(i.metadata||'{}')).some(v=>String(v).includes(this.query))):this.items;}createBinAction(name){assert.ok(locked,'Requires locked access');return ()=>this.items.push(new Folder(name));}createSmartBinAction(name,query){assert.ok(locked,'Requires locked access');return ()=>{const f=new Folder(name);f.query=query;this.items.push(f);};}createMoveItemAction(i,target){assert.ok(locked,'Requires locked access');return ()=>{for(const f of all)if(f instanceof Folder&&f.items.includes(i))f.items.splice(f.items.indexOf(i),1);target.items.push(i);};}createRemoveItemAction(i){return ()=>this.items.splice(this.items.indexOf(i),1);}}
+function fixture(){let current,locked=false;const all=[],transcriptImports=[];class Folder{constructor(name){this.name=name;this.items=[];this.metadata='';all.push(this);}getId(){return 'folder-'+all.indexOf(this);}async getItems(){return this.query?all.filter(i=>i instanceof Clip&&Object.values(JSON.parse(i.metadata||'{}')).some(v=>String(v).includes(this.query))):this.items;}createBinAction(name){assert.ok(locked,'Requires locked access');return ()=>this.items.push(new Folder(name));}createSmartBinAction(name,query){assert.ok(locked,'Requires locked access');return ()=>{const f=new Folder(name);f.query=query;this.items.push(f);};}createMoveItemAction(i,target){assert.ok(locked,'Requires locked access');return ()=>{for(const f of all)if(f instanceof Folder&&f.items.includes(i))f.items.splice(f.items.indexOf(i),1);target.items.push(i);};}createRemoveItemAction(i){return ()=>this.items.splice(this.items.indexOf(i),1);}}
  class Clip{constructor(path){this.path=path;this.name=path.split('/').at(-1);this.metadata='';this.markers=[];this.transcript='';all.push(this);}async getMediaFilePath(){return this.path;}async isSequence(){return !!this.sequence;}async getSequence(){return this.sequence;}async getInPoint(){return {seconds:0};}async getOutPoint(){return {seconds:8};}}
  class Marker{constructor(name,start,duration,comments){Object.assign(this,{name,start,duration,comments});}getComments(){return this.comments;}getName(){return this.name;}getStart(){return {seconds:this.start};}getDuration(){return {seconds:this.duration};}}
  const root=new Folder('Root');const project={path:'/test/demo.prproj',guid:'01234567-1234-1234-1234-123456789abc',saved:0,saveOK:true,getRootItem:async()=>root,lockedAccess(fn){locked=true;try{fn();}finally{locked=false;}},executeTransaction(fn){const actions=[];fn({addAction(a){actions.push(a);}});actions.forEach(a=>a());return true;},async importFiles(paths,_,target){paths.forEach(path=>target.items.push(new Clip(path)));return true;},async save(){this.saved++;return this.saveOK;}};current=project;
@@ -1396,4 +1396,171 @@ test('an independently imported editor master keeps its metadata, markers and tr
   if(removed)assert.deepEqual(f.e.base_readback.skipped_assets,[{asset_id:'b',reason:'missing'}]);
   else assert.equal(f.e.base_readback.assets.length,2);
  }
+});
+
+function tagFixture(){
+ const f=fixture(),folder=Object.getPrototypeOf(f.all[0]);
+ folder.createSetNameAction=function(name){return ()=>this.name=name;};
+ async function sync(){
+  const result=await f.adapter.apply(f.e);
+  assert.equal(result.status,'saved');
+  assert.deepEqual(result.readback.skipped_bins||[],[]);
+  f.e.base_readback=JSON.parse(JSON.stringify(result.readback));
+  f.e.operation_id='op'+(++f.e.revision);
+  for(const clip of f.clips)clip.getParentBin=()=>f.all.find(b=>b.items?.includes(clip));
+  return f.e.base_readback;
+ }
+ return {f,sync,tags:f.e.assets[0].tags,root:()=>f.all.find(b=>b.name==='Tags')};
+}
+
+test('legacy Search Bins move under groups, follow renames and return to Tags without re-importing',async()=>{
+ const {f,sync,root,tags}=tagFixture();
+ const legacy=await sync(),[ice,interview]=root().items;
+ delete legacy.tag_layout;
+ legacy.bins=legacy.bins.map(({name,tag_id})=>({name,tag_id}));
+ Object.assign(tags[0],{group_id:'places',group_name:'Places'});
+ await sync();
+ const places=root().items.find(b=>b.name==='Places');
+ assert.deepEqual(places.items,[ice]);
+ assert.ok(root().items.includes(interview));
+ Object.assign(tags[0],{group_name:'Location',name:'Glacier'});
+ const current=await sync();
+ assert.equal(places.name,'Location');
+ assert.equal(ice.name,'Glacier');
+ assert.equal(current.tag_layout.groups[0].native_id,places.getId());
+ assert.equal(ice.query,token('ice'));
+ assert.deepEqual(await ice.getItems(),f.clips);
+ tags[0]={id:'ice',name:'Glacier'};
+ await sync();
+ assert.deepEqual(root().items,[interview,ice]);
+ assert.equal(f.clips.length,1);
+});
+
+test('a retired tag removes only its Search Bin and empty group, absent tags remain',async()=>{
+ const {f,sync,root,tags}=tagFixture();
+ Object.assign(tags[0],{group_id:'places',group_name:'Places'});
+ await sync();
+ const [group,interview]=root().items;
+ tags.length=0;
+ await sync();
+ assert.deepEqual(root().items,[group,interview]);
+ f.e.removed_tag_ids=['ice'];
+ await sync();
+ assert.deepEqual(root().items,[interview]);
+ assert.equal(f.clips.length,1);
+});
+
+test('editor-renamed or moved bins and additional editor items survive regrouping and deletion',async()=>{
+ const {f,sync,root,tags}=tagFixture();
+ Object.assign(tags[0],{group_id:'places',group_name:'Places'});
+ await sync();
+ const [group,interview]=root().items,ice=group.items[0];
+ group.name='My places';
+ ice.name='Favourite places';
+ f.project.lockedAccess(()=>root().createMoveItemAction(interview,f.all[0])());
+ const edit=new group.constructor('Editorial');
+ group.items.push(edit);
+ Object.assign(tags[0],{name:'Ice',group_name:'Locations'});
+ await sync();
+ assert.equal(ice.name,'Favourite places');
+ assert.deepEqual(root().items,[group]);
+ assert.equal(group.name,'My places');
+ tags.length=0;
+ f.e.removed_tag_ids=['ice','interview'];
+ await sync();
+ assert.deepEqual(group.items,[ice,edit]);
+ assert.ok(f.all[0].items.includes(interview));
+ assert.equal(f.clips.length,1);
+});
+
+test('Delete and Undo respect an editor-renamed Search Bin',async()=>{
+ const {f,sync,root,tags}=tagFixture();
+ await sync();
+ const ice=root().items[0],tag=tags.shift();
+ ice.name='Polar';
+ f.e.removed_tag_ids=['ice'];
+ await sync();
+ tags.push(tag);
+ delete f.e.removed_tag_ids;
+ await sync();
+ assert.equal(ice.name,'Polar');
+ assert.deepEqual(root().items.filter(i=>i.query===token('ice')),[ice]);
+});
+
+test('a name-only legacy receipt cannot move a populated editor replacement',async()=>{
+ const {f,sync,root,tags}=tagFixture();
+ const legacy=await sync(),ice=root().items[0];
+ delete legacy.tag_layout;
+ legacy.bins=legacy.bins.map(({name,tag_id})=>({name,tag_id}));
+ f.project.lockedAccess(()=>root().createMoveItemAction(ice,f.all[0])());
+ const editor=new ice.constructor('Sea ice');
+ root().items.push(editor);
+ editor.items.push(new editor.constructor('Private selects'));
+ Object.assign(tags[0],{name:'Glacier',group_id:'places',group_name:'Places'});
+ await sync();
+ assert.equal(editor.name,'Sea ice');
+ assert.ok(root().items.includes(editor));
+ assert.ok(f.all[0].items.includes(ice));
+});
+
+test('new group and tag collisions leave editor bins untouched even when empty',async()=>{
+ const {f,sync,root,tags}=tagFixture();
+ await sync();
+ const places=new (root().constructor)('Places'),summer=new (root().constructor)('Summer');
+ root().items.push(places,summer);
+ tags.push({id:'summer',name:'Summer'},{id:'bases',name:'Bases',group_id:'places',group_name:'Places'});
+ await sync();
+ assert.equal(places.items.length,0);
+ assert.ok(root().items.some(b=>b.name==='Summer (tag)'&&b.query===token('summer')));
+ assert.ok(root().items.some(b=>b.name==='Places (group)'&&b.items[0].query===token('bases')));
+ tags.splice(-2);
+ f.e.removed_tag_ids=['summer','bases'];
+ await sync();
+ assert.deepEqual(root().items.slice(2),[places,summer]);
+});
+
+test('a lost receipt following a move, rename and delete can be replayed, then undone',async()=>{
+ const {f,sync,root,tags}=tagFixture();
+ await sync();
+ const [ice]=root().items,tag=tags.pop();
+ Object.assign(tags[0],{group_id:'places',group_name:'Places',name:'Glacier'});
+ f.e.removed_tag_ids=['interview'];
+ await f.adapter.apply(f.e);
+ await sync();
+ assert.equal(root().items.length,1);
+ assert.deepEqual(root().items[0].items,[ice]);
+ assert.equal(ice.name,'Glacier');
+ tags.push(tag);
+ delete f.e.removed_tag_ids;
+ await sync();
+ assert.equal(root().items.filter(b=>b.query===token('interview')).length,1);
+});
+
+test('a move to an occupied name keeps both the editor bin and the original query',async()=>{
+ const {f,sync,root,tags}=tagFixture();
+ Object.assign(tags[0],{group_id:'places',group_name:'Places'});
+ await sync();
+ const ice=root().items[0].items[0],editor=new ice.constructor('Sea ice');
+ root().items.push(editor);
+ tags[0]={id:'ice',name:'Sea ice'};
+ await sync();
+ assert.ok(root().items.includes(ice));
+ assert.equal(ice.name,'Sea ice (tag)');
+ assert.equal(editor.name,'Sea ice');
+ f.e.removed_tag_ids=['ice'];
+ tags.shift();
+ await sync();
+ assert.ok(root().items.includes(editor));
+ assert.ok(!root().items.includes(ice));
+});
+
+test('updating clips with 200 existing Search Bins reads their Premiere IDs linearly',async()=>{
+ const {f,sync,tags}=tagFixture();
+ tags.push(...Array.from({length:198},(_,i)=>({id:'t'+i,name:'Tag '+i})));
+ await sync();
+ const folder=Object.getPrototypeOf(f.all[0]),read=folder.getId;
+ let calls=0;
+ folder.getId=function(){calls++;return read.call(this);};
+ assert.equal((await sync()).bins.length,200);
+ assert.ok(calls<3*tags.length,'Read '+calls+' Premiere item IDs');
 });

@@ -201,10 +201,16 @@ const assert = require("assert/strict");
     const person={id:'human_demo',name:'',notes:'',aliases:[],members:[],face_samples:[],voice_samples:[],appearances:[]};
     let acknowledge, dropped=false, readsFail=false, writes=0;
     const gate=new Promise(resolve=>{acknowledge=resolve;});
-    await page.route('**/api/people/review',r=>readsFail?r.abort():r.fulfill({json:{people:[person],candidates:[],history:[],edit_revision:1}}));
+    const reviewPattern=/\/api\/people\/review(?:\?|$)/;
+    await page.route(reviewPattern,r=>{
+      const params=new URL(r.request().url()).searchParams;
+      assert.ok(params.has('person_id')||params.get('summary')==='1');
+      return readsFail?r.abort():r.fulfill({json:{summary:!params.has('person_id'),people:[person],candidates:[],history:[],edit_revision:1}});
+    });
     await page.route('**/api/people/name',async r=>{
       await gate;
       writes++;
+      assert.deepEqual(r.request().postDataJSON().baseline,{name:person.name,name_conflict:false});
       if(writes===3)return r.abort();
       person.name=r.request().postDataJSON().name;
       if(dropped)return r.abort();
@@ -238,7 +244,7 @@ const assert = require("assert/strict");
     await txt('Name saved.').waitFor();
     assert.equal(writes,4);
     await page.unroute('**/api/people/name');
-    await page.unroute('**/api/people/review');
+    await page.unroute(reviewPattern);
     await page.locator('.nav-root').filter({hasText:'Files'}).click();
     console.log('slow name save, failed list refresh and lost acknowledgement passed');
     await page.getByRole('button',{name:'Expand 20261212'}).click();

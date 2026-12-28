@@ -365,6 +365,8 @@ class _Handler(BaseHTTPRequestHandler):
             for pid in registry['profiles']:
                 pointer = library._root(pid) / 'current.json'
                 signature.append((pid, library.available(pid), pointer.stat().st_mtime_ns if pointer.exists() else None))
+                if path == '/api/shoot/browse' and pid in library.contexts:
+                    signature.append(library.contexts[pid].metadata.tag_change)
         elif library:
             return False  # the compatibility route may switch to an offline cache
         else:
@@ -451,7 +453,11 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(self.server.metadata.catalog(), head)
                 return
             if path == '/api/people/review':
-                self._json(self.server.metadata.people_review(),head);return
+                from urllib.parse import parse_qs
+                from .people_api import review_query
+                query = parse_qs(urlsplit(self.path).query,keep_blank_values=True)
+                self._json(self.server.metadata.people_review(**review_query(query)),head)
+                return
             if path == '/api/browse':
                 self._json(self.server.metadata.browse(),head);return
             if path in ('/api/annotations-state','/api/metadata'):
@@ -542,8 +548,12 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path=='/api/shoot':
             self._json({**library.status(),'csrf_token':self.server.backup_csrf},head);return
+        if path=='/api/shoot/people':
+            from urllib.parse import parse_qs
+            self._json(library.people(parse_qs(urlsplit(self.path).query,keep_blank_values=True)),head)
+            return
         functions={'/api/shoot':library.status,'/api/shoot/catalog':library.catalog,
-                   '/api/shoot/browse':library.browse,'/api/shoot/people':library.people,
+                   '/api/shoot/browse':library.browse,
                    '/api/shoot/vectors':library.vectors}
         if path not in functions:self._json({'error':'Unknown shoot operation'},head,404);return
         self._json(functions[path](),head)

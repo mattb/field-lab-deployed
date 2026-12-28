@@ -351,3 +351,101 @@ s.close()
         row = next(p for p in self.store.unified_people() if p['id'] == person)
         self.assertEqual(row['name'], 'Reviewed name')
         self.assertEqual(row['notes'], '')
+
+    def review_api(self, *contents):
+        import threading
+        from ditnotes.metadata_api import MetadataAPI
+        api = MetadataAPI.__new__(MetadataAPI)
+        api.people_migration_ready = True
+        api.changed = threading.Event()
+        api.catalog_data = {'assets': [{'id': key} for key in contents]}
+        api._inventory = lambda: api.catalog_data
+        api.statements = []
+        def opened(catalog=None):
+            store = ProjectStore(self.path, 'safety-fixture')
+            store.db.execute('PRAGMA busy_timeout=50')
+            store.db.set_trace_callback(api.statements.append)
+            return store
+        api.store = opened
+        return api
+
+    def test_clip_reads_while_indexing_only_select_clip_observations(self):
+        one = self.face('one', 'Alex')
+        self.face('two')
+        self.voice('two')
+        self.store.ensure_unified_people()
+        api = self.review_api('one','two')
+        with self.store._transaction():
+            reply = api.people_review(content_id='one')
+            self.assertTrue(reply['summary'])
+            person, = reply['people']
+            self.assertEqual(person['name'], 'Alex')
+            self.assertEqual(person['face_samples'][0]['evidence_id'], one)
+            self.assertEqual(reply['candidates'], [])
+            reads = [q for q in api.statements if 'FROM observations' in q or 'FROM face_observations' in q]
+            self.assertEqual(len(reads),2)
+            self.assertTrue(all("WHERE content_id='one'" in q for q in reads))
+            api.statements.clear()
+            self.assertEqual(len(api.people_review(content_id='two')['people']),2)
+            self.assertFalse(any('FROM unified_evidence' in q for q in api.statements))
+            self.assertEqual(api.people_review(content_id='unknown')['people'],[])
+            self.assertEqual(len(api.people_review(summary=True)['people']),3)
+            self.assertFalse(any('profiles' in q for q in api.statements))
+        self.assertFalse(api.changed.is_set())
+        self.store.rename_unified_person(person['id'],'Alexandra')
+        self.assertEqual(api.people_review(content_id='one')['people'][0]['name'],'Alexandra')
+
+    def test_detail_and_suggestions_load_separately_and_follow_feedback(self):
+        for key in ('one','two','three'):
+            self.face(key)
+        self.store.ensure_unified_people()
+        self.voice('one')
+        api = self.review_api('one','two','three')
+        clip = api.people_review(content_id='one')
+        self.assertTrue(api.changed.is_set())
+        self.assertEqual(len(clip['people']),2)
+        face = next(p for p in clip['people'] if p['face_samples'])
+        person = face['id']
+        detail = api.people_review(person_id=person)
+        self.assertEqual(detail['people'],[face])
+        self.assertEqual(detail['candidates'],[])
+        self.assertFalse(any('profiles' in q for q in api.statements))
+        matches = api.people_review(person_id=person,matches=True)
+        self.assertEqual(matches['people'],[face])
+        all_matches = api.people_review()['candidates']
+        expected = [c for c in all_matches if person in (c['subject_id'],c['candidate_id'])]
+        self.assertTrue(expected)
+        self.assertCountEqual(matches['candidates'],expected)
+        self.store.reject_person_pair(expected[0]['subject_id'],expected[0]['candidate_id'])
+        self.assertNotIn(expected[0],api.people_review(person_id=person,matches=True)['candidates'])
+
+    def test_blocked_similarity_handles_noncontiguous_repeated_subjects(self):
+        from ditnotes.people_api import _similar_pairs
+        profiles = [('A',[1,0])] + [(str(i),[0,1]) for i in range(64)] + [('B',[1,0]),('A',[0,-1])]
+        self.assertEqual(list(_similar_pairs(profiles,'A')),[('A','B',1.)])
+        pairs = list(_similar_pairs(profiles,None))
+        self.assertEqual(len(pairs),64*63//2 + 1)
+        self.assertIn(('A','B',1.),pairs)
+
+
+    def test_drafts_survive_background_edits_but_cannot_overwrite_another_editor(self):
+        from ditnotes.project_store import TagConflict
+        self.face('one', 'Alex')
+        self.store.ensure_unified_people()
+        api = self.review_api('one')
+        row = api.people_review(content_id='one')['people'][0]
+        base = dict(person_id=row['id'],base_revision=self.store.edit_revision)
+        name = dict(base,baseline={'name':'Alex','name_conflict':False},name='Alexandra')
+        notes = dict(base,baseline={'notes':''},text='Field interview')
+        self.store.set_asset_tags('one',['Interview'],0)
+        self.face('two')
+        api.mutate('/api/people/name', name)
+        api.mutate('/api/people/note', notes)
+        current = api.people_review(content_id='one')['people'][0]
+        self.assertEqual((current['name'],current['notes']),('Alexandra','Field interview'))
+        with self.assertRaises(TagConflict):
+            api.mutate('/api/people/name',dict(name,name='Stale',base_revision=self.store.edit_revision))
+        with self.assertRaises(TagConflict):
+            api.mutate('/api/people/note',dict(notes,text='Stale'))
+        with self.assertRaises(TagConflict):
+            api.mutate('/api/people/combine',name)

@@ -92,7 +92,11 @@ def export(project,output,*,tool_root,ui_dist):
   with ProjectStore(scratch,project_id=catalog['project']['id']) as store:
    if store.edit_revision!=base_revision:raise ValueError('Metadata changed while exporting; retry')
    review=review_people(store,catalog)
-   tags=store.tag_vocabulary();assignments=store.asset_tag_assignments()
+   tags=store.tag_vocabulary();groups=store.tag_groups();tag_revision=store.tag_revision
+   tags_by_content={};assigned={}
+   for t in store.asset_tag_assignments():
+    tags_by_content.setdefault(t['content_id'],[]).append({k:t[k] for k in ('id','name','group_id','group_name') if k in t})
+    assigned.setdefault(t['id'],set()).add(t['content_id'])
   manifest=[];images={}
   def note(url):
    if not url:return ''
@@ -121,7 +125,7 @@ def export(project,output,*,tool_root,ui_dist):
    keep.update(media_url='/'+dest.as_posix(),original_url='/'+dest.as_posix(),poster_url=note(a.get('poster_url','')),
     transcript=[{k:s[k] for k in ('start','end','text','stream') if k in s} for s in a.get('transcript',[])],
     highlights=[{'seconds':h['seconds'],'note':h['note'],'image_url':note(h['image_url'])} for h in a.get('highlights',[])])
-   keep['tags']=[{'id':t['id'],'name':t['name']} for t in assignments if t['content_id']==cid];assets.append(keep)
+   keep['tags']=tags_by_content.get(cid,[]);assets.append(keep)
    entry={'path':dest.as_posix(),'bytes':source.stat().st_size,'content_id':cid}
    if a['kind']=='video':
     links=_sync_links(a,waves)
@@ -148,8 +152,8 @@ def export(project,output,*,tool_root,ui_dist):
     for k in ('crop_ref','frame_ref'):
      if f.get(k):f[k]=note(f[k])
    people.append({'id':p['id'],'name':p['name'],'name_conflict':p['name_conflict'],'notes':p['notes'],'face_samples':faces,'voice_samples':[{k:v[k] for k in ('content_id','start','end') if k in v} for v in p['voice_samples']],'appearances':p['appearances'],'created_at':p['created_at']})
-  browse={'asset_times':{},'tags':[],'people':[]}
-  for t in tags:browse['tags'].append({**t,'contents':sorted({a['content_id'] for a in assignments if a['id']==t['id']})})
+  browse={'asset_times':{},'tags':[],'tag_groups':groups,'tag_revision':tag_revision,'people':[]}
+  for t in tags:browse['tags'].append({**t,'contents':sorted(assigned.get(t['id'],set()).intersection(contents))})
   for p in people:browse['people'].append({'id':p['id'],'name':p['name'],'name_conflict':p['name_conflict'],'contents':sorted({a['content_id'] for a in p['appearances']}),'sample':p['face_samples'][0] if p['face_samples'] else None,'created_at':p['created_at']})
   for a in assets:browse['asset_times'][a['id']]=(project/a['relative_path']).stat().st_mtime
   result={'schema_version':1,'readonly':True,'catalog_revision':catalog['catalog_revision'],'project':{'id':catalog['project']['id'],'name':catalog['project']['name']},'assets':assets,'search_projection':{'schema_version':1,'edit_revision':base_revision,'documents':docs}}

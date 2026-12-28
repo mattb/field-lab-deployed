@@ -9,10 +9,13 @@ class UnifiedPeopleMixin:
  def _init_unified_people(self):
   # Individual statements do not implicitly commit a caller's transaction.
   for statement in (
+   'CREATE INDEX IF NOT EXISTS faces_by_identity ON face_observations(face_id)',
+   'CREATE INDEX IF NOT EXISTS voices_by_identity ON observations(person_id)',
    'CREATE TABLE IF NOT EXISTS unified_person_rejections(person_a TEXT NOT NULL,person_b TEXT NOT NULL,rejected_at REAL NOT NULL,PRIMARY KEY(person_a,person_b))',
    'CREATE TABLE IF NOT EXISTS unified_person_notes(person_id TEXT PRIMARY KEY,text TEXT NOT NULL,updated_at REAL NOT NULL)',
    'CREATE TABLE IF NOT EXISTS unified_people(id TEXT PRIMARY KEY,name TEXT,created_at REAL NOT NULL,name_conflict INTEGER NOT NULL DEFAULT 0)',
    '''CREATE TABLE IF NOT EXISTS unified_evidence(modality TEXT NOT NULL CHECK(modality IN ('face','voice')),evidence_id TEXT NOT NULL,person_id TEXT NOT NULL,provenance TEXT NOT NULL,assigned_at REAL NOT NULL,PRIMARY KEY(modality,evidence_id),FOREIGN KEY(person_id) REFERENCES unified_people(id))''',
+   'CREATE INDEX IF NOT EXISTS evidence_by_person ON unified_evidence(person_id)',
    '''CREATE TABLE IF NOT EXISTS unified_names(modality TEXT NOT NULL,evidence_id TEXT NOT NULL,name TEXT NOT NULL,created_at REAL NOT NULL,PRIMARY KEY(modality,evidence_id,name))''',
    '''CREATE TABLE IF NOT EXISTS unified_person_events(id TEXT PRIMARY KEY,operation TEXT NOT NULL,reason TEXT NOT NULL,before_state TEXT NOT NULL,after_state TEXT NOT NULL,created_at REAL NOT NULL,undone_by TEXT)'''):
    self.db.execute(statement)
@@ -85,18 +88,22 @@ class UnifiedPeopleMixin:
   row=self.db.execute('SELECT person_id FROM unified_evidence WHERE modality=? AND evidence_id=?',(modality,evidence_id)).fetchone()
   if not row:raise KeyError(evidence_id)
   return row[0]
- def unified_people(self,ensure=True):
+ def unified_people(self,ensure=True,*,roots=None):
   if ensure:self.ensure_unified_people()
-  rows,roots=self._legacy_roots();result=[]
+  if roots is None:_,roots=self._legacy_roots()
+  result=[]
   members={};names={}
   for m in self.db.execute('SELECT * FROM unified_evidence ORDER BY modality,evidence_id'):
    if roots[m['modality'],m['evidence_id']]==m['evidence_id']:members.setdefault(m['person_id'],[]).append(dict(m))
-  for alias in self.db.execute('SELECT * FROM unified_names ORDER BY created_at,modality,evidence_id'):
-   owner=self.db.execute('SELECT person_id FROM unified_evidence WHERE modality=? AND evidence_id=?',(alias['modality'],alias['evidence_id'])).fetchone()
-   if owner:names.setdefault(owner[0],[]).append(dict(alias))
-  for person in self.db.execute('SELECT * FROM unified_people ORDER BY created_at,id'):
+  for alias in self.db.execute('''SELECT n.*,e.person_id FROM unified_names n
+       JOIN unified_evidence e USING(modality,evidence_id)
+       ORDER BY n.created_at,n.modality,n.evidence_id'''):
+   item=dict(alias);owner=item.pop('person_id')
+   names.setdefault(owner,[]).append(item)
+  for person in self.db.execute('''SELECT p.*,COALESCE(n.text,'') AS notes FROM unified_people p
+       LEFT JOIN unified_person_notes n ON n.person_id=p.id ORDER BY p.created_at,p.id'''):
    if person['id'] not in members:continue
-   result.append(dict(person,identity_basis='person',name_conflict=bool(person['name_conflict']),members=members[person['id']],aliases=names.get(person['id'],[]),notes=(self.db.execute('SELECT text FROM unified_person_notes WHERE person_id=?',(person['id'],)).fetchone() or [''])[0]))
+   result.append(dict(person,identity_basis='person',name_conflict=bool(person['name_conflict']),members=members[person['id']],aliases=names.get(person['id'],[])))
   return result
  def unified_identity(self,modality,evidence_id):
   """Read effective names without triggering a migration from legacy callers."""

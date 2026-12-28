@@ -49,6 +49,28 @@ class StaticExportSafety(unittest.TestCase):
 
  def run_export(self):return export(self.project,self.output,tool_root=self.tool,ui_dist=self.ui)
 
+ def test_current_tags_and_groups_survive_static_export_without_deleted_names(self):
+  with ProjectStore(self.db,'fixture') as s:
+   tag,deleted=s.set_asset_tags('sha-one',['Hut','Typoo'],0)['tags']
+   s.manage_tags(dict(action='create_group',name='Location',base_revision=s.tag_revision))
+   group=s.tag_groups()[0]
+   s.manage_tags(dict(action='move',tag_id=tag['id'],group_id=group['id'],base_revision=s.tag_revision))
+   s.manage_tags(dict(action='delete',tag_id=deleted['id'],base_revision=s.tag_revision))
+   self.catalog['search_projection']=project_documents(self.catalog,s)
+   s.mark_indexed(s.edit_revision)
+  self.publish()
+  self.run_export()
+  browse=json.loads((self.output/'data/browse.json').read_text())
+  catalog=json.loads((self.output/'data/catalog.json').read_text())
+  self.assertEqual(browse['tag_groups'],[group])
+  self.assertEqual(browse['tag_revision'],3)
+  grouped=dict(tag,group_id=group['id'],group_name=group['name'])
+  self.assertEqual(browse['tags'],[dict(grouped,contents=['sha-one'])])
+  self.assertEqual(catalog['assets'][0]['tags'],[grouped])
+  docs=catalog['search_projection']['documents']
+  self.assertEqual([d['text'] for d in docs if d['kind']=='tag'],['Location: Hut'])
+  self.assertNotIn('Typoo',json.dumps([browse,catalog]))
+
  def test_only_display_projection_and_allowlisted_referenced_files_are_public(self):
   before=hashlib.sha256(self.db.read_bytes()).hexdigest();report=self.run_export()
   self.assertEqual(report['assets'],1);self.assertTrue((self.output/'index.html').is_file())

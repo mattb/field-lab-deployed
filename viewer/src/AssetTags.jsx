@@ -4,12 +4,19 @@ import {registerTags,tagNames,mergeTagChanges,trackTagSave,waitForTagSaves,forma
 import {apiPath} from './multivolume.js';
 
 import {ReactTags} from 'react-tag-autocomplete';
+import './tag-navigation.css';
 
-export function AssetTags({contentId,assetId,aliases=[],projectId,onChanged,apiBase='',readOnly=false}){
+function TagOption({children,classNames,option,...props}){
+ return <div className={classNames.option+(option.active?' is-active':'')+(option.selected?' is-selected':'')} {...props}>
+  {children}{option.group_name&&<small className="tag-option-group">{option.group_name}</small>}
+ </div>;
+}
+
+export function AssetTags({contentId,assetId,aliases=[],projectId,onChanged,apiBase='',readOnly=false,refreshKey}){
  const [text,setText]=useState(''),[saved,setSaved]=useState([]),[vocabulary,setVocabulary]=useState([]);
  const [loaded,setLoaded]=useState(false),[loading,setLoading]=useState(true),[saving,setSaving]=useState(false);
  const [error,setError]=useState(''),[conflict,setConflict]=useState(false),[status,setStatus]=useState('');
- const root=useRef(null);
+ const root=useRef(null),tagRevision=useRef(),pendingRefresh=useRef(false);
  const query=useRef(''),[queryText,setQueryText]=useState('');
  const input=useRef(null),alive=useRef(true),textRef=useRef(''),savedRef=useRef([]),revision=useRef(0);
  const savingRef=useRef(false),resave=useRef(false),blocked=useRef(false),loadRequest=useRef(null);
@@ -18,7 +25,14 @@ export function AssetTags({contentId,assetId,aliases=[],projectId,onChanged,apiB
  const id=useId();
  const options=values=>parseTags(formatTags(values)).map(label=>({value:tagKey(label),label}));
  const selected=useMemo(()=>options(parseTags(text)),[text]);
- const suggestions=useMemo(()=>options(vocabulary).filter(tag=>!selected.some(item=>item.value===tag.value)),[vocabulary,selected]);
+ const suggestions=useMemo(()=>{
+  const groups=new Map(vocabulary.filter(t=>t.group_name).map(t=>[tagKey(t.name),t.group_name]));
+  return options(vocabulary).filter(t=>!selected.some(item=>item.value===t.value))
+   .map(t=>({...t,group_name:groups.get(t.value)}));
+ },[vocabulary,selected]);
+ const key=tagKey(queryText);
+ const exact=suggestions.find(t=>t.value===key);
+ const alreadyAdded=selected.some(t=>t.value===key);
  const dirty=loaded&&!sameTags(parseTags([text,queryText].join(', ')),saved);
  function remember(value,acknowledged=false){
   const draft=[value,query.current].filter(Boolean).join(', ');
@@ -38,6 +52,7 @@ export function AssetTags({contentId,assetId,aliases=[],projectId,onChanged,apiB
    if(!alive.current||controller.signal.aborted)return;
    setVocabulary(data.vocabulary||[]);if(data.project_id)project.current=apiBase?projectId:data.project_id;
    if(replace){
+    tagRevision.current=data.tag_revision;
     savedId.current=data.content_id||contentId;savedRef.current=data.tags||[];setSaved(savedRef.current);revision.current=data.revision;
     const earlyKeys=[...new Set([assetId,...aliases])].filter(id=>id&&id!==contentId)
       .map(id=>tagDraftKey(project.current,id)).filter(k=>readTagDraft(k));
@@ -68,6 +83,12 @@ export function AssetTags({contentId,assetId,aliases=[],projectId,onChanged,apiB
   window.addEventListener('field-lab-tags-changed',refresh);
   return()=>window.removeEventListener('field-lab-tags-changed',refresh);
  },[contentId,apiBase]);
+ // Management edits change the tag dictionary independently of clip selection.
+ useEffect(()=>{
+  if(refreshKey==null||refreshKey===tagRevision.current)return;
+  if(savingRef.current){pendingRefresh.current=true;return;}
+  if(loaded)void load();
+ },[refreshKey]);
  const flight=useRef(null);
  useEffect(()=>registerTags(tagDraftKey(projectId,contentId),save));
  function save(){
@@ -75,6 +96,7 @@ export function AssetTags({contentId,assetId,aliases=[],projectId,onChanged,apiB
   flight.current=commit().finally(()=>{
    flight.current=null;
    if(resave.current&&!blocked.current){resave.current=false;return save();}
+   if(alive.current&&pendingRefresh.current){pendingRefresh.current=false;void load();}
   });
   trackTagSave(draftKey(),flight.current);
   return flight.current;
@@ -85,14 +107,15 @@ export function AssetTags({contentId,assetId,aliases=[],projectId,onChanged,apiB
   if(query.current.trim()){const next=formatTags(parseTags([textRef.current,query.current].join(', ')));query.current='';setQueryText('');if(input.current)input.current.input.value='';update(next);}
   const submitted=textRef.current,tags=parseTags(submitted);
   if(sameTags(tags,savedRef.current))return;
-  savingRef.current=true;setSaving(true);setError('');setStatus('Saving…');
+  savingRef.current=true;setSaving(true);setError('');setStatus('');
   try{
-   const response=await fetch(apiPath(apiBase,'/api/asset-tags'),{method:'POST',signal:AbortSignal.timeout(45000),headers:{'Content-Type':'application/json'},body:JSON.stringify({content_id:contentId,tags,base_revision:revision.current,base_content_id:savedId.current,base_tags:tagNames(savedRef.current)})});
+   const response=await fetch(apiPath(apiBase,'/api/asset-tags'),{method:'POST',signal:AbortSignal.timeout(45000),headers:{'Content-Type':'application/json'},body:JSON.stringify({content_id:contentId,tags,base_revision:revision.current,base_tag_revision:tagRevision.current,base_content_id:savedId.current,base_tags:tagNames(savedRef.current)})});
    const data=await response.json();
    if(!response.ok){
     if(response.status===409){blocked.current=true;if(alive.current)setConflict(true);}
     throw Error(response.status===409?'Tags changed elsewhere. Your entry is kept; load the saved tags to review them.':data.error||'Could not save tags');
    }
+   tagRevision.current=data.tag_revision;
    savedId.current=data.content_id||contentId;savedRef.current=data.tags||[];revision.current=data.revision;
    for(const other of [assetId,...aliases]){
     if(!other||other===contentId)continue;
@@ -112,17 +135,18 @@ export function AssetTags({contentId,assetId,aliases=[],projectId,onChanged,apiB
  }
  function changeTags(names,clearQuery=true){if(!clearQuery&&query.current.trim())names=[...names,...parseTags(query.current)];query.current='';setQueryText('');if(input.current)input.current.input.value='';update(formatTags(parseTags(names.join(', '))));void save();}
  return <form ref={root} className="asset-tags" onSubmit={event=>{event.preventDefault();void save();}}>
-  <ReactTags id={id} ref={input} labelText="Tags" selected={selected} suggestions={suggestions}
-   allowNew activateFirstOption newOptionPosition="first" delimiterKeys={['Enter',',']} allowResize={false} isDisabled={readOnly||loading||!loaded}
-   placeholderText={loading?'Loading…':'Add tags'} newOptionText='Add "%value%"' noOptionsText="No matching tags"
+  <ReactTags renderOption={TagOption} id={id} ref={input} labelText="Tags" selected={selected} suggestions={suggestions}
+   allowNew={!exact&&!alreadyAdded} suggestionsTransform={exact||alreadyAdded?()=>exact?[exact]:[]:undefined}
+   activateFirstOption newOptionPosition="first" delimiterKeys={['Enter',',']} allowResize={false} isDisabled={readOnly||loading||!loaded}
+   placeholderText={loading?'Loading…':'Add tags'} newOptionText='Add "%value%"' noOptionsText={alreadyAdded?'Already tagged':'No matching tags'}
    onValidate={value=>!!tagKey(value)&&!parseTags(textRef.current).some(name=>tagKey(name)===tagKey(value))}
    onAdd={tag=>changeTags([...parseTags(textRef.current),tag.label])}
    onDelete={index=>changeTags(parseTags(textRef.current).filter((_,at)=>at!==index),false)}
    onInput={value=>{query.current=value;setQueryText(value);setStatus('');remember(textRef.current);}}
    onFocus={()=>{if(loaded)void load(false);}} onBlur={()=>requestAnimationFrame(()=>{if(!root.current?.contains(document.activeElement))void save();})}
    ariaErrorMessage={error?id+'-error':undefined} isInvalid={!!error}/>
-  {!readOnly&&dirty&&<button type="submit" disabled={saving||conflict}>Save tags</button>}
-  {status&&<span className="asset-tags-status" role="status">{status}</span>}
+  {!readOnly&&dirty&&!saving&&!conflict&&<button type="submit">Save tags</button>}
+  {(saving||status)&&<span className="asset-tags-status" role="status">{saving?'Saving…':status}</span>}
   {error&&<div className="asset-tags-error" id={id+'-error'} role="alert">{error} {(!loaded||conflict)&&<button type="button" onClick={()=>void load(true,conflict)}>{conflict?'Load saved tags':'Retry'}</button>}</div>}
  </form>;
 }

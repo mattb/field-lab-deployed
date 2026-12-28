@@ -41,3 +41,14 @@ This synthetic trial supplied Adobe JSON directly. The subsequent [production tr
 ## Automated checks
 
 At this stage: 408 Python tests passed, one synthetic ffmpeg test skipped during full discovery because an existing module sanitizes PATH; the synthetic demo tests passed separately (2/2, including actual MP4 generation). Viewer: 36 tests and production build passed. 27 native adapter tests passed and are wired into CI, but live Premiere trials are separate from fake-host tests. No release, commit or push was made for this work.
+
+## Library groups and tag edits in Premiere 25.6.6
+
+On December 28, 2026, a local development UXP harness drove the native adapter on disposable projects. The test used eight generated eight-second MP4s, two tags per clip and timed notes. It read the project tree and timeline through Premiere after saving, closing and reopening. This exercised native project changes and the Python bridge. It did not test installation, production media or the panel’s background polling.
+
+- **New project.** Group three tags before first import. After reopening, Subject contained Sea, Snow and Portrait. Each Search Bin returned exactly its two expected clips.
+- **Upgrade.** Start with the previous adapter at commit `6e2ab44` and six populated Search Bins. In Premiere move Portrait to an editor bin, rename it Hero shots, and cut red and blue clips together in that order. With the new adapter, move Sea and Snoow under Subject, correct Snoow to Snow and delete Retire. The two moved Search Bins kept their IDs. Retire disappeared.
+- **Membership.** Rename Subject to Landscapes and merge Island into Sea. Sea showed four distinct clips. Undo returned Sea to two and restored Island with four. Removing the group left the tags at the top level.
+- **Editor choices.** Create a regular bin called My choice before adding the same tag. Field Lab created My choice (tag). Deleting the tag left the regular bin intact. Deleting and undoing Portrait kept the moved Hero shots bin without creating another Portrait. The moved bin still displayed two results immediately after deletion even though the clip metadata no longer contained Portrait. This check established preservation, not immediate refresh of an editor-managed Search Bin. Across eight updates, Cut 1 retained its ID and its video cuts at 0, 8 and 16 seconds.
+
+Older receipts only name their bins. Premiere 25.6.6 reports the same type for a regular bin and a Search Bin. If an editor has replaced a legacy Search Bin with an empty ordinary bin at the exact same name and location before upgrade, Field Lab can mistake the replacement for its own. New receipts track bin IDs.

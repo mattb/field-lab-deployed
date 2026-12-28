@@ -268,6 +268,110 @@ class MultiVolumeTests(unittest.TestCase):
         self.connected['old']=False
         self.assertNotEqual(self.request(server,'GET','/primaries/old/media/hut.OSV?osmo=proxy')[0],200)
 
+    def test_browse_shows_tag_changes_before_background_cache_finishes(self):
+        server = self.server()
+        def browse(etag=''):
+            connection = http.client.HTTPConnection(*server.server_address,timeout=5)
+            try:
+                connection.request('GET','/api/shoot/browse',headers={'If-None-Match':etag})
+                response = connection.getresponse()
+                self.assertEqual(response.status,200)
+                return json.loads(response.read())['by_primary']['annex'], response.getheader('ETag')
+            finally:
+                connection.close()
+        with patch.object(self.library,'schedule_refresh'):
+            initial, etag = browse()
+            self.assertFalse(initial['tags'])
+            status, _ = self.request(server,'POST','/primaries/annex/api/asset-tags',
+                dict(base_revision=0,content_id='same-content',tags=['Hut']))
+            self.assertEqual(status,200)
+            tagged, etag = browse(etag)
+            self.assertEqual(tagged['tags'][0]['contents'],['annex::same-content'])
+            status, _ = self.request(server,'POST','/primaries/annex/api/tags/manage',
+                dict(base_revision=tagged['tag_revision'],action='delete',tag_id=tagged['tags'][0]['id']))
+            self.assertEqual(status,200)
+            cleaned, _ = browse(etag)
+            self.assertEqual(cleaned['tags'],[])
+            self.assertGreater(cleaned['tag_revision'],tagged['tag_revision'])
+            self.assertFalse(self.library.cached('annex')['browse']['tags'])
+
+    def test_unpublished_tag_edits_replace_stale_search_labels_without_touching_evidence(self):
+        from ditnotes.multivolume import _shoot_documents
+        old = dict(contentId='c',assetId='a',tagNames=['Typoo'],tagIds=['id'],personIds=['guide'])
+        docs = [dict(old,id='a:file',kind='file',text='clip.mp4'),
+                dict(old,id='a:tags',kind='tag',text='Typoo')]
+        state = dict(edit_revision=6,asset_tags=[dict(content_id='c',id='id',name='Ice',group_name='Color')])
+        cached = dict(state=state,catalog=dict(assets=[dict(id='a',content_id='c',name='clip.mp4')],
+                           search_projection=dict(edit_revision=5,documents=docs)))
+        result = list(_shoot_documents(cached))
+        self.assertEqual(len(result),2)
+        self.assertEqual(result[1]['text'],'Color: Ice')
+        self.assertEqual(result[1]['personIds'],['guide'])
+        self.assertNotIn('Typoo',json.dumps(result))
+        state['asset_tags'] = []
+        self.assertEqual(list(_shoot_documents(cached)),[dict(docs[0],tagIds=[],tagNames=[])])
+        self.assertEqual(docs[1]['text'],'Typoo')
+
+    def test_grouped_tags_across_drives_keep_local_ids_and_latest_offline_edits(self):
+        from ditnotes.project_store import ProjectStore
+        def store(pid):
+            return ProjectStore(self.project(pid)/'_DIT_NOTES/project.sqlite3', pid+'-project')
+        ids = {}
+        for pid in ('old', 'annex'):
+            with store(pid) as s:
+                tag = s.set_asset_tags('same-content', ['Ice'], 0)['tags'][0]
+                s.manage_tags(dict(action='create_group',name='Location',base_revision=s.tag_revision))
+                group = s.tag_groups()[0]['id']
+                s.manage_tags(dict(action='move',tag_id=tag['id'],group_id=group,base_revision=s.tag_revision))
+                ids[pid] = tag['id'], group
+        self.library.refresh()
+        combined = self.library.browse()
+        self.assertEqual(combined['revision'],self.library.browse()['revision'])
+        self.connected['old'] = False
+        self.assertNotEqual(combined['revision'],self.library.browse()['revision'])
+        self.connected['old'] = True
+        self.assertEqual(len(combined['tag_groups']),1)
+        self.assertEqual(len(combined['tags']),1)
+        self.assertEqual(combined['tags'][0]['group_id'], combined['tag_groups'][0]['id'])
+        self.assertEqual(combined['tags'][0]['contents'],['annex::same-content','old::same-content'])
+        for pid, (tid, gid) in ids.items():
+            local = combined['by_primary'][pid]
+            self.assertEqual(local['tag_revision'],2)
+            self.assertEqual(local['tag_groups'],[dict(id=gid,name='Location')])
+            self.assertEqual(local['tags'][0]['id'],tid)
+            self.assertEqual(local['tags'][0]['group_id'],gid)
+            self.assertEqual(local['tags'][0]['contents'],[pid+'::same-content'])
+        before = self.library.catalog()
+        with store('old') as s:
+            s.manage_tags(dict(action='rename_group',group_id=ids['old'][1],name='Team',base_revision=s.tag_revision))
+        self.library.refresh('old')
+        self.assertEqual(len(self.library.browse()['tags']),2)
+        self.assertNotEqual(combined['revision'],self.library.browse()['revision'])
+        with store('old') as s:
+            s.manage_tags(dict(action='rename',tag_id=ids['old'][0],name='Divers',base_revision=s.tag_revision))
+        self.library.refresh('old')
+        self.connected['old'] = False
+        latest = self.library.catalog()
+        self.assertNotEqual(before['catalog_revision'],latest['catalog_revision'])
+        docs = latest['search_projection']['documents']
+        self.assertEqual(sorted(d['text'] for d in docs if d['kind']=='tag'),['Location: Ice','Team: Divers'])
+        self.assertTrue(all(d['tagNames']==['Divers'] for d in docs if d['primary_id']=='old'))
+        cached = self.library.cached_api('old','/api/asset-tags',dict(content_id=['same-content']))
+        self.assertEqual(cached['tag_revision'],4)
+        self.assertEqual(cached['tags'],[dict(id=ids['old'][0],name='Divers',group_name='Team',group_id=ids['old'][1])])
+        self.assertTrue(cached['readonly'])
+        self.connected['old'] = True
+        with store('old') as s:
+            s.manage_tags(dict(action='delete',tag_id=ids['old'][0],base_revision=s.tag_revision))
+        self.library.refresh('old')
+        self.connected['old'] = False
+        self.assertEqual(self.library.browse()['by_primary']['old']['tags'],[])
+        self.assertEqual(len(self.library.browse()['tag_groups']),2)
+        docs = self.library.catalog()['search_projection']['documents']
+        self.assertEqual([d['text'] for d in docs if d['kind']=='tag'],['Location: Ice'])
+        self.assertFalse(any(d['tagNames'] for d in docs if d['primary_id']=='old'))
+        self.assertEqual(len(self.library.vectors()['vectors']),2)
+
     def test_metadata_snapshot_preserves_tags_people_and_original_database(self):
         from ditnotes.project_store import ProjectStore
         import sqlite3
@@ -286,6 +390,15 @@ class MultiVolumeTests(unittest.TestCase):
         people=self.library.people()['people'];self.assertEqual(people[0]['name'],'Operator label')
         self.assertTrue(people[0]['id'].startswith('old::'));self.assertEqual(people[0]['appearances'][0]['content_id'],'old::same-content')
         self.assertEqual(people[0]['face_samples'][0]['crop_ref'],'/primaries/old/notes/frame.jpg')
+        offline=self.library.cached_api('old','/api/people/review',{'content_id':['same-content']})
+        self.assertTrue(offline['summary'])
+        self.assertEqual(offline['people'][0]['id'], people[0]['original_person_id'])
+        self.assertEqual(self.library.cached_api('old','/api/people/review',{'content_id':['other']})['people'],[])
+        self.assertTrue(self.library.people({'summary':['1']})['summary'])
+        self.assertEqual(self.library.people({'person_id':[people[0]['id']]})['people'],people)
+        self.assertEqual(self.library.people({'person_id':['other::'+people[0]['original_person_id']]})['people'],[])
+        self.assertEqual(self.library.people({'content_id':['old::same-content']})['people'],people)
+        self.assertEqual(self.library.people({'content_id':['same-content']})['people'],[])
         with sqlite3.connect(db) as connection:self.assertEqual(connection.execute('SELECT operation,payload FROM audit ORDER BY rowid').fetchall(),before)
     def test_cached_preview_and_source_notes_symlinks_fail_closed(self):
         self.library.refresh('old')
