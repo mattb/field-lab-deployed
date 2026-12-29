@@ -126,11 +126,19 @@ class OfflineRecovery(unittest.TestCase):
         for action in ('status','doctor','start','stop','reconcile'):
             with self.subTest(action=action):
                 result=self.command(action)
+                if action=='doctor':
+                    # The runtime is available offline, but this fresh home has no destination.
+                    self.assertEqual(result.returncode,1,result.stderr)
+                    report=json.loads(result.stdout)
+                    self.assertTrue(report['offline']['ready'])
+                    self.assertTrue(report['software_ready'])
+                    self.assertFalse(report['configured'])
+                    self.assertFalse(report['ready'])
+                    self.assertIn('ingest destination',report['next_step'])
+                    continue
                 self.assertEqual(result.returncode,0,result.stderr)
                 if action=='status':
                     self.assertEqual(json.loads(result.stdout)['current'],str(release))
-                if action=='doctor':
-                    self.assertIn('"offline"',result.stdout)
         self.assertEqual(self.log.read_text().splitlines(),['start','stop','reconcile'])
         self.assertFalse(self.cache.exists())
 

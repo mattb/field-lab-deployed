@@ -1,4 +1,4 @@
-# Field Lab alpha.29 — Faster People tagging and Premiere repairs
+# v0.1.0-alpha.29 — Faster People tagging and Premiere repairs
 
 - Add several people to a clip in succession. Name suggestions stay available while the Library refreshes.
 - See recording dates and times where the camera provides them. File creation dates and ingest dates have separate labels.
