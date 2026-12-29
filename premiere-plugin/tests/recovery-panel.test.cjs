@@ -56,7 +56,8 @@ async function panel(initial, apply, {http=false}={}) {
   }
   const modules = {
     premierepro:{Project:{getActiveProject:async()=>host.project}},
-    uxp:{host:{version:'26.3.0'},storage:{localFileSystem:{getEntryForPersistentToken:async()=>bridge}}},
+    uxp:{host:{version:'26.3.0'},storage:{localFileSystem:{getEntryForPersistentToken:async()=>bridge,
+      getFolder:async()=>host.selection,createPersistentToken:async entry=>entry.name}}},
     './manifest.json':require('../manifest.json'),'./commands.js':{},
     './native.js':{nativeAdapter:()=>({apply:async (op, progress, project, approval)=>{
       calls.push({op,project,approval});
@@ -434,3 +435,88 @@ for(const http of [true,false])test('updated panel resumes a pending metadata re
  assert.equal(p.calls[0].op.projection_version,5);
  assert.equal(p.receipts[0].status,'saved');
 });
+
+for(const http of [true,false])test('updated panel resumes a search-first repair via '+(http?'HTTP':'folder'),async()=>{
+ const op={...request(),projection_version:5,search_first:true};
+ const p=await panel({...wrapped(),identity_request:undefined,search_first_request:op},async()=>({status:'saved'}),{http});
+ assert.equal(p.calls.length,1);
+ assert.equal(p.calls[0].op.search_first,true);
+ assert.equal(p.receipts[0].status,'saved');
+});
+
+test('project picker clears the previous pairing and counts even when both folders are named Ingests',async()=>{
+ const p=await panel(null,async()=>{throw Error('unexpected write');});
+ p.files['status.json']={native_project_path:path,state:'saved',snapshot_summary:{clips:789,person_bins:27,saved_at:1}};
+ await p.poll();
+ assert.match(p.elements.summary.textContent,/27 people bins/);
+ await p.click('folder'); // cancelled
+ assert.equal(p.elements['sync-mode'].textContent,'Automatic sync on');
+ assert.match(p.elements.summary.textContent,/27 people bins/);
+ const next={native_project_path:'/Annex/Ingests/Late arrival.prproj',state:'ready'};
+ p.host.selection={name:'Ingests',getEntry:async()=>({name:'bridge',isFolder:true,
+   getEntry:async name=>({read:async()=>JSON.stringify(name==='status.json'?next:null)})})};
+ await p.click('folder');
+ assert.equal(p.elements['sync-mode'].textContent,'Paused');
+ assert.equal(p.elements['native-label'].textContent,'Paired with Late arrival.prproj');
+ assert.equal(p.elements.summary.textContent,'');
+ assert.equal(p.elements.details.textContent,'');
+ assert.equal(p.elements['confirm-project'].style.display,'none');
+ assert.match(p.elements.status.textContent,/Start sync/);
+ await p.click('start');
+ assert.equal(p.elements['native-label'].textContent,'Paired with Late arrival.prproj');
+ assert.equal(p.elements.summary.textContent,'');
+ assert.equal(p.calls.length,0);
+});
+
+test('unpaired panel does not assert Premiere has no open project',()=>{
+ assert.doesNotMatch(fs.readFileSync(require.resolve('../index.html'),'utf8'),/no project open/i);
+});
+
+for(const http of [false,true]){
+ test('partial import stays actionable across idle polls and clears on recovery, HTTP='+http,async()=>{
+  const op=request();
+  op.assets=[{asset_id:'a',relative_path:'Day2/Camera.mov'}];
+  const missed={asset_id:'a',reason:'import'};
+  const readback={assets:[{},{}],skipped_assets:[missed,{reason:'edited',asset_id:'b'}]};
+  const p=await panel(op,async()=>({status:'saved',readback}),{http});
+  const verify=()=>{
+   assert.match(p.elements.status.textContent,/2 clips synced.*couldn’t import 1 clip.*Update Premiere/);
+   assert.match(p.elements.details.textContent,/Day2\/Camera.mov/);
+  };
+  verify();
+  p.files['request.json']=null;
+  const state=p.files['status.json']={native_project_path:path,state:'saved',
+   snapshot_summary:{clips:2,skipped_assets:[{...missed,name:'Day2/Camera.mov'}]}};
+  for(let i=0;i<100;i++)await p.poll(2000);
+  verify();
+  state.snapshot_summary={clips:3};
+  await p.poll(2000);
+  assert.equal(p.elements.status.textContent,'Saved to Premiere · 3 clips synced.');
+  assert.doesNotMatch(p.elements.details.textContent,/Camera.mov/);
+ });
+ test('preview failure records diagnostic values, stays calm and allows the next sync, HTTP='+http,async()=>{
+  const preview={initial:0,observed:0,start:12,requested:12,accepted:false,attempts:3};
+  const p=await panel({...request(),command:{kind:'reveal'}},async op=>{
+   if(op.command)throw Object.assign(Error('Could not seek source clip'),{preview});
+   return {status:'saved',readback:{assets:[{}]}};
+  },{http});
+  const verify=()=>{
+   assert.match(p.elements.status.textContent,/watch it in the Library/);
+   assert.doesNotMatch(p.elements.details.textContent,/Error|stack|Could not seek|\.js:/);
+   assert.equal(p.elements['sync-mode'].textContent,'Automatic sync on');
+  };
+  verify();
+  assert.deepEqual(p.receipts[0].preview,preview);
+  assert.match(p.receipts[0].message,/Could not seek/);
+  if(!http)for(let i=0;i<10;i++)await p.poll(2000);
+  assert.equal(p.receipts.length,1);
+  p.files['request.json']=null;
+  p.files['status.json']={state:'cancelled',native_project_path:path,last_receipt:p.receipts[0],cancel_event:{code:'preview_failed'}};
+  await p.poll(2000);
+  verify();
+  p.files['request.json']=request(4);
+  await p.poll(2000);
+  assert.equal(p.receipts[1].status,'saved');
+  assert.equal(p.elements.status.textContent,'Saved to Premiere · 1 clip synced.');
+ });
+}

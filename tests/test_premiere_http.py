@@ -40,6 +40,15 @@ class PremiereHTTPTests(unittest.TestCase):
         self.assertEqual(queue['saved_revision'], 0)
         return pairing, queue
 
+    def test_pending_status_includes_panel_progress(self):
+        self.pair_and_queue()
+        activity = dict(stage='imports', revision=1, completed=2, total=5, at_ms=313)
+        path = self.project / '_DIT_NOTES/editorial/bridge/activity.json'
+        path.write_text(json.dumps(activity | {'other':'private'}))
+        self.assertEqual(self.request('/api/premiere/status')[1]['activity'], activity)
+        path.write_text('{')
+        self.assertIsNone(self.request('/api/premiere/status')[1]['activity'])
+
     def test_early_media_notes_and_premiere_bypass_unavailable_vector_index(self):
         from unittest.mock import patch
         from ditnotes.catalog_index import Snapshots

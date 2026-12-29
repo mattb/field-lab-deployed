@@ -1,12 +1,13 @@
+import {friendlyMessage} from './premiere-actions.js';
 import React,{useEffect,useRef,useState} from 'react';
 import {apiPath} from './multivolume.js';
-import {updateGuidance,updateFeedback,premiereStatus,searchBinChecks,unchangedClips,unchangedConflict} from './premiere-status.js';
+import {panelProgress,updateGuidance,updateFeedback,premiereStatus,searchBinChecks,unchangedClips,unchangedConflict} from './premiere-status.js';
 
 function guidance(message){
  const hint=updateGuidance(message);if(hint)return hint;
  if(/paired project was replaced by a different Premiere project/i.test(message))return 'Open the paired project and the updated Field Lab panel in Premiere. Keep automatic sync on while Field Lab checks your clips.';
  if(/Requires locked access/i.test(message))return 'Open the Field Lab panel in Premiere, then choose Retry sync here.';
- return message;
+ return friendlyMessage(message,'Check the project in Premiere and try again.');
 }
 
 function conflictValue(value){
@@ -91,7 +92,10 @@ export function PremiereBridge({apiBase=''}){
   const response=await fetch(apiPath(apiBase,'/api/premiere/status'),{cache:'no-store',signal:signal?AbortSignal.any([signal,AbortSignal.timeout(15000)]):AbortSignal.timeout(15000)});
   if(version!==pollVersion.current)return;
   const value=await response.json();if(!response.ok)throw Error(value.error||'Premiere status unavailable');
-  if(version===pollVersion.current){setState(value);setPollError('');}
+  if(version===pollVersion.current){
+   setState(value);setPollError('');
+   if(value.last_receipt||value.saved_revision||panelProgress(value))setPair(null);
+  }
  }
  useEffect(()=>{const abort=new AbortController();let timer;
   async function poll(){try{await refresh(abort.signal);}catch(e){if(!abort.signal.aborted)setPollError(e.message);}finally{if(!abort.signal.aborted)timer=setTimeout(poll,2500);}}
@@ -131,7 +135,7 @@ export function PremiereBridge({apiBase=''}){
  );
  const feedback=updateFeedback(state,request,pollError);
  const journal=!pending&&!request?.preparing&&!pollError&&state?.journal?.error;
- const issue=error||(display.attention&&journal);
+ const issue=error||(/^Reconnect the footage drive/.test(journal)&&journal);
  const summary=state?.snapshot_summary;
  return <section className="premiere-bridge" aria-label="Premiere synchronization">
   <button className="premiere-status-button" aria-expanded={open} onClick={()=>{if(open&&!busy)setRequest(null);setOpen(v=>!v);}}>
@@ -142,7 +146,7 @@ export function PremiereBridge({apiBase=''}){
   {open&&<div className="premiere-controls">
    {issue?<p role="alert">{guidance(issue)}</p>:feedback&&<p role="status"><strong>{feedback}</strong></p>}
    {state?.paired?<><p>{state.native_project_path?.split('/').pop()}</p>
-    {summary?.saved_at>0&&!held&&<p>Last save · {summary.clips} {summary.clips===1?'clip':'clips'} · {summary.tag_bins} tag {summary.tag_bins===1?'bin':'bins'}
+    {summary?.saved_at>0&&!held&&<p>Last Library update · {summary.clips} {summary.clips===1?'clip':'clips'} synced · {summary.tag_bins} tag {summary.tag_bins===1?'bin':'bins'}
      {summary.person_bins>0&&` · ${summary.person_bins} ${summary.person_bins===1?'person bin':'People bins'}`}</p>}
     {summary?.person_bins>0&&!held&&<p>In Premiere’s Project panel, open <strong>Field Lab → People</strong>.</p>}
     {!pending&&<button disabled={busy} onClick={()=>action('queue')}>{request?.preparing?'Preparing update…':'Update Premiere'}</button>}
@@ -162,7 +166,7 @@ export function PremiereBridge({apiBase=''}){
     </details>
     </details>
    </>:<><label>Premiere project path<input value={path} onChange={e=>setPath(e.target.value)} placeholder="/…/Shoot.prproj"/></label><button disabled={busy||!path.trim()} onClick={()=>action('prepare',{native_project_path:path.trim()})}>Pair Premiere project</button></>}
-   {pair&&<p>In Premiere, choose this Field Lab project folder once.</p>}
+   {pair&&<p>In Premiere, open the Field Lab panel and choose this Library’s folder.</p>}
   </div>}
  </section>;
 }

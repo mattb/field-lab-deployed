@@ -20,6 +20,22 @@ class FieldReliability(unittest.TestCase):
         finally:
             with_connection.close()
 
+    def test_people_timings_report_server_work_with_no_names_or_identifiers(self):
+        self.assertEqual(self.get('/api/browse')[0], 200)
+        self.assertEqual(self.get('/api/people/review?summary=1')[0], 200)
+        code, raw = fixture.API.request(self, '/api/people/assign', dict(content_id='sha', name='Private Person'))
+        self.assertEqual(code, 200, raw)
+        self.assertEqual(self.get('/api/people/review?content_id=sha')[0], 200)
+        status, _, report = self.get('/api/diagnostics')
+        self.assertEqual(status, 200)
+        rows = json.loads(report)['people_timings']
+        self.assertEqual([r['category'] for r in rows], ['browse','people/summary','people/assign','people/clip'])
+        for row in rows:
+            self.assertEqual(row['status'],200)
+            self.assertLessEqual(row['result_ready_ms'],row['milliseconds'])
+        self.assertNotIn(b'Private Person',report)
+        self.assertNotIn(json.loads(raw)['person_id'].encode(),report)
+
     def test_poll_does_not_repeat_large_payload_or_miss_discovery(self):
         code, tag, raw = self.get('/api/catalog')
         self.assertTrue(tag)

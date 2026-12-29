@@ -39,3 +39,16 @@ test('lost HTTP acknowledgement keeps the same command intent across retries, sc
  assert.equal(storage.getItem(key),'intent-after-success');
  assert.equal(commandAttemptKey(null,'selects',payload),null);
 });
+
+test('a failed preview releases the button without exposing host errors or implying a save',()=>{
+ const message='Error: Could not seek source clip\n at Object.execute (/Users/test/commands.js:24:340)';
+ for(const status of ['error','cancelled']){
+  const result=nativeCommandState({status,message});
+  assert.equal(result.terminal,status==='cancelled');
+  assert.match(result.message,/try the preview again/);
+  assert.doesNotMatch(result.message,/Users|Error|saved/);
+ }
+ const reason='Premiere couldn’t show this preview. Try Open preview in Premiere again.';
+ assert.deepEqual(nativeCommandState({status:'cancelled',message:reason}),{terminal:true,message:reason});
+ assert.equal(nativeCommandState({status:'saved'}).message,'Preview opened in Premiere');
+});

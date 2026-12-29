@@ -29,6 +29,9 @@ def handle(handler, head=False):
                     api.authorize(token)
                 worker = getattr(handler.server, 'premiere_worker', None)
                 result = api.status() | {'journal': worker.status() if worker else None}
+                if result['pending']:
+                    from .diagnostics import panel_activity
+                    result['activity'] = panel_activity(api.project)
             elif path == 'operation':
                 if authorization:
                     api.authorize(token)

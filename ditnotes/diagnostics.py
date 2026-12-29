@@ -198,6 +198,17 @@ def osmo_summary(values):
             if type(values.get(k)) is t}
 
 
+def preview_summary(value):
+    """Keep timing evidence without exposing clip names, source paths or exceptions."""
+    if not isinstance(value, dict):
+        return {}
+    result = {key: value[key] for key in ('initial', 'observed', 'start', 'requested', 'attempts')
+              if type(value.get(key)) in (int, float) and -1e9 < value[key] < 1e9}
+    if isinstance(value.get('accepted'), bool):
+        result['accepted'] = value['accepted']
+    return result
+
+
 def premiere_summary(status):
     pending = status.get('pending') or []
     first = pending[0] if pending else {}
@@ -236,6 +247,8 @@ def premiere_summary(status):
                                  if isinstance(row, dict) and row.get('reason') in CLIP_REASONS)
                 if counts:
                     result[key] = clip_issues(dict(counts=counts, issues=rows))
+    if preview := preview_summary(receipt.get('preview')):
+        result['preview'] = preview
     build = receipt.get('plugin_build')
     if isinstance(build,dict):
         result['plugin_build'] = {k:v for k,v in build.items() if k in ('native','main','commands','plugin_version')
@@ -301,6 +314,13 @@ def audio_summary(assets):
 CLEANUP_ISSUES = ('busy', 'database', 'storage', 'selection', 'mismatch', 'review', 'project', 'session')
 
 
+# The navigation response supplies the name directory as well as folders.
+PEOPLE_ACTIONS = ('assign','unassign','name','combine','combine-many','detach','note','undo',
+                  'review','reject','merge','split')
+PEOPLE_CATEGORIES = ('people','browse','people/clip','people/details','people/matches','people/summary') + tuple(
+    'people/' + action for action in PEOPLE_ACTIONS)
+
+
 def prior_session(data):
     # Rebuild from allowed fields even on reload. Never forward arbitrary disk content.
     def clean(row, numbers, options):
@@ -315,12 +335,15 @@ def prior_session(data):
     result['failures'] = [clean(f, ('at','sqlite_code','line','open_files_estimate','file_limit','threads'),
         {'issue':ISSUES,'component':('metadata','indexer','premiere','http')}) for f in data['failures'][-8:]]
     result['edits'] = [clean(e, ('at','status','milliseconds'), {'issue':ISSUES,
-        'category':('people','people/name','people/note','people/combine','people/combine-many','people/detach',
-                    'people/undo','metadata','asset-tags','tags/manage','annotation')}) for e in data['edits'][-8:]]
+        'category':PEOPLE_CATEGORIES + ('metadata','asset-tags','tags/manage','annotation')}) for e in data['edits'][-8:]]
+    result['people_timings'] = [clean(row, ('at','status','milliseconds','result_ready_ms'),
+        {'category':PEOPLE_CATEGORIES, 'issue':ISSUES}) for row in data.get('people_timings', [])[-8:]]
     result['premiere'] = clean(data['premiere'], ('at','desired_revision','applied_revision','saved_revision','paired',
                                'imported_assets_count','skipped_bins_count'),
                                {'issue':ISSUES,'last_receipt_issue':ISSUES,'failure_step':('create_bin',)})
     result['premiere'].update(_counts(data['premiere'], ('membership_only_count',)))
+    if preview := preview_summary(data['premiere'].get('preview')):
+        result['premiere']['preview'] = preview
     if issues := metadata_issues(data['premiere'].get('metadata_issues'), history=True):
         result['premiere']['metadata_issues'] = issues
     if bins := bin_membership(data['premiere'].get('bin_membership'), history=True):
@@ -354,6 +377,7 @@ class Diagnostics:
         self.progress = deque(maxlen=30)
         self.events = deque(maxlen=80)
         self.edits = deque(maxlen=20)
+        self.people_timings = deque(maxlen=48)
         self.premiere = None
         self.duplicates = None
         self.cleanup = deque(maxlen=8)
@@ -398,7 +422,8 @@ class Diagnostics:
             self.dirty.clear()
             with self.lock:
                 summary = dict(started=self.started_at, at=int(time.time()), failures=list(self.failures),
-                               edits=list(self.edits), cleanup=list(self.cleanup), premiere=self.premiere or {}, audio=self.audio or {},
+                               edits=list(self.edits), people_timings=list(self.people_timings),
+                               cleanup=list(self.cleanup), premiere=self.premiere or {}, audio=self.audio or {},
                                progress=self.progress[-1] if self.progress else {})
             try:
                 atomic_json(self.path, self.sessions + [prior_session(summary)])
@@ -434,7 +459,7 @@ class Diagnostics:
             elif url.query.startswith('listen='):
                 category = 'media/clean'
         with self.lock:
-            if category == 'people' and parts[3:4] and parts[3] in ('name','combine','combine-many','detach','note','undo','review'):
+            if category == 'people' and parts[3:4] and parts[3] in PEOPLE_ACTIONS:
                 category += '/' + parts[3]
                 if category == 'people/review':
                     query = parse_qs(url.query)
@@ -444,12 +469,17 @@ class Diagnostics:
                         category = 'people/matches' if query.get('matches') == ['1'] else 'people/details'
                     elif query.get('summary') == ['1']:
                         category = 'people/summary'
+            request.people_result_ready = None
             self.active[id(request)] = (request.command, category, time.monotonic())
 
     def response(self, request, value, code):
         if not isinstance(value,dict):
             return
         path = urlsplit(request.path).path
+        if '/api/people/' in path or path.endswith('/api/browse'):
+            # Called before JSON encoding and socket writes. Compare with the
+            # complete request duration to distinguish server work from delivery.
+            request.people_result_ready = time.monotonic()
         if path in ('/api/inventory','/api/catalog','/api/shoot/catalog') and code == 200 and 'assets' in value:
             summary = audio_summary(value['assets'] or [])
             with self.lock:
@@ -507,6 +537,16 @@ class Diagnostics:
             self.samples.append((method, category, getattr(request, 'response_code', 0),
                                  round(1000 * (time.monotonic() - start))))
             _, _, code, ms = self.samples[-1]
+            if category in PEOPLE_CATEGORIES:
+                row = dict(at=int(time.time()), category=category, status=code, milliseconds=ms)
+                if request.people_result_ready is not None:
+                    row['result_ready_ms'] = round(1000 * (request.people_result_ready - start))
+                issue = getattr(request,'support_issue',None)
+                if issue in ISSUES:
+                    row['issue'] = issue
+                self.people_timings.append(row)
+                if issue or code >= 400 or ms >= 5000:
+                    self.dirty.set()
             if category == 'shoot' and code == 404:
                 return
             if method == 'POST' or code >= 400 or not code or ms >= 5000:
@@ -551,6 +591,7 @@ class Diagnostics:
             progress = list(self.progress)
             events = list(self.events)
             edits = list(self.edits)
+            people_timings = list(self.people_timings)
             audio = self.audio
             duplicates = self.duplicates
             cleanup = list(self.cleanup)
@@ -573,7 +614,7 @@ class Diagnostics:
             except OSError:
                 report[key+'_free_bytes'] = None
         worker = getattr(server,'premiere_worker',None)
-        report.update(schema=2, previous_sessions=self.sessions, history_write_failed=self.write_failed, resources=resources(), recent_edits=edits, failures=failures,
+        report.update(schema=2, previous_sessions=self.sessions, history_write_failed=self.write_failed, resources=resources(), recent_edits=edits, people_timings=people_timings, failures=failures,
                       duplicates=duplicates, duplicate_cleanup=cleanup, audio=audio, events=events, last_observed_change_at=changed,
                       workers={key:thread.is_alive() for key,thread in getattr(server,'support_threads',{}).items()})
         published = getattr(getattr(worker,'bridge',None),'support_snapshot',None)

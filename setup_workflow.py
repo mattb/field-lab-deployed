@@ -12,16 +12,30 @@ def api(action,**values):
     query='&'.join(quote(k,safe='')+'='+quote(json.dumps(v,separators=(',',':')) if not isinstance(v,str) else v,safe='') for k,v in values.items())
     subprocess.run(['/usr/bin/open','offshoot://'+action+('?' +query if query else '')],check=True)
     deadline=time.monotonic()+12
+    result=None
     while time.monotonic()<deadline:
         if log.exists() and log.stat().st_mtime_ns!=before:
             result=log.read_text().strip()
-            if not result:
-                time.sleep(.05);continue
+            # The response file can briefly contain the command or mainview.
+            # Do not resend the action while OffShoot is still processing it.
             if result=='success':return
-            if result=='mainview':raise RuntimeError('Select Disks in OffShoot, close Settings/dialogs, then run Setup again')
-            raise RuntimeError('OffShoot rejected '+action+': '+result)
         time.sleep(.05)
+    if result=='mainview':raise RuntimeError('Select Disks in OffShoot, close Settings/dialogs, then run Setup again')
+    if result and result!=action:raise RuntimeError('OffShoot rejected '+action+': '+result)
     raise RuntimeError('OffShoot did not acknowledge '+action+'; close any open dialogs and run Setup again')
+
+def destination_layout(config):
+    # OffShoot accepts a destination folder on the startup disk, but rejects
+    # the APFS Data mount itself. Keep the same dated layout on both.
+    pattern='{YYYY}{MM}{DD}/{Source Name}-{Counter}'
+    if config['volume_mount']=='/System/Volumes/Data':
+        project=Path(config['ingest_root'])
+        users=Path('/System/Volumes/Data/Users')
+        if project.is_relative_to(users) and users.samefile('/Users'):
+            project=Path('/Users')/project.relative_to(users)
+        return str(project),pattern
+    return config['volume_mount'],config['ingest_folder'].rstrip('/')+'/'+pattern
+
 
 def compile_hooks(home):
     output=home/'shared/runtime/offshoot-hooks';output.mkdir(parents=True,exist_ok=True)
@@ -58,6 +72,7 @@ def main():
     readiness=json.loads(check.stdout)
     if check.returncode or not readiness['ready']:raise RuntimeError('Offline assets are incomplete; run prepare-offline before field use')
     project=Path(c['ingest_root']);project.mkdir(parents=True,exist_ok=True)
+    verify_volume(c)  # Check the worker's actual destination before changing OffShoot.
     counters=[int(m.group(1)) for p in project.glob('*/*') if p.is_dir() and (m:=re.search(r'-(\d+)$',p.name))]
     # Retain counters even when media has moved or earlier rolls live elsewhere.
     domain=info['CFBundleIdentifier']
@@ -74,7 +89,7 @@ def main():
     old_hooks=home/'shared/runtime/offshoot-hooks'
     if old_hooks.is_dir():shutil.copytree(old_hooks,backup/'offshoot-hooks')
     hooks=compile_hooks(home)
-    preset=json.loads((ROOT/'offshoot/Verified Ingest.hedge').read_text());preset[0]['counter']=counter; preset[0]['folderPattern']=c['ingest_folder'].rstrip('/')+'/{YYYY}{MM}{DD}/{Source Name}-{Counter}'
+    preset=json.loads((ROOT/'offshoot/Verified Ingest.hedge').read_text());preset[0]['counter']=counter; destination,preset[0]['folderPattern']=destination_layout(c)
     target=Path.home()/'Library/Preferences/Hedge/Presets/Verified Ingest.hedge'
     if target.exists():
         shutil.copy2(target,backup/target.name)
@@ -86,7 +101,7 @@ def main():
         api('reloadPresets')
         api('setPreferences',preferences={'SFIDefaultsCurrentOrganizePreset':'Verified Ingest'})
         api('reset',type='destinations')
-        api('setDestination',path=c['volume_mount'])
+        api('setDestination',path=destination)
     except Exception as error:
         atomic_json(backup/'failure.json',{'error':str(error),'partial_configuration_possible':True})
         raise RuntimeError('OffShoot configuration did not finish; settings may be partially applied. Preserve cards. Backup: '+str(backup)+'. '+str(error)) from error

@@ -1,5 +1,5 @@
 'use strict';
-const BUILD_ID='commands-0de46a99b0a5';
+const BUILD_ID='commands-5d3a3b74edff';
 // Bounded native navigation/selects. This path never refreshes source metadata.
 const {stable}=require('./native-values.js');
 function commandAdapter(ppro,helpers){
@@ -9,6 +9,56 @@ function commandAdapter(ppro,helpers){
  async function layout(sequence){const rows=[];for(const [kind,count,get]of [['video','getVideoTrackCount','getVideoTrack'],['audio','getAudioTrackCount','getAudioTrack']]){for(let track=0;track<await sequence[count]();track++){const nativeTrack=await sequence[get](track);for(const item of nativeTrack.getTrackItems(1,false)){const source=castClip(await item.getProjectItem());if(!source)continue;rows.push({kind,track,path:await source.getMediaFilePath(),start:(await item.getStartTime()).seconds,end:(await item.getEndTime()).seconds,source_start:(await item.getInPoint()).seconds,source_end:(await item.getOutPoint()).seconds,item});}}}return rows;}
  function plain(rows){return rows.map(({item,...row})=>row).sort((a,b)=>a.kind.localeCompare(b.kind)||a.track-b.track||a.start-b.start);}
  function sameLayout(actual,expected){const a=plain(actual),b=plain(expected);return a.length===b.length&&a.every((r,i)=>r.kind===b[i].kind&&r.track===b[i].track&&r.path===b[i].path&&['start','end','source_start','source_end'].every(k=>close(r[k],b[i][k])));}
+ async function openSource(clip,asset,requested){
+  const monitor=ppro.SourceMonitor,item=projectItem(clip);
+  if(!await monitor.openProjectItem(item))throw Error('Open the clip in Premiere and try the preview again.');
+  const preview={initial:null,observed:null,start:0,requested,accepted:null,attempts:0};
+  try{
+   const media=await clip.getMedia();
+   const start=(await (media.getStart?.()??media.start))?.seconds;
+   if(Number.isFinite(start))preview.start=start;
+  }catch{} // Older hosts only expose clip-relative time.
+  async function ready(){
+   if(!monitor.getProjectItem)return true;
+   try{
+    const active=await monitor.getProjectItem();
+    if(!active)return false;
+    if(active===item)return true;
+    if(active.getId&&item.getId)return String(await active.getId())===String(await item.getId());
+    return await castClip(active)?.getMediaFilePath()===asset.path;
+   }catch{return false;}
+  }
+  // Opening a clip in 27 can finish before the monitor accepts a seek.
+  // Its actual playhead position is authoritative even on a false return.
+  let offset=0,loaded=false;
+  for(const delay of [0,40,80,160,320,500]){
+   if(delay){await new Promise(resolve=>setTimeout(resolve,delay));await checkpoint(true);}
+   if(!await ready()){
+    if(loaded)break; // The editor switched to a different source.
+    continue;
+   }
+   loaded=true;
+   try{
+    const before=(await monitor.getPosition())?.seconds;
+    if(!Number.isFinite(before))continue;
+    if(preview.initial===null){
+     preview.initial=before;
+     // Only use source timecode when the reading cannot be clip-relative.
+     if((before<0||before>asset.duration)&&before>=preview.start&&before<=preview.start+asset.duration)offset=preview.start;
+    }
+    const target=requested+offset;
+    preview.observed=before;
+    if(close(before,target))return;
+    preview.attempts++;
+    preview.accepted=await monitor.setPosition(tick(target));
+    preview.observed=(await monitor.getPosition())?.seconds;
+    if(close(preview.observed,target)&&await ready())return;
+   }catch{} // Premiere may still be loading the source.
+  }
+  const error=Error('Choose the moment in the Library and try the preview again.');
+  error.preview=preview;
+  throw error;
+ }
  async function execute(project,e){const command=e.command;if(!command||!['reveal','selects'].includes(command.kind)||!Array.isArray(command.ranges)||!command.ranges.length||command.ranges.length>200||(command.kind==='reveal'&&command.ranges.length!==1))throw Error('Invalid native command');const assets=new Map(e.assets.map(a=>[a.asset_id,a]));for(const r of command.ranges){const a=assets.get(r.asset_id);if(!a||!Number.isFinite(r.start)||!Number.isFinite(r.end)||r.start<0||r.end<=r.start||r.end>a.duration+0.001)throw Error('Invalid native source range');}
  const root=await project.getRootItem();
  const {managed,external,ambiguous}=await helpers.resolveTree(root,e,checkpoint,true);
@@ -21,7 +71,14 @@ function commandAdapter(ppro,helpers){
  }
  for(const range of command.ranges){const clip=nativeAssets.get(range.asset_id);if(!clip||await clip.getMediaFilePath()!==assets.get(range.asset_id).path)throw Error('The native source item is missing or changed');}
  const report={assets:e.assets.map(a=>({asset_id:a.asset_id,path:a.path})),native_project_guid:String(project.guid),command};
- if(command.kind==='reveal'&&helpers.sourceSeek!==false&&typeof ppro.SourceMonitor.setPosition==='function'){const range=command.ranges[0];if(!await ppro.SourceMonitor.openProjectItem(projectItem(nativeAssets.get(range.asset_id))))throw Error('Could not open source clip');if(!await ppro.SourceMonitor.setPosition(tick(range.start)))throw Error('Could not seek source clip');if(!close((await ppro.SourceMonitor.getPosition()).seconds,range.start))throw Error('Source seek readback failed');report.navigation={mode:'source',asset_id:range.asset_id,seconds:range.start};if(!await project.save())return {status:'applied',message:'Opened source; project save did not complete',readback:report};return {status:'saved',readback:report};}
+ if(command.kind==='reveal'&&helpers.sourceSeek!==false&&typeof ppro.SourceMonitor.setPosition==='function'){
+  const range=command.ranges[0];
+  await openSource(nativeAssets.get(range.asset_id),assets.get(range.asset_id),range.start);
+  report.navigation={mode:'source',asset_id:range.asset_id,seconds:range.start};
+  await checkpoint(true);
+  // Source navigation is complete. Leave the editor’s unsaved work alone.
+  return {status:'saved',readback:report};
+ }
  // Older hosts cannot seek the Source Monitor. A full-context preview sequence
  // keeps source offsets intact and places the sequence playhead at the result.
  async function saveOwnership(sequence,value){const sequenceItem=await sequence.getProjectItem(),meta=await metadata(sequenceItem);transact(project,[metaAction(sequenceItem,meta.doc,{FieldLabProjectId:e.project_id,FieldLabManifest:JSON.stringify(value)})],'Field Lab: own generated sequence');let persisted=false;for(let attempt=0;attempt<61;attempt++){const read=await metadata(sequenceItem);if(read.read('FieldLabProjectId')===e.project_id&&read.read('FieldLabManifest')===JSON.stringify(value)){persisted=true;break;}if(attempt<60)await new Promise(resolve=>setTimeout(resolve,50));}if(!persisted)throw Error('Generated sequence ownership readback failed');}

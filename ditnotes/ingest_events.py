@@ -32,9 +32,24 @@ class IngestDriveUnavailable(RuntimeError):
     """A temporary blocker with a message the operator can act on."""
 
 
+DATA_VOLUME = Path('/System/Volumes/Data')
+
+
+def ingest_destination(path, config):
+    """OffShoot may report the Finder spelling of the APFS Users firmlink."""
+    path = Path(path)
+    if config.get('volume_mount') == str(DATA_VOLUME) and path.is_relative_to('/Users'):
+        if (DATA_VOLUME / 'Users').samefile('/Users'):
+            return DATA_VOLUME / path.relative_to('/')
+    return path
+
+
 def mounted_ingest_drive(path):
     mount = Path(path)
     try:
+        # Data is a fixed macOS mount and can share st_dev with its parent.
+        if mount == DATA_VOLUME and mount.is_dir() and not mount.is_symlink():
+            return mount.stat().st_dev
         if mount.parent == Path('/Volumes') and not mount.is_symlink() and mount.is_dir():
             device = mount.stat().st_dev
             if device != mount.parent.stat().st_dev:
@@ -122,7 +137,9 @@ def validate_event(event, config, volume_probe=None):
     destination = Path(_required(event, 'destinationPath'))
     if not destination.is_absolute():
         raise RejectedEvent('destination_must_be_absolute')
-    destination = destination.resolve(strict=True)
+    destination = ingest_destination(destination.resolve(strict=True), config)
+    if str(destination) != event[PREFIX + 'destinationPath']:
+        event = {**event, PREFIX + 'destinationPath': str(destination)}
     if root == mount or not root.is_relative_to(mount):
         raise RejectedEvent('ingest_root_must_be_subfolder_of_volume')
     if destination == root or not destination.is_relative_to(root):

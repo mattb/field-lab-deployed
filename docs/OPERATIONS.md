@@ -112,6 +112,8 @@ Double-click **Field Lab AI Progress** to check the current step. Folder discove
 
 Premiere can import clips once their durations are available. Field Lab saves new footage first so you can start cutting while it adds details. If you switch projects, sync resumes when you return. You can rename clips and move bins. Field Lab leaves your edits in place. The first update can contain just the footage and your notes. Later updates add transcripts and AI markers as they become available. If AI pauses, you can keep watching footage and writing notes. Leave the paired Field Lab panel open with automatic sync enabled. If Premiere was closed, let it save the pending revision and catch up with subsequent changes. Check the saved revision and clip count. Open **Details** for any clips left unchanged. If you edited them yourself, carry on. To try again after reconnecting footage, open **Field Lab Library** on the Desktop, click the Premiere status at the top right and choose **Update Premiere**.
 
+If Premiere skips a file, the Library shows its name. Other clips keep updating. Once Premiere can open that file, choose **Update Premiere** to retry it. **Open preview in Premiere** moves the Source Monitor to the selected moment and leaves your timeline alone on Premiere 2027.
+
 ### DJI Osmo 360
 
 Open **Field Lab Library** on the Desktop, expand **Files** and choose the date and Osmo card. Each .OSV recording appears once. Keep the matching .LRF beside it for playback, AI highlights and transcripts. Drag the picture or use the arrow keys to look around, use + and − to zoom and choose **Reset view** to return to the starting direction. Notes use the recording time.
@@ -205,3 +207,9 @@ For an update that also changes to date-filter backups, use [recipient adoption]
 When a primary fills, follow [multi-primary cutover](MULTI-PRIMARY.md) using the repository's cutover skill. `primary` records UUID-owned roots and per-primary CCC sets; `cutover` coordinates a durable pending intent, supported OffShoot setup/readback, Backup binding, explicit validation and operator acceptance. Registration or reconnecting an old disk never selects it for ingest. Normal startup is blocked during a pending handover; start validation with `cutover validate`, stop it before `accept`/`finish`, then restart explicitly.
 
 The shoot library keeps derived metadata, indices and still previews on the laptop so disconnected primaries stay searchable in the same Orama architecture. Originals remain on each volume; cached offline data is readonly. Person ownership remains per-primary. Preserve `shared/shoot.json`, per-primary assignment ledgers and library caches. This state requires `multi_primary: 1`; older unsupported writers cannot safely roll back into it. CCC remains the only backup copy engine; its tasks read the original primary roots directly. Configure/read back task endpoints and filters in supported CCC UI, never private app files.
+
+### Using the internal Mac drive
+
+For a local shoot, select the mounted Data volume at `/System/Volumes/Data` and a relative destination such as `Users/your-account/Movies/Shoot/Ingests`. Use the actual account name. Open the same folder in Finder under Movies. Field Lab recognizes both spellings of this location. Check the destination shown in OffShoot before a transfer. A second folder on this Mac does not provide a separate backup.
+
+The doctor command reports software readiness separately. Overall readiness requires a configured, accessible ingest folder. Test a real transfer and a fresh Premiere save separately.

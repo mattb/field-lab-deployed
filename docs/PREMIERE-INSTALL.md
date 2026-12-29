@@ -14,7 +14,7 @@ Adobe recommends UDT to create CCX rather than assembling the ZIP manually. This
 Run from the reviewed checkout with a numeric version greater than the currently installed plugin. Use the same application home throughout; defaults below are portable.
 
 ```sh
-bash deploy/bootstrap.sh premiere stage --version 0.1.16
+bash deploy/bootstrap.sh premiere stage --version 0.1.19
 ```
 
 This copies only an allowlist of runtime files and licenses into `shared/premiere/candidates/CANDIDATE_ID/plugin/`, changes only the staged manifest version, checks independently stamped module hashes, and seals every file. Preparation is resumable and does not change the loaded plugin or active app. The JSON response prints the exact staged `manifest` path and recommended `package_output` folder.
@@ -87,3 +87,14 @@ After a native metadata mapping change, the backend's deliberate projection-vers
 ## Verification boundaries
 
 The installer is local and deterministic. Adobe licensing/host installation remains a separate prerequisite; universal fresh-machine and physically disconnected-network behavior is not established by unit tests. The integration trial records actual Adobe SDK package creation, UPIA results, native build receipt, update behavior and preserved metadata separately. No GitHub release or Adobe Marketplace publication is implied by any command here.
+
+## Local acceptance before publishing
+
+Use the production installer and Adobe's normal plugin registration on a development Mac. For local trials, use the next unused numeric version in the stage command. This version identifies a local CCX only. Leave the repository version, release tag and published installer unchanged. If the code changes, stage the next unused number. Record the exact candidate ID, version and hashes. Never give two different packages the same number.
+
+1. Prepare and activate the source under test with the normal bootstrap commands. Compare the installed release manifest with the checkout before reporting results. Configure the test destination and verify OffShoot as in OPERATIONS.md.
+2. Stage, package and install as above. Staging changes only the manifest version and formatting. Verify the packaged runtime against the checkout and Adobe registration. Use the installed panel's Details → Check Premiere to compare host and all three module IDs, then verify a fresh saved receipt.
+3. Use actual OffShoot verification, the Desktop Library, and the installed panel. Open the saved project again and inspect real bin contents, transcripts and synced tracks. Repeat with previously imported media, edited clips and queued changes. Report installation, save and membership outcomes separately.
+4. On release approval, promote the tested CCX unchanged when the final manifest and runtime match. Otherwise build and test a new candidate. Never replace a published artifact.
+
+A developer-loaded adapter, generated bridge requests or a hand-written transfer receipt cannot establish field acceptance.

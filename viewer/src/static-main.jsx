@@ -1,3 +1,4 @@
+import {RecordingTime} from './RecordingTime.jsx';
 import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {LibraryTitle} from './LibraryTitle.jsx';
 import {createRoot} from 'react-dom/client';
@@ -48,7 +49,7 @@ function AssetDetail({asset,assets,documents,browse,jump,onSeek,onOpen}){
  if(!asset)return <p className="static-empty">Select a file.</p>;
  const notes=documents.filter(d=>d.assetId===asset.id&&d.kind==='operator'),tags=(browse.tags||[]).filter(t=>(t.contents||[]).includes(asset.content_id||asset.id));
  const url=playbackUrl(asset),Media=asset.kind==='audio'?'audio':'video';
- return <article className="static-detail"><h2>{asset.name}</h2><p className="static-path">{asset.relative_path}</p>{tags.length>0&&<div className="static-tags" aria-label="Tags">{tags.map(t=><span key={t.id}>{t.name}</span>)}</div>}
+ return <article className="static-detail"><h2>{asset.name}</h2><RecordingTime asset={asset}/><p className="static-path">{asset.relative_path}</p>{tags.length>0&&<div className="static-tags" aria-label="Tags">{tags.map(t=><span key={t.id}>{t.name}</span>)}</div>}
  {url?<Media key={asset.id} ref={media} src={url} controls preload="metadata" onLoadedMetadata={()=>{if(media.current)media.current.currentTime=Math.min(jump?.seconds||0,asset.duration||Infinity);}} onError={()=>setError('This media cannot be played in this browser.')}/>:<p>{!hasCleanAudio(asset)?'Timecode only. No microphone track.':'Media unavailable.'}</p>}{error&&<p role="alert">{error}</p>}
  {hasMics&&<TranscriptSources asset={asset} links={links} source={source?.id} onChange={id=>{setSourceId(id);setTab('transcript');}}/>}
  {url&&mic&&<MicPlayer key={asset.id+':'+mic.key} link={mic} mediaRef={media} standalone/>}

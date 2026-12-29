@@ -1,5 +1,5 @@
 'use strict';
-const BUILD_ID='main-f6042bf31a80';
+const BUILD_ID='main-bf745459b439';
 const ppro=require('premierepro');
 const {storage,xmp,host}=require('uxp');
 const version=String(host?.version||'0').split('.').map(Number);
@@ -25,6 +25,23 @@ const reasonLabels=new Map([
  ['offline','Media is offline'],['metadata','Clip details are unavailable'],
  ['alias','Could not identify the original clip'],['import','Premiere couldn’t import this file']
 ]);
+function pairedLabel(path){
+ el('native-label').textContent=path?'Paired with '+path.split('/').pop():'';
+}
+function resetDestination(projectName,path){
+ lastSaved=waitingForProject=previousActivity=null;
+ offerConfirmation();
+ el('project-label').textContent=projectName;
+ el('folder').textContent='Change project';
+ pairedLabel(path);
+ el('summary').textContent='';
+ show('');
+}
+function previewMiss(){
+ const message='Premiere couldn’t preview this moment. You can watch it in the Library.';
+ status(message);
+ show(message);
+}
 function summary(state){
  const saved=state.snapshot_summary||state.last_saved_snapshot_summary;
  const queued=(state.pending||[]).filter(op=>op.status==='queued'||op.status==='applied').length;
@@ -86,10 +103,13 @@ function showOutcome(report,request,unchanged){
   if(count)details.push(name+' · '+count.matched+' of '+count.expected+' matches confirmed'+
    (count.unexpected?' · '+count.unexpected+' additional results':''));
  }
- if(!unchanged&&partial)message.push('Saved to Premiere');
+ const missed=rows.filter(row=>row.reason==='import');
+ if(missed.length){
+  if(!unchanged&&synced&&!partial)message.push(synced+(synced===1?' clip synced':' clips synced'));
+  message.push('Premiere couldn’t import '+missed.length+(missed.length===1?' clip':' clips')+'. Open Details for filenames. Choose Update Premiere in the Library to retry');
+ }else if(!unchanged&&partial)message.push('Saved to Premiere');
  else if(!unchanged)message.push('Saved to Premiere',synced+' '+(synced===1?'clip':'clips')+' synced');
  else if(added)message.push('Saved to Premiere',added+' new '+(added===1?'clip':'clips'));
- else if(rows.length&&rows.every(row=>row.reason==='import'))message.push('No new clips added');
  else message.push('Your Premiere edits are unchanged');
  if(rows.length)details.push('Clips left unchanged in Premiere\n\n'+explainClips(rows,request));
  if(bins.length)details.push('Search bins left unchanged. Choose Update Premiere in the Library to retry.\n\n'+bins.map(b=>b.name).join('\n'));
@@ -100,8 +120,28 @@ function showOutcome(report,request,unchanged){
 async function probe(){const project=await ppro.Project.getActiveProject();const report={plugin_build:buildInfo(),host:host?.version||ppro.app?.version||'Premiere',project:project?{name:project.name,path:project.path,guid:String(project.guid)}:null,marker_comment_constant:ppro.Marker?.MARKER_TYPE_COMMENT,capabilities:{bins:!!ppro.FolderItem,markers:!!ppro.Markers,metadata:!!ppro.Metadata,transcript:!!ppro.Transcript?.importFromJSON}};show(report);return report;}
 function service(){const base=el('endpoint').value.trim();if(!/^http:\/\/127\.0\.0\.1:\d+$/.test(base))throw Error('Use a loopback local service');return base;}
 async function requestJSON(path,body){const headers={Authorization:'Bearer '+el('token').value.trim()};if(body)headers['Content-Type']='application/json';const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),8000);try{const response=await fetch(service()+path,{method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined,signal:controller.signal});const value=await response.json();if(!response.ok)throw Error(value?.error||'Local service request failed');return value;}finally{clearTimeout(timeout);}}
-async function connect(){const body=await requestJSON('/api/premiere/status');localStorage.setItem('fieldlab-endpoint',service());localStorage.setItem('fieldlab-token',el('token').value.trim());folder=null;localStorage.removeItem('fieldlab-folder');localStorage.removeItem('fieldlab-project-folder');show(body);status('Service connected');}
-async function choose(){if(timer)pause();const project=await fs.getFolder();if(!project)return;const bridge=await project.getEntry('_DIT_NOTES/editorial/bridge');if(!bridge.isFolder)throw Error('This project has no prepared Premiere bridge');folder=bridge;localStorage.setItem('fieldlab-project-folder',await fs.createPersistentToken(project));localStorage.setItem('fieldlab-folder',await fs.createPersistentToken(bridge));el('project-label').textContent=project.name;el('folder').textContent='Change project';status('Ready to sync');}
+async function connect(){const body=await requestJSON('/api/premiere/status');localStorage.setItem('fieldlab-endpoint',service());localStorage.setItem('fieldlab-token',el('token').value.trim());folder=null;localStorage.removeItem('fieldlab-folder');localStorage.removeItem('fieldlab-project-folder');resetDestination('Field Lab Library',body.native_project_path);status('Service connected');}
+// The outbox writes request.json before status.json. A new project can
+// already have work ready while the status file is still being populated.
+async function pairedPath(local){
+ try{return JSON.parse(await (await local.getEntry('status.json')).read()).native_project_path;}
+ catch{return null;}
+}
+async function choose(){
+ const project=await fs.getFolder();
+ if(!project)return;
+ const bridge=await project.getEntry('_DIT_NOTES/editorial/bridge');
+ if(!bridge.isFolder)throw Error('Choose the folder that contains your Field Lab ingests.');
+ const projectToken=await fs.createPersistentToken(project);
+ const bridgeToken=await fs.createPersistentToken(bridge);
+ const path=await pairedPath(bridge);
+ if(timer)pause();
+ folder=bridge;
+ localStorage.setItem('fieldlab-project-folder',projectToken);
+ localStorage.setItem('fieldlab-folder',bridgeToken);
+ resetDestination(project.name,path);
+ status('Choose Start sync.');
+}
 async function bridgeFolder(){if(folder)return folder;const projectToken=localStorage.getItem('fieldlab-project-folder');if(projectToken){const project=await fs.getEntryForPersistentToken(projectToken);el('project-label').textContent=project.name;el('folder').textContent='Change project';folder=await project.getEntry('_DIT_NOTES/editorial/bridge');return folder;}const saved=localStorage.getItem('fieldlab-folder');if(saved)folder=await fs.getEntryForPersistentToken(saved);return folder;}
 async function readQueue(local){
  if(local){
@@ -121,7 +161,7 @@ function progressFor(request,local){
  let identity;
  return async (stage,completed=0,total=0,info)=>{
   if(info)identity=diagnostic(info);
-  const labels={imports:'Adding clips',metadata:'Updating clip details',takes:'Syncing takes'};
+  const labels={imports:'Adding clips',tags:'Updating People and Tags',metadata:'Updating clip details',takes:'Syncing takes'};
   if(total)status(labels[stage]+' · '+completed+' of '+total);
   const now=Date.now();
   if(previousActivity?.operation_id===request.operation_id&&previousActivity.stage===stage&&
@@ -180,7 +220,7 @@ async function sync(automatic=false,approval=null){
  try{
   const local=await bridgeFolder();
   const {request:packet,state}=await readQueue(local);
-  const request=packet?.membership_request||packet?.redirect_request||packet?.identity_request||packet;
+  const request=packet?.search_first_request||packet?.membership_request||packet?.redirect_request||packet?.identity_request||packet;
   if(waitingForProject?.id!==request?.operation_id){
    waitingForProject=null;
    offerConfirmation();
@@ -189,14 +229,18 @@ async function sync(automatic=false,approval=null){
   if(automatic&&!timer)return;
   if(!request){
    lastSaved=waitingForProject=null;
-   el('native-label').textContent=state.native_project_path?'Paired with '+state.native_project_path.split('/').pop():'';
+   pairedLabel(state.native_project_path);
    summary(state);
+   if(state.state==='cancelled'&&state.cancel_event?.code==='preview_failed'){
+    if(!state.snapshot_summary?.skipped_assets?.some(row=>row.reason==='import'))return previewMiss();
+    return showOutcome(state.snapshot_summary,null,state.snapshot_summary.unchanged);
+   }
    if(state.state==='conflict'&&showHeld(state.last_receipt))return;
    if(['saved','unchanged'].includes(state.state)||(state.state==='cancelled'&&state.cancel_event?.code==='source_unavailable')){
     const report=state.snapshot_summary||state.last_saved_snapshot_summary||state.last_receipt?.readback;
     if(showOutcome(report,null,state.state==='unchanged'||report?.unchanged))return;
    }
-   show(state);status(statusMessage(state));
+   show(state.last_receipt?.preview?statusMessage(state):state);status(statusMessage(state));
    return;
   }
   projectLabel(request);
@@ -213,7 +257,7 @@ async function sync(automatic=false,approval=null){
   try{active=await ppro.Project.getActiveProject();path=active?.path;}catch{}
   if(automatic&&!timer)return;
   const name=request.native_project_path.split('/').pop();
-  el('native-label').textContent=path?'Premiere: '+path.split('/').pop():'Premiere: no project open';
+  pairedLabel(request.native_project_path);
   function waitForProject(switched=false){
    waitingForProject={id:request.operation_id,attempts:0,until:Date.now()+1500,switched:switched||waitingForProject?.switched};
    status(timer?'Sync will resume when you return to '+name+'.':'Open '+name+' and choose Start sync.');
@@ -249,7 +293,10 @@ async function sync(automatic=false,approval=null){
     else if(reason.code==='PROJECT_WAIT')status('Check the drive connection and open '+name+', then choose Check again. Field Lab will keep trying.');
     else status('Open the original '+name+', then choose Check again. Your changes are queued.');
     return;
-   }else result={status:'error',message:String(reason?.stack||reason),identity:reason.identity};
+   }else{
+    result={status:'error',message:String(reason?.stack||reason),identity:reason.identity};
+    if(request.command?.kind==='reveal'&&reason.preview)result.preview=reason.preview;
+   }
   }
   if(result.identity)result.identity=diagnostic(result.identity);
   waitingForProject=null;
@@ -258,8 +305,10 @@ async function sync(automatic=false,approval=null){
   await progress('receipt');
   await sendReceipt(receipt);
   const complete=result.status==='saved'||result.status==='unchanged';
-  lastSaved=complete?request.operation_id:null;
+  const failedPreview=request.command?.kind==='reveal'&&result.status==='error';
+  lastSaved=complete||failedPreview?request.operation_id:null;
   await progress('finished');
+  if(failedPreview)return previewMiss();
   if(held)return;
   if(complete&&!request.command&&!request.relink){
    // The previous save's counts and time no longer describe this receipt.
@@ -293,5 +342,14 @@ bind('confirm-project',()=>confirmation&&sync(false,confirmation));
 bind('recheck',()=>sync(false));
 bind('audit',async()=>{const local=await bridgeFolder();if(!local)throw Error('Choose a Field Lab project first');const paired=JSON.parse(await (await local.getEntry('status.json')).read()),active=await ppro.Project.getActiveProject();if(!active||active.path!==paired.native_project_path)throw Error('Open the paired Premiere project to audit');const report={...await adapter.audit(),plugin_build:buildInfo()};const temp=await local.createFile('audit.pending.json',{overwrite:true});await temp.write(JSON.stringify(report,null,2));await temp.moveTo(local,{newName:'audit.json',overwrite:true});show(report);status('Premiere audit saved');});bind('columns',async()=>{const result=await adapter.showColumns();localStorage.setItem('fieldlab-previous-columns',localStorage.getItem('fieldlab-previous-columns')||result.previous);show(result);status('Field Lab metadata columns added');});bind('probe',probe);bind('folder',choose);bind('connect',connect);bind('sync',sync);bind('start',()=>timer?pause():start());
 el('endpoint').value=localStorage.getItem('fieldlab-endpoint')||'http://127.0.0.1:8766';el('token').value=localStorage.getItem('fieldlab-token')||'';
-bridgeFolder().then(async local=>{if(local){try{const request=JSON.parse(await (await local.getEntry('request.json')).read());projectLabel(request?.membership_request||request?.redirect_request||request?.identity_request||request);}catch{}}
- if((local||localStorage.getItem('fieldlab-token'))&&localStorage.getItem('fieldlab-autosync')==='1')start();}).catch(error);
+bridgeFolder().then(async local=>{
+ if(local){
+  const path=await pairedPath(local);
+  if(folder!==local||timer)return;
+  pairedLabel(path);
+  if(path&&el('project-label').textContent==='Choose a project to sync')
+   projectLabel({project_root:path.split('/').slice(0,-1).join('/')});
+  status('Choose Start sync.');
+ }
+ if((local||localStorage.getItem('fieldlab-token'))&&localStorage.getItem('fieldlab-autosync')==='1')start();
+}).catch(error);

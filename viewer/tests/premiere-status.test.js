@@ -63,7 +63,7 @@ test('unchanged edits leave sync available without inventing a save',()=>{
  const first={clips:0,skipped_assets:[{asset_id:'x',reason:'import'}],saved_at:null};
  assert.equal(premiereStatus({...s,snapshot_summary:first},'').savedAt,null);
  assert.match(unchangedClips(first)[0][0],/couldn’t import/);
- assert.equal(premiereStatus({...s,snapshot_summary:first},'').title,'Premiere · no new clips added');
+ assert.equal(premiereStatus({...s,snapshot_summary:first},'').title,'Premiere · 1 clip not imported');
  const imported={...first,skipped_assets:[{asset_id:'x',reason:'metadata'}],imported_assets:['x']};
  assert.deepEqual(premiereStatus({...s,snapshot_summary:imported,last_saved_at:22},''),{
   title:'Premiere · 1 new clip saved',next:'',attention:false,savedAt:22});
@@ -129,4 +129,39 @@ test('partial metadata saves stay quiet and count Search Bin results separately 
  assert.equal(premiereStatus({...state,pending:[{}]},'').title,'1 pending for Premiere');
  assert.deepEqual(searchBinChecks({bin_membership:{tag:{expected:0,matched:0}}}),[]);
  assert.deepEqual(searchBinChecks(null),[]);
+});
+
+test('active import replaces panel prompts only while the panel is working on this request',()=>{
+ const activity={revision:7,stage:'imports',completed:0,total:8,at_ms:Date.now()};
+ const state={paired:true,state:'queued',pending:[{status:'queued',revision:7}],activity};
+ assert.equal(premiereStatus(state).next,'Importing clips…');
+ assert.equal(updateFeedback(state,null),'');
+ const quiet={...state,activity:{...activity,at_ms:Date.now()-91000}};
+ assert.equal(premiereStatus(quiet).next,'Check the project and Field Lab panel in Premiere');
+ assert.equal(updateFeedback(quiet,null),'');
+ for(const patch of [{revision:6},{stage:'toString'},{at_ms:null}]){
+  const stale={...state,activity:{...activity,...patch}};
+  assert.equal(premiereStatus(stale).next,'Waiting for Premiere panel');
+  assert.match(updateFeedback(stale,null),/panel/);
+ }
+ assert.equal(premiereStatus({...state,state:'saved',pending:[]}).next,'');
+});
+
+test('missed imports remain visible across commands until retry succeeds',()=>{
+ const skipped_assets=[{name:'Card/A.MOV',reason:'import'},{name:'B.MOV',reason:'edited'}];
+ const snapshot_summary={revision:5,clips:4,saved_at:22,skipped_assets,metadata_issues:[{}]};
+ const request={previous:4,revision:5};
+ for(const mode of ['saved','cancelled','unchanged']){
+  const state={state:mode,paired:true,snapshot_summary};
+  assert.deepEqual(premiereStatus(state),{title:'Premiere · 1 clip not imported',next:'Open to retry',attention:true,savedAt:22});
+  for(const attempt of [request,null])assert.match(updateFeedback(state,attempt),/A.MOV.*Update Premiere/);
+  assert.match(updateFeedback(state,{failed:true,message:'Reconnect the footage drive.'}),/Reconnect/);
+ }
+ skipped_assets.push({name:'C.MOV',reason:'import'});
+ const s={paired:true,state:'saved',snapshot_summary};
+ assert.match(premiereStatus(s).title,/2 clips not imported/);
+ assert.match(updateFeedback(s,request),/A.MOV and 1 more/);
+ const saved={...s,snapshot_summary:{revision:6,saved_at:24,clips:6}};
+ assert.equal(premiereStatus(saved).attention,false);
+ assert.match(updateFeedback(saved,{revision:6,previous:5}),/saved the update/);
 });

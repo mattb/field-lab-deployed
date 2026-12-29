@@ -114,6 +114,20 @@ class OffShootSetup(unittest.TestCase):
         self.assertTrue(json.loads((backup / 'failure.json').read_text())['partial_configuration_possible'])
         self.assertFalse((self.release / 'runtime/setup-receipt.json').exists())
 
+    def test_internal_destination_does_not_repeat_folder(self):
+        folder='Users/editor/Movies/Field Lab 2027/Ingests'
+        config=dict(volume_mount='/System/Volumes/Data',ingest_root='/System/Volumes/Data/'+folder,ingest_folder=folder)
+        with patch.object(Path,'samefile',return_value=True):
+            self.assertEqual(setup.destination_layout(config),('/'+folder,'{YYYY}{MM}{DD}/{Source Name}-{Counter}'))
+
+    def test_api_waits_for_final_result_without_resending(self):
+        log = self.user / 'Library/Logs/Hedge/urlSchemeResponseLog.txt'
+        log.parent.mkdir(parents=True)
+        updates=iter(['mainview','success'])
+        with patch.object(setup.Path,'home',return_value=self.user), patch.object(setup.subprocess,'run',side_effect=lambda *a,**k: log.write_text('reset')) as run, patch.object(setup.time,'sleep',side_effect=lambda _:log.write_text(next(updates))):
+            setup.api('reset',type='destinations')
+        run.assert_called_once()
+
     def test_api_waits_for_empty_ack_then_success_and_url_encodes(self):
         log = self.user / 'Library/Logs/Hedge/urlSchemeResponseLog.txt'
         log.parent.mkdir(parents=True)

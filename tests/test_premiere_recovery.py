@@ -414,6 +414,106 @@ class IdentityRecovery(unittest.TestCase):
         self.bridge.retry(later['operation_id'])
         self.assertEqual(self.poll()['base_readback']['native_project_guid'], 'original')
 
+    def test_import_failure_holds_same_path_only_until_manual_retry(self):
+        op = self.snapshot('First')
+        self.add_second_clip()
+        future = self.snapshot('New card')
+        skipped = [dict(asset_id='asset-1', reason='import')]
+        self.bridge.acknowledge(packet(op, status='unchanged', readback=dict(
+            native_project_guid='original', assets=[], skipped_assets=skipped)))
+        self.assertEqual(self.poll()['operation_id'], future['operation_id'])
+        self.assertEqual(self.request()['deferred_imports'], ['asset-1'])
+        for n in range(3):
+            op = self.poll()
+            self.assertEqual(op['deferred_imports'], ['asset-1'])
+            result = saved(op)
+            result['readback']['assets'] = [a for a in result['readback']['assets'] if a['asset_id']=='second']
+            result['readback']['skipped_assets'] = skipped
+            summary = self.bridge.acknowledge(result)['snapshot_summary']
+            self.assertEqual(summary['clips'], 1)
+            self.assertEqual(summary['skipped_assets'], [dict(skipped[0], name='clip.mp4')])
+            if n < 2:
+                self.snapshot('Edit '+str(n))
+        self.bridge.queue_snapshot(retry_skipped=True)
+        retry = self.poll()
+        self.assertNotIn('deferred_imports', retry)
+        self.assertEqual(retry['desired_hash'], op['desired_hash'])
+        self.bridge.acknowledge(saved(retry))
+        self.snapshot('After repair')
+        self.assertNotIn('deferred_imports', self.poll())
+
+    def test_restart_defers_repeated_all_import_failures_until_update(self):
+        first = self.snapshot('First')
+        def reject(op):
+            return packet(op, status='unchanged', readback=dict(native_project_guid='original',
+                assets=[], skipped_assets=[dict(asset_id='asset-1', reason='import')]))
+        self.bridge.acknowledge(reject(first))
+        for i in range(4):
+            self.snapshot('Offline change '+str(i))
+            worker = PremiereJournalWorker(self.project)
+            worker.tick()
+            pending = self.request()
+            self.assertEqual(pending['deferred_imports'], ['asset-1'])
+            worker.bridge.acknowledge(reject(pending))
+            worker.tick()
+            self.assertIsNone(self.request())
+        self.bridge.queue_snapshot(retry_skipped=True)
+        self.assertNotIn('deferred_imports', self.request())
+        self.bridge.acknowledge(saved(self.request()))
+        self.assertEqual(self.bridge.status()['snapshot_summary']['clips'], 1)
+
+    def test_renamed_import_is_eligible_again(self):
+        op = self.snapshot('First')
+        self.bridge.acknowledge(packet(op, status='unchanged', readback=dict(
+            native_project_guid='original', assets=[], skipped_assets=[dict(asset_id='asset-1', reason='import')])))
+        (self.project/'clip.mp4').rename(self.project/'new.mp4')
+        self.cat['assets'][0]['relative_path'] = 'new.mp4'
+        self.write_catalog()
+        self.snapshot('Renamed')
+        self.assertNotIn('deferred_imports', self.poll())
+
+    def test_source_navigation_completes_without_reporting_a_project_save(self):
+        state = self.bridge.acknowledge(saved(self.snapshot('First')))
+        last_save = state['last_saved_at']
+        for mode in ('source','source','preview_sequence','source'):
+            command = self.bridge.queue_command('reveal', [dict(asset_id='asset-1', start=0, end=1)])
+            receipt = saved(command)
+            receipt['readback']['navigation'] = dict(mode=mode)
+            result = self.bridge.acknowledge(receipt)
+            self.assertEqual(result['pending'], [])
+            self.assertEqual(self.bridge.operation_status(command['operation_id'])['status'], 'saved')
+            if mode == 'preview_sequence':
+                self.assertGreater(result['last_saved_at'], last_save)
+                last_save = result['last_saved_at']
+            self.assertEqual(result['last_saved_at'], last_save)
+            self.assertEqual(PremiereBridge(self.project).status()['last_saved_at'], last_save)
+
+    def test_restart_releases_old_preview_failure_but_keeps_failed_selects(self):
+        self.bridge.acknowledge(saved(self.snapshot('First')))
+        for kind, expected in [('reveal','cancelled'), ('selects','error')]:
+            command = self.bridge.queue_command(kind, [dict(asset_id='asset-1', start=0, end=1)])
+            with patch.object(self.bridge, '_recover_identity'):
+                self.bridge.acknowledge(failed(command, message='Source monitor error'))
+            self.assertEqual(self.bridge.status()['state'], 'error')
+            PremiereJournalWorker(self.project).tick()
+            self.assertEqual(self.bridge.operation_status(command['operation_id'])['status'], expected)
+
+    def test_failed_preview_clears_once_and_next_edit_can_sync(self):
+        self.bridge.acknowledge(saved(self.snapshot('First')))
+        command = self.bridge.queue_command('reveal', [dict(asset_id='asset-1', start=0, end=1)])
+        edit = self.snapshot('Edit during preview')
+        error = failed(command, message='Source monitor error', preview={'stage':'open'})
+        state = self.bridge.acknowledge(error)
+        self.assertEqual(state['cancel_event']['code'], 'preview_failed')
+        self.assertEqual(state['last_receipt']['preview'], error['preview'])
+        result = self.bridge.operation_status(command['operation_id'])
+        self.assertEqual(result['status'], 'cancelled')
+        self.assertIn('Open preview in Premiere', result['message'])
+        self.assertEqual(self.request()['operation_id'], edit['operation_id'])
+        self.bridge.acknowledge(saved(edit))
+        self.bridge.acknowledge(error)
+        self.assertIsNone(self.poll())
+
     def test_held_clip_does_not_block_unrelated_commands_or_future_sync(self):
         self.add_second_clip()
         self.bridge.acknowledge(saved(self.snapshot('First')))

@@ -5,7 +5,7 @@ import {apiPath,scopedNotesUrl} from './multivolume.js';
 import {rememberNames} from './name-matches.js';
 import {personChoices,possiblePeople,combineWith,presenceLabel,confirmedClipEdit} from './person-names.js';
 import './person-names.css';
-import {reviewUrl,readPeople,rememberSummary,recentSummary,clearSummaries,retryDelay} from './people-reads.js';
+import {reviewUrl,readPeople,rememberSummary,recentSummary,clearSummaries,retryDelay,clipDirectory,showClipAssignment} from './people-reads.js';
 import {compareEntries} from './browse.js';
 export const personLabel=p=>p?.name||(p?.name_conflict?'Name needs review':'Person '+String(p?.id||'').replace(/^human_/,'').slice(0,8));
 function AudioSample({sample,asset}){const preview=voicePreview(asset,sample);
@@ -25,6 +25,13 @@ function PersonNamePicker({onLookup,label,value,setValue,selected,all,assets,pic
   scope,ready,assign=false,group=false,onSave,saveLabel,allowSave=true,children}){
  const [open,setOpen]=useState(false),[active,setActive]=useState('');
  const id=useId(),input=useRef(null);
+ const refocus=useRef(false);
+ useEffect(()=>{
+  if(!busy&&refocus.current){
+   refocus.current=false;
+   if(document.activeElement===document.body)input.current?.focus({preventScroll:true});
+  }
+ },[busy]);
  const [above,setAbove]=useState(false);
  const term=value.trim();
  const {matches,reuse,choose,namesake}=personChoices(all,term,selected,scope,assign);
@@ -39,6 +46,7 @@ function PersonNamePicker({onLookup,label,value,setValue,selected,all,assets,pic
  },[total]);
  const close=()=>{setOpen(false);setActive('');};
  function pick(p,explicit=false){
+  refocus.current=assign;
   close();
   if(!p)onSave(undefined,explicit);
   else if(assign)onSave(p);
@@ -208,7 +216,7 @@ function useDetails(url,revision) {
  return result?.url===url?result:null;
 }
 
-export function PeopleReview({catalog,onOpen,sortMode='alpha',contentId=null,revision=0,onChanged,apiBase='',reviewPath='/api/people/review',readOnly=false}){
+export function PeopleReview({catalog,onOpen,sortMode='alpha',contentId=null,revision=0,onChanged,directoryRows,primary,onAssigned,apiBase='',reviewPath='/api/people/review',readOnly=false}){
  const [picks,setPicks]=useState([]),[groupName,setGroupName]=useState('');
  const dirty=useRef(false);
  const [undo,setUndo]=useState(null);
@@ -222,7 +230,8 @@ export function PeopleReview({catalog,onOpen,sortMode='alpha',contentId=null,rev
  const onLookup=()=>setLookup(true);
  const scoped=data?.summary===true;
  const version=JSON.stringify([revision,data?.edit_revision,readOnly]);
- const directory=useDetails(scoped&&contentId&&(lookup||matches)?reviewUrl(apiBase,reviewPath):null,version);
+ const names=useMemo(()=>clipDirectory(directoryRows,primary),[directoryRows,primary]);
+ const directory=useDetails(scoped&&contentId&&!names&&(lookup||matches)?reviewUrl(apiBase,reviewPath):null,version);
  const details=useDetails(scoped&&selected?reviewUrl(apiBase,reviewPath,{person:selected}):null,version);
  const comparison=useDetails(scoped&&compare?reviewUrl(apiBase,reviewPath,{person:compare}):null,version);
  const suggestions=useDetails(scoped&&selected&&matches?reviewUrl(apiBase,reviewPath,{person:selected,matches:true}):null,version);
@@ -286,7 +295,7 @@ export function PeopleReview({catalog,onOpen,sortMode='alpha',contentId=null,rev
   return ()=>clearTimeout(timer);
  },[needsRead,busy,retry,catalog.project.id,listUrl,readOnly]);
  async function save(path,value,onConfirmed){
-  if(readOnly||writing.current||needsRead)return false;
+  if(readOnly||writing.current||(needsRead&&(recovery.current||!path.endsWith('/assign'))))return false;
   writing.current=true;cancelRead();clearSummaries();setBusy(true);setError('');setSaved('Saving…');
   const field=path.endsWith('/name')?'name':path.endsWith('/note')?'notes':null;
   const adding=path.endsWith('/assign'),clipEdit=adding||path.endsWith('/unassign');
@@ -325,8 +334,19 @@ export function PeopleReview({catalog,onOpen,sortMode='alpha',contentId=null,rev
    setSaved(message+' Updating People…');
    if(path.includes('/combine')&&d.event_id)setUndo({id:d.event_id,label:message});
    if(path.endsWith('/undo')&&undo?.id===value.event_id)setUndo(null);
-   const usedName=value.name|| (adding&&directory?.data?.people.find(p=>p.id===d.person_id)?.name);
+   const candidate=adding&&all.find(p=>p.id===d.person_id);
+   const usedName=value.name||candidate?.name;
    if(usedName&&d.person_id)rememberNames(scope,[{id:d.person_id,name:usedName}]);
+   if(adding&&d.person_id&&scoped){
+    const edit={...d,name:usedName?.trim().replace(/\s+/g,' '),content_id:d.content_id||contentId};
+    setData(old=>showClipAssignment(old,edit,candidate));
+    onAssigned?.(edit);
+    onConfirmed?.();setSaved(message);
+    // Keep the next assignment independent of slow reads. A later write
+    // cancels this background read before it can replace a newer link.
+    load();
+    return true;
+   }
    // A slow or unavailable review list does not undo a committed edit.
    if(path.endsWith('/name')||path.endsWith('/note')){
     const change=path.endsWith('/name')?{name:value.name,name_conflict:false}:{notes:value.text.trim()};
@@ -359,12 +379,12 @@ export function PeopleReview({catalog,onOpen,sortMode='alpha',contentId=null,rev
   {needsRead&&<>{!error&&<span role="status">{data?'Showing saved people. Trying again…':'Loading people is taking longer. Trying again…'}</span>}<button disabled={busy} onClick={()=>load()}>Reload People</button></>}
  </div>;
  if(!data)return needsRead?feedback:<p role="status">Loading people…</p>;
- const all=directory?.data?.people||data.people;
+ const all=names||directory?.data?.people||data.people;
  const person=data.people.find(p=>p.id===selected);
  const detail=scoped?details?.data?.people.find(p=>p.id===selected):person;
  const other=(scoped?comparison?.data?.people:all)?.find(p=>p.id===compare);
  const candidates=(scoped?suggestions?.data:data)?.candidates;
- const ready=!scoped||!contentId||directory?.revision===version;
+ const ready=!scoped||!contentId||!!names||!!directory?.data;
  const loadingNames=!ready&&(lookup||matches)&&!directory?.failed;
  const failedDetails=details?.failed||comparison?.failed||suggestions?.failed;
  const picture=p=>p.face_samples[0]?<img loading="lazy" src={safeLocalUrl(scopedNotesUrl(apiBase,p.face_samples[0].crop_ref||p.face_samples[0].frame_ref))} alt={personLabel(p)}/>:
@@ -385,7 +405,7 @@ export function PeopleReview({catalog,onOpen,sortMode='alpha',contentId=null,rev
     if(dirty.current){setError('Save your draft name or person notes before combining people.');return;}
     save('/api/people/combine-many',value);
    }}/>}
- {contentId&&!readOnly&&<AddToClip scope={scope} ready={ready} contentId={contentId} onAdded={()=>setPresence('all')} save={save} busy={busy||needsRead}
+ {contentId&&!readOnly&&<AddToClip scope={scope} ready={ready} contentId={contentId} onAdded={()=>setPresence('all')} save={save} busy={busy||!!recovery.current}
   all={all} picture={picture} assets={assets} onLookup={onLookup}/>}
  {readOnly&&<p className="metadata-provenance">{apiBase?'Connect this volume to edit people.':'Choose a volume to edit its people. Identities from different volumes are kept separate.'}</p>}{!readOnly && picks.length>0&&<PersonNamePicker group scope={scope} ready={ready}
    onLookup={onLookup} label="Combine as" value={groupName} setValue={setGroupName}

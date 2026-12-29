@@ -1281,7 +1281,9 @@ test('a temporary transcript read failure at restart leaves corrected words inta
 
 test('a rejected recording in a partial batch leaves the others saved once',async()=>{
  const f=shoot(5),importer=f.project.importFiles;
+ let attempts=0;
  f.project.importFiles=async(paths,...args)=>{
+  attempts++;
   await importer(paths.filter(p=>!p.endsWith('/2.mp4')),...args);
   throw Error('unsupported format');
  };
@@ -1289,6 +1291,7 @@ test('a rejected recording in a partial batch leaves the others saved once',asyn
  assert.equal(result.status,'saved');
  assert.deepEqual(result.readback.skipped_assets,[{asset_id:'a_2',reason:'import'}]);
  assert.equal(f.clips.length,4);
+ assert.equal(attempts,1);
  f.project.importFiles=importer;
  const next=await f.adapter.apply({...f.e,base_readback:result.readback});
  assert.equal(next.readback.assets.length,5);
@@ -1922,4 +1925,98 @@ test('a metadata skip alone does not establish ownership of a manually imported 
  assert.equal(clip.metadata,original);
  assert.equal(result.readback.skipped_assets[0].reason,'owner');
  assert.equal(f.clips.length,2);
+});
+
+test('People and Tags reach every assigned master before the first transcript read, including delayed analysis and existing edits',async()=>{
+ const f=shoot(225);
+ const saved=await f.adapter.apply({...f.e,projection_version:5});
+ const person={id:'person_'+'e'.repeat(32),name:'Kim'};
+ const tag={id:'tag_'+'d'.repeat(32),name:'Field work'};
+ const transcript=fixture().e.assets[0].transcript_json;
+ const old=f.clips;
+ for(const [i,clip] of old.entries()){
+  clip.getId=()=>String(i);
+  const asset=f.e.assets[i];
+  asset.people=i<66?[person]:[];
+  asset.tags=[tag];asset.transcript_json=transcript;
+ }
+ old[10].markers[0].name='Editor selected';
+ old[26].transcript='edited words';
+ let observed;
+ f.ppro.Transcript.exportToJSON=async clip=>{
+  observed??=old.filter((c,i)=>{
+   const m=JSON.parse(c.metadata);
+   return m.FieldLabTagIds===token(tag.id)&&(i>=66||m.FieldLabPersonIds===token(person.id,'person'));
+  }).length;
+  if(!clip.transcript||clip===old[26])throw Error('Cannot read transcript');
+  return clip.transcript;
+ };
+ const op={...f.e,base_readback:saved.readback,projection_version:5,revision:2,operation_id:'reopen'};
+ const result=await f.adapter.apply(op);
+ assert.equal(observed,225);
+ assert.equal(result.status,'saved');
+ assert.equal(result.readback.bin_membership.person.matched,66);
+ assert.equal(result.readback.bin_membership.tag.matched,225);
+ assert.equal(old[10].markers[0].name,'Editor selected');
+ assert.equal(old[26].transcript,'edited words');
+ assert.equal(f.transcriptImports.length,0);
+ assert.equal(result.readback.assets.length,225);
+ assert.ok(result.readback.assets.every(a=>a.membership_only));
+ assert.equal(result.readback.metadata_issues.filter(a=>a.step==='transcript_read').length,225);
+});
+
+test('interrupted search-first repair resumes without duplicate masters or writes to editor-owned fields',async()=>{
+ const f=shoot(26);
+ const first=await f.adapter.apply(f.e);
+ const clips=f.clips;
+ for(const [i,c] of clips.entries()){
+  c.getId=()=>String(i);
+  c.metadata=JSON.stringify({...JSON.parse(c.metadata),EditorNote:'Keep me'});
+  f.e.assets[i].people=[{id:'person_17',name:'Sam'}];
+ }
+ const op={...f.e,projection_version:5,revision:2,operation_id:'repair',base_readback:first.readback};
+ await assert.rejects(f.adapter.apply(op,(stage,count)=>{
+  if(stage==='tags'&&count===24)throw Error('interrupted');
+ }),/interrupted/);
+ assert.equal(clips.filter(c=>JSON.parse(c.metadata).FieldLabPersonIds).length,24);
+ const second=await nativeAdapter(f.ppro,{XMPMeta}).apply(op);
+ assert.equal(second.status,'saved');
+ assert.equal(second.readback.bin_membership.person.matched,26);
+ assert.equal(f.clips.length,26);
+ assert.ok(clips.every(c=>JSON.parse(c.metadata).EditorNote==='Keep me'));
+ assert.equal(f.all.filter(c=>c.query===token('person_17','person')).length,1);
+});
+
+test('an unrelated edit and a new card leave rejected media alone until Update Premiere',async()=>{
+ const f=shoot(3),[a,b,c]=f.e.assets,importer=f.project.importFiles,calls=[];
+ f.project.importFiles=async(paths,...rest)=>{
+  calls.push(...paths);
+  return importer(paths.filter(p=>p!==b.path),...rest);
+ };
+ const first=await f.adapter.apply({...f.e,assets:[a,b]});
+ assert.deepEqual(first.readback.skipped_assets,[{asset_id:b.asset_id,reason:'import'}]);
+ calls.length=0;
+ f.project.importFiles=async(paths,...rest)=>{calls.push(...paths);return importer(paths,...rest);};
+ let base=first.readback;
+ for(let i=0;i<3;i++){
+  const result=await f.adapter.apply({...f.e,assets:[{...a,notes:[{id:'take',text:'Take '+i}]},b,c],base_readback:base,deferred_imports:[b.asset_id]});
+  base=result.readback;
+  assert.deepEqual(base.skipped_assets,first.readback.skipped_assets);
+  assert.equal(base.assets.length,2);
+ }
+ assert.deepEqual(calls,[c.path]);
+ const done=await f.adapter.apply({...f.e,base_readback:base});
+ assert.deepEqual(calls,[c.path,b.path]);
+ assert.equal(done.readback.assets.length,3);
+ assert.equal(done.readback.skipped_assets,undefined);
+});
+test('all deferred imports stay retryable without opening the importer',async()=>{
+ const f=shoot(1),a=f.e.assets[0];
+ let calls=0;
+ f.project.importFiles=()=>{calls++;return false;};
+ const first=await f.adapter.apply(f.e);
+ const second=await f.adapter.apply({...f.e,base_readback:first.readback,deferred_imports:[a.asset_id]});
+ assert.equal(calls,1);
+ assert.equal(second.status,'unchanged');
+ assert.deepEqual(second.readback.skipped_assets,[{asset_id:a.asset_id,reason:'import'}]);
 });

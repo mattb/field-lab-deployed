@@ -13,16 +13,22 @@ export function timedSelects(results,assets){
  return ranges.slice(0,200);
 }
 
+// The full host error is available in diagnostics.
+export function friendlyMessage(message,fallback){
+ return !message||/[\r\n]|\b\w*Error:|\/Users\/|\.js:\d+|Could not seek source clip|Failed to fetch|Load failed|signal timed out|timeout signal|not valid JSON/i.test(message)?fallback:message;
+}
+
 // Success is an explicit per-operation acknowledgement, never an inference from
 // a request disappearing from the global pending list.
 export function nativeCommandState(operation,selects=false){
+ const message=friendlyMessage(operation?.message,selects?'Check the sequence in Premiere and try again.':'Check the clip in Premiere and try the preview again.');
  switch(operation?.status){
-  case 'saved':return {terminal:true,message:selects?'Selects saved in Premiere — switch to Premiere to view them':'Preview opened and saved — switch to Premiere to view it'};
-  case 'cancelled':return {terminal:true,message:operation.message||'Request cancelled. Your edits are safe.'};
+  case 'saved':return {terminal:true,message:selects?'Selects saved in Premiere — switch to Premiere to view them':'Preview opened in Premiere'};
+  case 'cancelled':return {terminal:true,message:operation.message?message:'Request cancelled. Your edits are safe.'};
   case 'applied':return {terminal:false,message:'Applied in Premiere; not saved'};
-  case 'queued':return {terminal:false,message:'Waiting for Premiere — open the paired project and start Field Lab sync'};
-  case 'conflict':return {terminal:false,message:operation.message||'Premiere changes need review'};
-  case 'error':return {terminal:false,message:operation.message||'Premiere request needs attention'};
+  case 'queued':return {terminal:false,message:'Waiting for Premiere…'};
+  case 'conflict':return {terminal:false,message:operation.message?message:'Premiere changes need review'};
+  case 'error':return {terminal:false,message:operation.message?message:'Premiere request needs attention'};
   default:return {terminal:false,message:'Awaiting Premiere confirmation'};
  }
 }

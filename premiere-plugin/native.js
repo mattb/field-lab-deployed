@@ -1,5 +1,5 @@
 'use strict';
-const BUILD_ID='native-c5d6e3404a9d';
+const BUILD_ID='native-e265df2c2dda';
 // Deterministic native adapter. Source descriptions and transcripts are data.
 const NS='http://ns.adobe.com/premierePrivateProjectMetaData/1.0/';
 // Custom schema fields use their exact registered name; Column.* is for built-ins.
@@ -923,6 +923,7 @@ function nativeAdapter(ppro,xmp,ownershipStore){
   }
  }
  const claimed=new Set(),recoverable=new Set();
+ const deferredImports=new Set(e.deferred_imports||[]);
  // A failed annotation pass can leave a previously saved import with no
  // ownership fields. Require a unique master inside Media and prior evidence.
  const priorPaths=new Map((e.base_readback?.assets||[]).map(a=>[a.asset_id,a.path]));
@@ -957,6 +958,9 @@ function nativeAdapter(ppro,xmp,ownershipStore){
    mapped.set(id,pending);
    continue;
   }
+  // Reuse a master that appeared in the meantime. Only defer a fresh import,
+  // which can open a modal dialog even when Premiere is in the background.
+  if(deferredImports.has(id)){hold(asset,'import');continue;}
   const parts=(asset.relative_path||asset.name).split('/');
   if(parts.some(p=>!p||p==='.'||p==='..'))throw Error('Invalid ingest hierarchy');
   let destination=media,parent='';
@@ -1001,12 +1005,16 @@ function nativeAdapter(ppro,xmp,ownershipStore){
   for(let i=0;i<assets.length;i+=BATCH){
    const paths=assets.slice(i,i+BATCH).map(a=>a.path);
    await progress('imports',completed,expanded.length);
-   if(!await bringIn(paths)&&paths.length>1)retry.push(...paths);
+   if(!await bringIn(paths)&&paths.length>1)retry.push(paths);
    completed+=paths.length;
   }
   await collect();
   if(retry.length){
-   for(const path of retry)if(!found.has(path))await bringIn([path]);
+   for(const batch of retry){
+    const missing=batch.filter(path=>!found.has(path));
+    // A lone rejected file already had its turn. Retry interrupted batches.
+    if(missing.length>1)for(const path of missing)await bringIn([path]);
+   }
    await collect();
   }
   // Record ownership with the first save. This lets an editor move the
@@ -1052,6 +1060,78 @@ function nativeAdapter(ppro,xmp,ownershipStore){
  for(const asset of e.assets)absent.delete(asset.asset_id);
  if(absent.size)report.absent_assets=[...absent];
  if(manual.size)report.manual_links=[...manual].map(([asset_id,keeper_id])=>({asset_id,keeper_id}));
+ // Premiere can reject transcript reads on already imported masters. Commit
+ // the independent Search Bin fields for the entire shoot before the first
+ // transcript API call. Keep a partial receipt only if annotations later fail.
+ const searchable=new Map();
+ if(independent){
+  for(const [index,asset] of expanded.entries()){
+   if(index%BATCH===0){
+    await progress('tags',index,expanded.length);
+    await checkpoint(true);
+   }
+   const id=asset.asset_id;
+   if(held.has(id)&&!recoverable.has(id))continue;
+   const clip=mapped.get(id)?.clip;
+   if(!clip)continue;
+   await checkpoint();
+   stage('membership_read');
+   try{
+    if(await sourcePath(clip)!==asset.path||await clip.isOffline?.())continue;
+    const m=await metadata(clip),owner=m.read('FieldLabProjectId'),key=m.read('FieldLabAssetId');
+    const recover=!owner&&!key&&!m.read('FieldLabManifest')&&(recoverable.has(id)||newMasters.has(id));
+    if(!recover&&(owner!==e.project_id||key!==id))continue;
+    const tags=asset.tags||[],people=asset.people||[];
+    const fields={
+     FieldLabTagIds:tags.map(t=>token(t.id)).join(' '),
+     FieldLabPersonIds:[...new Set(people.map(person=>token(person.id,'person')))].join(' ')
+    };
+    if(asset.people===undefined)delete fields.FieldLabPersonIds;
+    let base;
+    try{base=JSON.parse(m.read('FieldLabManifest'));}catch{}
+    if(!tags.length&&!people.length&&!Object.keys(fields).some(key=>m.read(key)||base?.fields?.[key]))continue;
+    const changes={};
+    if(recover)Object.assign(changes,{FieldLabProjectId:e.project_id,FieldLabAssetId:id});
+    for(const [name,value] of Object.entries(fields))if(m.read(name)!==value)changes[name]=value;
+    // Search also sees the previous IDs inside the private manifest. Change
+    // only those keys, never adopt an edited marker, note or transcript.
+    if(recover){
+     // Seed the same baseline as a fresh import only when there are no
+     // existing Field Lab markers whose edits we could lose on a later pass.
+     try{
+      const markers=await readMarkers(clip,e.project_id);
+      if(!Object.keys(markers.owned).length)
+       changes.FieldLabManifest=JSON.stringify({fields,markers:[],operation_id:e.operation_id});
+     }catch{} // A failed marker read must not block search.
+    }
+    if(base?.fields&&typeof base.fields==='object'&&!Array.isArray(base.fields)){
+     if(Object.entries(fields).some(([k,v])=>(base.fields[k]??'')!==v)){
+      Object.assign(base.fields,fields);
+      changes.FieldLabManifest=JSON.stringify(base);
+     }
+    }
+    const wanted={...fields,...changes,FieldLabProjectId:e.project_id,FieldLabAssetId:id};
+    let after=m;
+    if(Object.keys(changes).length){
+     stage('membership_write');
+     transact(project,[metaAction(clip,m.doc,changes)],'Field Lab: update search bins');
+     stage('membership_verify');
+     for(let attempt=0;attempt<61;attempt++){
+      after=await metadata(clip);
+      if(Object.entries(wanted).every(([key,value])=>after.read(key)===value))break;
+      if(attempt<60)await new Promise(resolve=>setTimeout(resolve,50));
+     }
+    }
+    const mismatch=Object.entries(wanted)
+     .find(([name,value])=>after.read(name)!==value);
+    if(mismatch){stage('membership_verify',mismatch[0]);issue(asset,'mismatch');continue;}
+    if(!asset.alias)searchable.set(id,{asset_id:id,path:asset.path,tags,people});
+   }catch(error){
+    if(error.code==='PROJECT_CHANGED')throw error;
+    issue(asset,'failed');
+   }
+  }
+ }
  for(const [index,asset] of expanded.entries()){
   if(index%BATCH===0){
    await progress('metadata',index,expanded.length);
@@ -1114,71 +1194,12 @@ function nativeAdapter(ppro,xmp,ownershipStore){
   }
  }
 
- // A marker, transcript or user edit must not veto an independent bin update.
- // Read fresh metadata after the transaction: it may already have succeeded.
  if(independent){
-  for(const asset of expanded){
-   const id=asset.asset_id,reason=held.get(id)?.reason;
-   if(asset.alias||!['metadata','edited'].includes(reason))continue;
-   const clip=mapped.get(id)?.clip;
-   if(!clip)continue;
-   await checkpoint();
-   stage('membership_read');
-   try{
-    if(await sourcePath(clip)!==asset.path||await clip.isOffline?.())continue;
-    const m=await metadata(clip),owner=m.read('FieldLabProjectId'),key=m.read('FieldLabAssetId');
-    const recover=!owner&&!key&&(recoverable.has(id)||newMasters.has(id));
-    if(!recover&&(owner!==e.project_id||key!==id))continue;
-    const tags=asset.tags||[],people=asset.people||[];
-    const fields={
-     FieldLabTagIds:tags.map(t=>token(t.id)).join(' '),
-     FieldLabPersonIds:[...new Set(people.map(person=>token(person.id,'person')))].join(' ')
-    };
-    if(!tags.length&&!people.length&&!m.read('FieldLabTagIds')&&!m.read('FieldLabPersonIds'))continue;
-    const changes={};
-    if(recover)Object.assign(changes,{FieldLabProjectId:e.project_id,FieldLabAssetId:id});
-    for(const [name,value] of Object.entries(fields))if(m.read(name)!==value)changes[name]=value;
-    // Search also sees the previous IDs inside the private manifest. Change
-    // only those keys, never adopt an edited marker, note or transcript.
-    let base;
-    try{base=JSON.parse(m.read('FieldLabManifest'));}catch{}
-    if(recover&&!m.read('FieldLabManifest')){
-     // Seed the same baseline as a fresh import only when there are no
-     // existing Field Lab markers whose edits we could lose on a later pass.
-     try{
-      const markers=await readMarkers(clip,e.project_id);
-      if(!Object.keys(markers.owned).length)
-       changes.FieldLabManifest=JSON.stringify({fields,markers:[],operation_id:e.operation_id});
-     }catch{} // A failed marker read must not block search.
-    }
-    if(base?.fields&&typeof base.fields==='object'&&!Array.isArray(base.fields)){
-     if(Object.entries(fields).some(([k,v])=>(base.fields[k]??'')!==v)){
-      Object.assign(base.fields,fields);
-      changes.FieldLabManifest=JSON.stringify(base);
-     }
-    }
-    const wanted={...fields,FieldLabProjectId:e.project_id,FieldLabAssetId:id};
-    let after=m;
-    if(Object.keys(changes).length){
-     stage('membership_write');
-     await checkpoint(true);
-     transact(project,[metaAction(clip,m.doc,changes)],'Field Lab: update search bins');
-     stage('membership_verify');
-     for(let attempt=0;attempt<61;attempt++){
-      after=await metadata(clip);
-      if(Object.entries(wanted).every(([key,value])=>after.read(key)===value))break;
-      if(attempt<60)await new Promise(resolve=>setTimeout(resolve,50));
-     }
-    }
-    const mismatch=Object.entries(wanted)
-     .find(([name,value])=>after.read(name)!==value);
-    if(mismatch){stage('membership_verify',mismatch[0]);issue(asset,'mismatch');continue;}
-    report.assets.push({asset_id:id,path:asset.path,tags,people,membership_only:true,reason});
-    held.delete(id);
-   }catch(error){
-    if(error.code==='PROJECT_CHANGED')throw error;
-    issue(asset,'failed');
-   }
+  for(const [id,row] of searchable){
+   const reason=held.get(id)?.reason;
+   if(reason!=='edited'&&reason!=='metadata')continue;
+   report.assets.push({...row,membership_only:true,reason});
+   held.delete(id);
   }
   if(issues.length)report.metadata_issues=issues;
  }

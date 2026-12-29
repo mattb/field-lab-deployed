@@ -21,7 +21,8 @@ def inspect(root):
     preset=Path.home()/'Library/Preferences/Hedge/Presets/Verified Ingest.hedge'
     presets=json.loads(preset.read_text())
     config=json.loads((root/'config.json').read_text())
-    pattern=config['ingest_folder'].rstrip('/')+'/{YYYY}{MM}{DD}/{Source Name}-{Counter}'
+    prefix='' if config.get('volume_mount')=='/System/Volumes/Data' else config['ingest_folder'].rstrip('/')+'/'
+    pattern=prefix+'{YYYY}{MM}{DD}/{Source Name}-{Counter}'
     current_preset_ok=actual.get('SFIDefaultsCurrentOrganizePreset')=='Verified Ingest'
     item=presets[0] if isinstance(presets,list) and len(presets)==1 and isinstance(presets[0],dict) else {}
     try:counter_ok=int(item.get('counter'))>=int(receipt['counter'])

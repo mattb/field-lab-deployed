@@ -4,18 +4,18 @@ from contextlib import closing
 import hashlib,json,sqlite3
 from pathlib import Path
 from .atomic import atomic_json
-from .ingest_events import enqueue,RejectedEvent
+from .ingest_events import enqueue,RejectedEvent,ingest_destination
 
-def receipt_event(data):
+def receipt_event(data, config=None):
     if data.get('version')!='1.1' or not str(data.get('systemInfo','')).startswith('OffShoot '):raise ValueError('Unknown receipt schema')
     if data.get('status')!='success' or data.get('reason') is not None or data.get('verificationMode')!='source_destination':raise ValueError('Receipt does not establish successful full verification')
     assets=list(data.get('files',[]))
     for clip in data.get('clips',[]):assets.extend(clip.get('assets',[]))
     if not assets or any(a.get('status')!='verified' or a.get('reason') is not None for a in assets):raise ValueError('Receipt has unverified files')
-    dest=Path(data['destination']['path'])
+    dest=ingest_destination(data['destination']['path'],config or {})
     files=[]
     for a in assets:
-        path=Path(a['destination']['path'])
+        path=ingest_destination(a['destination']['path'],config or {})
         if not path.is_relative_to(dest) or '..' in path.parts:raise ValueError('Receipt asset escapes destination')
         files.append(path.relative_to(dest).as_posix())
     started=datetime.fromisoformat(data['started']).strftime('%Y%m%d%H%M%S')
@@ -47,19 +47,19 @@ def recover(config,root,*,backfill=False):
             try:
                 data=json.loads(path.read_text())
                 if not isinstance(data,dict):continue
-                if seen and data['destination']['path'] not in legacy:continue
-                try:event=receipt_event(data)
+                if seen and str(ingest_destination(data['destination']['path'],config)) not in legacy:continue
+                try:event=receipt_event(data,config)
                 except ValueError:
                     # Surface a finished failed transfer even if no files arrived.
                     # A successful retry at the same destination supersedes it.
                     if str(data.get('systemInfo','')).startswith('OffShoot ') and data.get('status') in ('failed','failure','error','cancelled','canceled','aborted','success'):
-                        dest=Path(data['destination']['path'])
+                        dest=ingest_destination(data['destination']['path'],config)
                         root_path=Path(config['ingest_root'])
                         if dest!=root_path and dest.is_relative_to(root_path) and '..' not in dest.parts:
                             started=datetime.fromisoformat(data['started']).strftime('%Y%m%d%H%M%S')
                             failed[str(dest)]=max(started,failed.get(str(dest),''))
                     continue
-                destination=Path(event['FileCopyCompleted_destinationPath'])
+                destination=ingest_destination(event['FileCopyCompleted_destinationPath'],config)
                 if destination == Path(config['ingest_root']) or not destination.is_relative_to(Path(config['ingest_root'])):continue
                 if not destination.exists():
                     failed[str(destination)]=max(event['FileCopyCompleted_startedAt'],failed.get(str(destination),''))

@@ -11,6 +11,16 @@ from ditnotes.diagnostics import Diagnostics, audio_summary
 
 
 class SupportHistory(unittest.TestCase):
+    def test_preview_seek_diagnostics_keep_only_timing_and_outcome(self):
+        from ditnotes.diagnostics import premiere_summary, prior_session
+        timings = dict(requested=12.5, start=550, accepted=False, attempts=2)
+        preview = dict(timings, initial='/private/mov', path='SECRET', observed=float('nan'))
+        summary = premiere_summary({'last_receipt': {'preview': preview}})
+        self.assertEqual(summary['preview'], timings)
+        history = prior_session(dict(premiere={'preview': preview}, failures=[], cleanup=[], edits=[], progress={}, audio={}))
+        self.assertEqual(history['premiere']['preview'], timings)
+
+
     def test_people_scopes_and_tag_edits_report_timings_without_identifiers(self):
         d = Diagnostics()
         for query,category in [('summary=1','summary'),('content_id=PRIVATE','clip'),
@@ -24,6 +34,57 @@ class SupportHistory(unittest.TestCase):
         d.end(request)
         self.assertEqual(d.edits[-1]['category'], 'tags/manage')
         self.assertNotIn('PRIVATE',str((d.samples,d.edits)))
+
+    def test_people_latency_separates_lookup_save_and_delivery_and_survives_restart(self):
+        with TemporaryDirectory() as temp:
+            runtime = Path(temp)
+            server = SimpleNamespace(project=runtime, tool_root=runtime, metadata=None, shoot_library=None)
+            d = Diagnostics()
+            d.start_history(runtime)
+            try:
+                request = SimpleNamespace(command='GET', response_code=200)
+                for endpoint in ['browse', 'people/review?summary=1']:
+                    request.path = '/api/'+endpoint
+                    with patch('ditnotes.diagnostics.time.monotonic',side_effect=[1,61,61.25]):
+                        d.begin(request)
+                        d.response(request, {'people':[{'name':'PRIVATE'}]}, 200)
+                        d.end(request)
+                request.command='POST'
+                for action in ('assign','unassign'):
+                    request.path='/primaries/PRIVATE/api/people/'+action
+                    request.response_code=409
+                    d.begin(request)
+                    d.response(request, dict(error='PRIVATE',current={}),409)
+                    d.end(request)
+                request.path='/api/people/assign'
+                request.response_code=0
+                request.support_issue='timeout'
+                d.begin(request)
+                d.end(request)
+                # Ordinary polling must not displace evidence of the slow lookup.
+                for _ in range(520):
+                    poll = SimpleNamespace(path='/api/status', command='GET', response_code=200)
+                    d.begin(poll)
+                    d.end(poll)
+                report = d.export(server)
+                rows = report['people_timings']
+                self.assertEqual([r['category'] for r in rows],
+                                 ['browse','people/summary','people/assign','people/unassign','people/assign'])
+                self.assertEqual(rows[1]['result_ready_ms'],60000)
+                self.assertEqual(rows[1]['milliseconds'],60250)
+                self.assertEqual(rows[2]['issue'],'revision_conflict')
+                self.assertEqual(rows[-1]['issue'],'timeout')
+                self.assertNotIn('result_ready_ms',rows[-1])
+                self.assertNotIn('PRIVATE',json.dumps(report))
+            finally:
+                d.close()
+            again = Diagnostics()
+            again.start_history(runtime)
+            try:
+                self.assertEqual(again.sessions[-1]['people_timings'],rows)
+                self.assertEqual(again.sessions[-1]['edits'][-1]['category'],'people/assign')
+            finally:
+                again.close()
 
     def test_panel_activity_is_optional_bounded_and_private(self):
         from ditnotes.diagnostics import panel_activity

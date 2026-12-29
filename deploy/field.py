@@ -94,11 +94,18 @@ def doctor(home):
     result={'deployment':state,'configured':(home/'shared/config.json').is_file(),'ccc_configured_by_installer':False}
     if release:
         manager.validate_shared(release,home/'shared');manager.verify_bootstrap(release)
-        run([release/'.venv/bin/python',release/'deploy/bootstrap.py','--release',release,'--check'])
         result['offline']=manager.offline_check(release)
         if result['configured']:
-            run([release/'.venv/bin/python','-c','from ingest_service import config,verify_volume; verify_volume(config(), check_identity=True)'],cwd=release)
-    result['ready']=bool(release and result.get('offline',{}).get('ready'))
+            check = subprocess.run([release/'.venv/bin/python','-c',
+                'from ingest_service import config,verify_volume; c=config(); verify_volume(c); verify_volume(c, check_identity=True)'],
+                cwd=release, capture_output=True, text=True)
+            result['ingest_available'] = check.returncode == 0
+            if check.returncode:
+                result['next_step'] = 'Connect the ingest drive and check that the shoot folder opens in Finder.'
+    result['software_ready'] = bool(release and result.get('offline',{}).get('ready'))
+    if not result['configured']:
+        result['next_step'] = 'Choose an ingest destination to finish setup.'
+    result['ready'] = result['software_ready'] and result.get('ingest_available', False)
     return result
 
 def main():
@@ -170,7 +177,7 @@ def main():
         else:
             current(a.home);save_launcher(a.home)
             run([a.home/'run',a.command]);result={'command':a.command}
-        print(json.dumps(result,indent=2));return 0
+        print(json.dumps(result,indent=2));return int(a.command=='doctor' and not result['ready'])
     except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as e:
         print(json.dumps({'error':str(e)}),file=sys.stderr);return 1
 if __name__=='__main__':raise SystemExit(main())

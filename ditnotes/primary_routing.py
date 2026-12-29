@@ -6,7 +6,7 @@ known job's event path under the same UUID, never under the current primary.
 import copy
 import json
 from pathlib import Path
-from .ingest_events import check_ingest_folder, mac_volume_info
+from .ingest_events import check_ingest_folder, mac_volume_info, ingest_destination
 
 class OfflinePrimary(RuntimeError):pass
 class CutoverPending(RuntimeError):pass
@@ -121,10 +121,10 @@ def for_event(root,config,event,*,probe=None):
     state=read_registry(root,config)
     if state is None:return config
     if state.get('pending_cutover') and config.get('_cutover_validation')!=state['pending_cutover']['id']:raise CutoverPending('Primary cutover pending; event retained for reconciliation')
-    destination=Path(event.get('FileCopyCompleted_destinationPath',''))
     candidates=[]
     for identity,profile in state['profiles'].items():
         candidate=config_for_profile(config,profile);project=Path(candidate['ingest_root'])
+        destination=ingest_destination(event.get('FileCopyCompleted_destinationPath',''),candidate)
         roots=[project,*[Path(p) for p in profile.get('previous_roots',[])]]
         if destination.is_absolute() and '..' not in destination.parts and any(destination!=root and destination.is_relative_to(root) for root in roots):candidates.append(candidate)
     if len(candidates)!=1:raise UnknownPrimary('OffShoot event does not belong to one registered primary')
@@ -135,6 +135,7 @@ def for_event(root,config,event,*,probe=None):
     # A saved event may refer to a mount name that subsequently changed. Never
     # reinterpret a new transfer to a replacement disk at that old name as work
     # on the registered primary merely because its relative folder matches.
+    destination=ingest_destination(event.get('FileCopyCompleted_destinationPath',''),candidate)
     current=Path(candidate['ingest_root'])
     aliases=[Path(path) for path in candidate['_profile_roots'] if Path(path)!=current]
     for alias in aliases:
@@ -152,7 +153,7 @@ def for_event(root,config,event,*,probe=None):
 
 
 def rebase_event(config,event):
-    result=copy.deepcopy(event);destination=Path(result.get('FileCopyCompleted_destinationPath',''))
+    result=copy.deepcopy(event);destination=ingest_destination(result.get('FileCopyCompleted_destinationPath',''),config)
     roots=[Path(root) for root in config.get('_profile_roots',[config['ingest_root']])]
     matches=[root for root in roots if destination.is_absolute() and destination!=root and destination.is_relative_to(root)]
     if len(matches)!=1:raise UnknownPrimary('Event scope is not an exact registered primary root')

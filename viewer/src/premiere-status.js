@@ -1,3 +1,5 @@
+import {friendlyMessage} from './premiere-actions.js';
+
 const clipReasons=new Map([
  ['missing','Moved or removed in Premiere'],['path','Linked to a different file'],
  ['duplicate','More than one clip has the same ID'],['owner','Clip belongs to another project or has no label'],
@@ -38,7 +40,26 @@ export function unchangedConflict(state){
  return report?.skipped_assets?.length&&!report.assets?.length?report:null;
 }
 
-// Only pending data changes and actual receipts drive the visible status.
+const stages={
+ project:'Open the paired project in Premiere',identity:'Checking the project…',inventory:'Checking clips…',
+ imports:'Importing clips…',metadata:'Updating clip details…',tags:'Updating Search Bins…',
+ takes:'Syncing takes…',save:'Saving the project…',relink:'Linking clips…',
+ reveal:'Opening preview…',selects:'Creating selects…',receipt:'Confirming update…',finished:'Confirming update…'
+};
+
+// The panel leaves its last activity on disk even after Premiere closes.
+export function panelProgress(state){
+ const pending=state?.pending?.[0],a=state?.activity;
+ if(pending?.status!=='queued'||!Number.isInteger(a?.revision)||pending.revision!==a.revision||
+    !Number.isFinite(a.at_ms))return '';
+ if(Math.abs(Date.now()-a.at_ms)>90000)return 'Check the project and Field Lab panel in Premiere';
+ return Object.hasOwn(stages,a.stage)?stages[a.stage]:'';
+}
+
+function failedImports(summary){
+ return (summary?.skipped_assets||[]).filter(row=>row.reason==='import');
+}
+
 export function premiereStatus(state,error){
  const summary=state?.snapshot_summary;
  const savedAt=Math.max(state?.last_saved_at||0,summary?.saved_at||0,summary?.imports_saved_at||0)||null;
@@ -51,17 +72,19 @@ export function premiereStatus(state,error){
  if(['error','conflict'].includes(state.state))return {title:'Premiere sync paused',
   next:state.state==='error'?'Open for steps to retry':'Sync paused until reviewed',attention:true,savedAt};
  if(state.state==='applied')return normal('Premiere · waiting for save');
- if(count)return normal(count+' pending for Premiere','Waiting for Premiere panel');
- if(state.journal?.error){
-  if(/^Reconnect the footage drive/.test(state.journal.error))
-   return {title:'Premiere sync paused',next:'Reconnect the footage drive',attention:true,savedAt};
-  return normal('Premiere','Retrying automatically');
+ if(count){
+  const progress=panelProgress(state);
+  return progress?normal('Premiere',progress):normal(count+' pending for Premiere','Waiting for Premiere panel');
  }
+ if(/^Reconnect the footage drive/.test(state.journal?.error))
+   return {title:'Premiere sync paused',next:'Reconnect the footage drive',attention:true,savedAt};
+ const missed=failedImports(summary).length;
+ if(missed)return {title:'Premiere · '+missed+(missed===1?' clip':' clips')+' not imported',next:'Open to retry',attention:true,savedAt};
+ if(state.journal?.error)return normal('Premiere','Retrying automatically');
  if(state.state==='unchanged'||summary?.unchanged){
   const added=summary?.imported_assets?.length||0;
   if(added)return normal('Premiere · '+added+(added===1?' new clip saved':' new clips saved'));
-  const rows=summary?.skipped_assets;
-  return normal(rows?.length&&rows.every(row=>row.reason==='import')?'Premiere · no new clips added':'Premiere · edits kept');
+  return normal('Premiere · edits kept');
  }
  if(state.state==='saved'&&(summary?.membership_only?.length||summary?.metadata_issues?.length||
    Object.values(summary?.bin_membership||{}).some(row=>row?.missing||row?.unavailable||row?.unexpected)))
@@ -73,7 +96,7 @@ export function premiereStatus(state,error){
 export function updateGuidance(message){
  if(/source time exceeds clip duration|invalid source time|invalid transcript text/i.test(message))return 'Field Lab couldn’t prepare the timing for a clip. You can keep editing. Choose Export diagnostics to share the details.';
  if(/unable to open database|database is locked/i.test(message))return 'Check the ingest drive connection. If this continues, choose Export diagnostics.';
- if(/^(Reconnect the footage drive|Waiting for the first clip duration|View Osmo 360 clips|Clips changed during sync|Premiere is checking links|Pair a Premiere project)/.test(message))return message;
+ if(/^(Reconnect the footage drive|Waiting for the first clip duration|View Osmo 360 clips|Clips changed during sync|Premiere is checking links|Pair a Premiere project)/.test(message))return friendlyMessage(message,'');
  return '';
 }
 
@@ -84,15 +107,22 @@ export function updateFeedback(state,request,pollError){
  if(pollError)return 'Reconnecting to check your Premiere update…';
  const pending=state?.pending?.[0], summary=state?.snapshot_summary;
  if(pending){
+  if(panelProgress(state))return ''; // The status button already shows this step.
   if(pending.operation_kind&&pending.operation_kind!=='snapshot')return pending.status==='queued'?'Open the Field Lab panel in Premiere and leave automatic sync on.':'';
   if(pending.status==='queued')return 'Update queued. Keep the Field Lab panel open in Premiere with automatic sync on.';
   if(pending.status==='applied')return 'Premiere applied your changes. Waiting for it to save…';
   return ''; // The retry controls explain this specific operation.
  }
+ const missed=failedImports(summary);
+ if(missed.length&&!request?.failed){
+  const file=missed[0].name?.split('/').pop();
+  const subject=file?(missed.length===1?file:file+' and '+(missed.length-1)+' more'):'the selected footage';
+  return 'Premiere couldn’t import '+subject+'. Check that Premiere can open '+(missed.length===1?'the file':'these files')+', then choose Update Premiere to retry.';
+ }
  if(!request)return '';
  const revision=summary?.revision||0;
  if(request.revision&&revision>request.revision)return '';
- if(revision>request.previous&&summary.saved_at&&!summary.unchanged)return 'Premiere saved the update.';
+ if(!missed.length&&revision>request.previous&&summary.saved_at&&!summary.unchanged)return 'Premiere saved the update.';
  if(request.failed)return updateGuidance(request.message)||'Couldn’t confirm the update. Check the last save above. If this continues, choose Export diagnostics.';
  if(summary?.unchanged||state?.state==='unchanged')return summary?.imported_assets?.length?
   'Premiere saved the new clips and kept existing edits.':'Premiere kept the existing clips unchanged.';

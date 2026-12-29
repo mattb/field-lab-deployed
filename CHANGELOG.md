@@ -2,6 +2,23 @@
 
 Read the entries after the installed version through the selected target before updating. Version boundaries below were checked against Git commits, remote tag targets and published GitHub release metadata; dates for published releases use America/Los_Angeles. A withdrawn draft is not an install target. Detailed historical documents may describe development evidence rather than recipient-machine acceptance.
 
+## Unreleased
+
+## v0.1.0-alpha.29 — 2026-12-28
+
+[Release notes](docs/RELEASE-v0.1.0-alpha.29.md) · [Changes since alpha.28](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.28...v0.1.0-alpha.29)
+
+- Panel 0.1.19 passed automated checks and a live Premiere 27.0.0 trial on a Mac with internal storage. Verify the next save and bin counts on the field laptop.
+
+- Open a Library moment in Premiere without saving your timeline. A missed preview no longer holds up later edits.
+- Keep syncing other clips if Premiere cannot import a recording. The Library names the file and lets you retry with **Update Premiere**. Switching projects clears the previous project’s status.
+
+- Wait for OffShoot to finish applying settings before reporting a failure.
+- Use the Mac’s Data volume for local shoots. Setup and the indexer recognize the same destination, including Finder paths in transfer receipts. The health check distinguishes an installed application from a configured, accessible ingest folder.
+- Keep People suggestions available between assignments. Diagnostics include People request timings. Clip details show available recording or file dates separately from the ingest day.
+- Update the Library and Premiere panel together. Existing paired projects automatically revisit People and Tag assignments independently of transcript reads. Check actual Search Bin matches after the save.
+- No new weights, AI pass or manual retagging required. Leave existing destinations and CCC tasks unchanged. Preserve queued work and use a matching panel and Library for rollback. Field acceptance pending.
+
 ## v0.1.0-alpha.28 — 2026-12-28
 
 [Release notes](docs/RELEASE-v0.1.0-alpha.28.md) · [Changes since alpha.27](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.27...v0.1.0-alpha.28)
