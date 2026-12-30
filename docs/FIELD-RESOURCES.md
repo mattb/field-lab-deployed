@@ -28,3 +28,11 @@ Explicit reindexing and certain People migrations can save a complete database b
 Existing analysis stays usable. Earlier cached generations remain available offline. The first refresh with the primary connected may rebuild an older cache once. Later refreshes reuse local files. Existing cache retention still applies, so space savings accumulate as older generations retire.
 
 Project database snapshots for the offline Library, retained Premiere history and the installer download cache can still consume significant space. No automatic deletion of history, installed models or earlier editing copies is part of these optimizations.
+
+Opening **Duplicates** checks dated folders on the selected drive. Extra reads cover unindexed recordings with a possible size match and camera preview pairs. The Library remembers comparisons in memory for the session. Permanent deletion compares selected nonempty files again with their originals. Normal browsing does not trigger the folder check.
+
+### Optional duplicate check
+
+**Check duplicates on disk** reads one selected top-level folder on a connected primary. It skips hidden items, links to other paths and Field Lab’s private data. It compares nonempty files of equal size using fresh SHA-256 reads. For same-named MP4, MOV and M4V files with different contents, FFmpeg reads the encoded video and audio tracks without rendering. Matching tracks do not establish identical timing, metadata or edit decisions. OSV files never enter FFmpeg. No extra footage or index is created.
+
+The results describe the files at the time of the check. Counts can overlap. Extra bytes are logical file sizes, not a forecast of recovered storage. Cleanup history can identify camera files beside removed originals by folder and stem. Up to five examples per finding can be included with explicit consent. The report otherwise excludes paths from this check. The standard report retains its usual clip-name policy.

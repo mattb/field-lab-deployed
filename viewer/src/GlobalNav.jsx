@@ -27,7 +27,7 @@ export function GlobalNav({assets,data,selection,onSelect,onFaces,onDuplicates,o
    compare={compare} open={expanded.has('Tags')} toggle={()=>toggle('Tags')} apiBase={apiBase}
    chooseVolume={profiles.length>0&&!volumeId} onChanged={onTagsChanged}/>
  {section('People',faces.length,onFaces,faces.map(f=>row('people',f.id,f.name,f.count,0,f.sample?.crop_ref||f.sample?.frame_ref)))}
- {onDuplicates&&<button className="nav-root nav-chat" onClick={onDuplicates}>Duplicates</button>}
+ {onDuplicates&&<button className={'nav-root nav-chat '+(active('duplicates','')?'active':'')} aria-current={active('duplicates','')?'page':undefined} onClick={onDuplicates}>Duplicates</button>}
  <button className="nav-root nav-chat" onClick={onChat}>Chat</button>
  </>}</nav>{!collapsed&&<div className="nav-resizer" role="separator" tabIndex={0} aria-label="Resize navigation" aria-orientation="vertical" aria-valuenow={width} aria-valuemin={160} aria-valuemax={480} onKeyDown={e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();resize(e.key==='Home'?160:e.key==='End'?480:width+(e.key==='ArrowRight'?16:-16));}}} onPointerDown={e=>{e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);e.currentTarget.dataset.start=String(e.clientX);e.currentTarget.dataset.width=String(width);}} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))resize(Number(e.currentTarget.dataset.width)+e.clientX-Number(e.currentTarget.dataset.start));}} onPointerUp={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))e.currentTarget.releasePointerCapture(e.pointerId);}}/>}</>;
 }

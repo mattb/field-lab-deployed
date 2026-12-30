@@ -19,7 +19,7 @@ export function LibraryTitle({catalog}) {
         <span>Including duplicates <strong>{elapsed(total.withDuplicates)}</strong></span>
       </>}
       {total.checking>0 ? <span>Checking for duplicates…</span> :
-        <span>{duplicates} duplicate {duplicates===1?'video':'videos'}</span>}
+        <span>{duplicates} duplicate {duplicates===1?'video':'videos'} in Library</span>}
       {total.pending>0&&<span>{total.seconds?total.pending+(total.pending===1?' duration pending':' durations pending'):'Counting video time…'}</span>}
       {total.unavailable>0&&<span>{total.unavailable} missing LRF</span>}
     </div>}

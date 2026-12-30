@@ -19,6 +19,9 @@ function pair(i) {
     const errors=[],posts=[];
     page.on('pageerror',error=>errors.push(String(error)));
     const redirects=[];
+    let finishScan;
+    const firstScan=new Promise(resolve=>finishScan=resolve);
+    let scans=0;
     let shoot=null,failure=null,waiting="error",revision=1,groups=Array.from({length:110},(_,i)=>pair(i));
     const originals=groups.map(g=>g.copies[0]);
     await page.route('**/*',route=>{
@@ -62,8 +65,17 @@ function pair(i) {
           removed=ids.size;
           revision++;
         }
-        return route.fulfill({json:{project:'test',token:'token',plan:'plan-'+revision,
-          groups,paired:true,redirects,waiting_for_sync:waiting,history:[],checking:0,unresolved:0,removed,freed_bytes}});
+        const result={project:'test',token:'token',plan:'plan-'+revision,
+          groups,paired:true,redirects,waiting_for_sync:waiting,history:[],checking:0,unresolved:0,removed,freed_bytes};
+        if(new URL(request.url()).searchParams.has('disk')){
+          const respond=()=>route.fulfill({contentType:'application/x-ndjson',body:JSON.stringify({result})+'\n'});
+          if(++scans===1){
+            result.groups=[...groups,{...pair(998),category:'preview'}];
+            return firstScan.then(respond);
+          }
+          return respond();
+        }
+        return route.fulfill({json:result});
       }
       if(name==='/api/shoot')return shoot ? route.fulfill({json:shoot}) : route.fulfill({status:404});
       if(name.startsWith('/api/'))return route.fulfill({json:{}});
@@ -88,6 +100,11 @@ function pair(i) {
     assert.equal(await selected(),0);
     assert.equal(await remove.count(),0);
     for(const i of [0,1])await row(i).check();
+    // Extra results arriving after an explicit choice must stay unchecked.
+    finishScan();
+    await row(998).waitFor();
+    assert.equal(await selected(),2);
+    assert.equal(await row(998).isChecked(),false);
     assert.match(await panel.innerText(),/Premiere closed/);
     assert(await remove.isEnabled());
     await remove.click();
@@ -120,6 +137,7 @@ function pair(i) {
     assert.equal(await selected(),3);
     for(const i of [3,55,108])assert(await row(i).isChecked());
     assert.equal(posts.length,1);
+    assert.equal(scans,2,'catalog updates should not initiate another drive scan');
     await remove.click();
     await row(3).waitFor({state:'detached'});
     assert.equal(posts.length,2);

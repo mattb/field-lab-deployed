@@ -32,9 +32,9 @@ def _notes(project):
     return notes
 
 
-def _source(project, relative):
+def _source(project, relative, *, disk=False):
     path = Path(relative)
-    if path.is_absolute() or '..' in path.parts or NOTES in path.parts or path.suffix.lower() not in MEDIA_EXTENSIONS:
+    if path.is_absolute() or '..' in path.parts or NOTES in path.parts or (path.suffix.lower() not in MEDIA_EXTENSIONS and not (disk and path.suffix.lower() in {'.lrf','.lrv'})):
         raise ValueError('Invalid media path')
     original = project / path
     if original.resolve() != original or original.is_symlink() or not original.parent.is_dir():
@@ -143,7 +143,7 @@ def _cleanup_lock(notes):
         yield
 
 
-def review(project, *, include_redirects=True):
+def review(project, *, include_redirects=True, disk=False, cancel=None, progress=None):
     notes = _notes(project)
     # A previous attempt may have run out of space after removing a copy.
     # Recover before offering a new plan, even if there's no new ingest.
@@ -164,7 +164,7 @@ def review(project, *, include_redirects=True):
             checking += 1
     groups = []
     with closing(_database(notes, identity)) as db:
-        redirects = _redirects(project, records, db) if include_redirects else []
+        redirects = _redirects(project, records, db) if include_redirects or disk else []
         paired = (db.execute("SELECT 1 FROM sqlite_master WHERE name='premiere_bridge_config'").fetchone()
                   and db.execute('SELECT 1 FROM premiere_bridge_config WHERE id=1').fetchone())
         for digest, members in by_hash.items():
@@ -195,6 +195,11 @@ def review(project, *, include_redirects=True):
             count = db.execute('SELECT count(*) FROM annotations WHERE content_id=?', (digest,)).fetchone()[0]
             groups.append(dict(digest=digest, size=keeper['size'],
                                copies=copies, keep=keeper['asset'], notes=count))
+    if disk:
+        import threading
+        from .disk_copies import extras
+        groups.extend(extras(project, records, times, groups, redirects,
+                            cancel or threading.Event(), progress or (lambda *_:None)))
     history = [{'id':e['id'], 'path':e['path'], 'status':e['status']} for e in _journal(notes)
                if e['status'] not in ('restored', 'cancelled')]
     unresolved = sum(e['status'] in ('moving', 'restoring') for e in history)
@@ -364,6 +369,12 @@ def handle(handler, head, post=False):
     if host not in (f'localhost:{server.server_port}', f'127.0.0.1:{server.server_port}'):
         handler._json({'error':'Open the local Library.'}, head, 403)
         return True
+    if not post and not head and urlsplit(handler.path).query=='disk=1':
+        from .duplicate_diagnostics import stream
+        def scan(cancel,progress):
+            return {**review(server.project,disk=True,cancel=cancel,progress=progress), 'token':token}
+        stream(handler,scan)
+        return True
     outcome = {}
     removed = None
     try:
@@ -463,12 +474,14 @@ def _settle_cleanup(project, db=None):
         if not OPERATION.fullmatch(item['id']):
             raise ValueError('Check the interrupted cleanup in Finder.')
         relative = item['path']
-        source = _source(project, relative)
+        source = _source(project, relative, disk=item.get('disk',False))
         held = journal.parent / (item['id'] + '.bin')
         if os.path.lexists(held):
             if os.path.lexists(source) or not _unchanged(held, item['stat'], moved=True):
                 raise ValueError('Both copies were preserved. Check the interrupted cleanup in Finder.')
             _move(held, source)
+        if item.get('disk'):
+            continue  # Unindexed files never own catalog entries or Premiere clips.
         record = state['paths'].get(relative)
         # Returning a held file changes ctime. Recovery can restart after the
         # rename, so handle both an immediate rollback and a restored journal.
@@ -573,7 +586,9 @@ def _delete(project, request, check, outcome):
         check()
         if recover_locked(project):
             raise ValueError('Check the interrupted move in Finder.')
-        snapshot = review(project, include_redirects=False)
+    # Never walk the primary or fingerprint new files under the inventory lock.
+    disk = request.get('disk') is True and any(key.startswith('disk-') for key in selected)
+    snapshot = review(project, include_redirects=False, disk=disk)
     identity = snapshot['project']
     if identity != request.get('project'):
         raise ValueError('Project changed. Refresh Duplicates.')
@@ -590,35 +605,64 @@ def _delete(project, request, check, outcome):
         raise ValueError('The file list changed. Refresh Duplicates.')
     records = _read(notes / 'state.json')['paths']
     items = []
+    extra_groups = []
+    expected_files = {}
+    anchors = {}
     # Long reads never hold the inventory or operator-edit locks.
     for group in snapshot['groups']:
         chosen = [c for c in group['copies'] if c['asset'] in selected]
         if not chosen:
             continue
         keep = group['copies'][0]['path']
-        original = _source(project, keep)
+        extra = 'category' in group
+        original = _source(project, keep, disk=extra)
+        digest = group['digest']
+        if extra:
+            extra_groups.append(group)
+            anchor = group['anchor']
+            anchors[anchor] = records[anchor]
+            expected_files[anchor] = records[anchor]['stat']
+            expected_files[keep] = _stat(original)
+        else:
+            expected_files[keep] = records[keep]['stat']
         for copy in chosen:
             relative = copy['path']
-            source = _source(project, relative)
-            digest = group['digest']
-            if (any(records[p].get('sha256') != digest for p in (relative, keep))
-                    or not _unchanged(original, records[keep]['stat'])
-                    or not _unchanged(source, records[relative]['stat'])
-                    or not _identical(original, source, digest)):
+            source = _source(project, relative, disk=extra)
+            if extra:
+                from .disk_copies import disk_id
+                expected_files[relative] = _stat(source)
+                for row in (copy,group['copies'][0]):
+                    if row['asset'] != disk_id(row['path'],expected_files[row['path']],anchor,expected_files[anchor]):
+                        raise ValueError('A file changed. Refresh Duplicates.')
+            else:
+                if any(records[p].get('sha256') != digest for p in (relative, keep)):
+                    raise ValueError('The files no longer match. Refresh Duplicates.')
+                expected_files[relative] = records[relative]['stat']
+            if group.get('category')=='empty':
+                if expected_files[relative]['size'] or not expected_files[keep]['size']:
+                    raise ValueError('A file changed. Refresh Duplicates.')
+            elif not _identical(original, source, digest):
                 raise ValueError('The files no longer match. Refresh Duplicates.')
             items.append(dict(id=uuid.uuid4().hex, path=relative, keep=keep, digest=digest,
-                              asset=copy['asset'], stat=records[relative]['stat']))
+                              asset=copy['asset'], stat=expected_files[relative], disk=extra))
     if not items:
         return 0
     check()
-    if any(not _unchanged(_source(project,item[field]), records[item[field]]['stat'])
-           for item in items for field in ('path','keep')):
+    if any(not _unchanged(_source(project,path,disk=True), expected)
+           for path, expected in expected_files.items()):
         raise ValueError('A file changed. Refresh Duplicates.')
     with _cleanup_lock(notes):
         check()
         if recover_locked(project):
             raise ValueError('Check the interrupted move in Finder.')
         current = review(project, include_redirects=False)
+        if extra_groups:
+            live = _read(notes / 'state.json')['paths']
+            if (any(live.get(path, {}).get(field) != row.get(field)
+                    for path, row in anchors.items() for field in ('asset_id', 'sha256', 'stat')) or
+                    any(item['disk'] and item['path'] in live for item in items)):
+                raise ValueError('The file list changed. Refresh Duplicates.')
+            current['groups'].extend(extra_groups)
         if current['project'] != identity or _selected_pairs(current, selected) != pairs:
             raise ValueError('The file list changed. Refresh Duplicates.')
         folder = notes / '.quarantine'
@@ -629,9 +673,9 @@ def _delete(project, request, check, outcome):
             atomic_json(folder / 'cleanup.json', dict(project=identity, items=items))
             try:
                 for item in items:
-                    source = _source(project, item['path'])
-                    original = _source(project, item['keep'])
-                    expected = records[item['keep']]['stat']
+                    source = _source(project, item['path'],disk=item['disk'])
+                    original = _source(project, item['keep'],disk=item['disk'])
+                    expected = expected_files[item['keep']]
                     held = folder / (item['id'] + '.bin')
                     if not _unchanged(source, item['stat']) or not _unchanged(original, expected):
                         raise ValueError('A file changed. Refresh Duplicates.')
@@ -653,7 +697,7 @@ def _delete(project, request, check, outcome):
                         removed += 1
                         if outcome is not None:
                             outcome['removed'] = removed
-                            outcome['freed_bytes'] += item['stat']['size']
+                            outcome['freed_bytes'] = outcome.get('freed_bytes',0) + item['stat']['size']
                         fsync_dir(folder)
             except Exception:
                 # A cancelled or interrupted request can have already removed

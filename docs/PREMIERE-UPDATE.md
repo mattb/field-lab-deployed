@@ -18,7 +18,7 @@ Download the CCX from the selected release. With a previously downloaded copy, s
 ```sh
 CCX="$(mktemp -d)/Field-Lab-Premiere-0.1.20.ccx"
 curl --fail --location --retry 3 --output "$CCX" \
-  'https://github.com/mattb/field-lab-deployed/releases/download/v0.1.0-alpha.31/Field-Lab-Premiere-0.1.20.ccx'
+  'https://github.com/mattb/field-lab-deployed/releases/download/v0.1.0-alpha.32/Field-Lab-Premiere-0.1.20.ccx'
 printf '%s  %s\n' '7e3868b16f675ef9e83437f00d4dd2c77e89793408ea42b524f5a2650ed84aed' "$CCX" | shasum -a 256 -c - &&
   bash deploy/bootstrap.sh premiere --home "$APP_HOME" attach-ccx --candidate "$CANDIDATE" --ccx "$CCX"
 ```

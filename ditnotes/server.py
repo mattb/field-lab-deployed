@@ -182,6 +182,8 @@ class _ProjectServer(ThreadingHTTPServer):
     def __init__(self, project: Path, port: int, tool_root: Path, shoot_library=None, check_project=None):
         from .multivolume import MultiVolumeLibrary
         self.diagnostics = Diagnostics()
+        self.duplicate_scan_lock = threading.Lock()
+        self.duplicate_scan_shutdown = threading.Event()
         self.media_routes = {}
         self.osmo_states = {}
         self.shoot_library=shoot_library or MultiVolumeLibrary.discover(tool_root)
@@ -259,6 +261,7 @@ class _ProjectServer(ThreadingHTTPServer):
         # Drain request handlers before closing the executors they can submit to.
         # The daemon stop command bounds the whole shutdown and can terminate its
         # process group; service.lock remains held until all writers are done.
+        self.duplicate_scan_shutdown.set()
         super().server_close()
         if hasattr(self,'premiere_worker'):self.premiere_worker.close()
         if hasattr(self,'cleanup_worker'):self.cleanup_worker.close()
@@ -308,6 +311,10 @@ class _Handler(BaseHTTPRequestHandler):
         self._measure(self._post)
 
     def _duplicate_post(self):
+        if urlsplit(self.path).path == '/api/diagnostics/duplicates':
+            from .duplicate_diagnostics import handle
+            handle(self)
+            return True
         if urlsplit(self.path).path != '/api/duplicates':
             return False
         from .duplicates import handle
@@ -625,6 +632,8 @@ class _Handler(BaseHTTPRequestHandler):
             original_server,original_path=self.server,self.path
             try:
                 self.server=context;self.path=path+('?' + parsed.query if parsed.query else '')
+                if post and path=='/api/diagnostics/duplicates':
+                    return self._duplicate_post()
                 if post:
                     from .premiere_http import handle as handle_premiere
                     if not self._duplicate_post() and not handle_premiere(self) and not self._chat_post() and not handle_post(self):self._json({'error':'Unknown primary operation'},False,404)

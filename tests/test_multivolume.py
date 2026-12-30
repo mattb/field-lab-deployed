@@ -52,6 +52,24 @@ class MultiVolumeTests(unittest.TestCase):
         thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         def cleanup():server.shutdown();server.server_close();thread.join(3)
         self.addCleanup(cleanup);return server
+    def test_duplicate_diagnostic_checks_only_requested_day_and_drive(self):
+        for pid in ('old','annex'):
+            day=self.project(pid)/'20261201'
+            day.mkdir()
+            (day/'camera.LRF').write_bytes(b'preview')
+        (self.project('old')/'20261201/second.LRF').write_bytes(b'preview')
+        server=self.server()
+        def check(pid):
+            return self.request(server,'POST',f'/primaries/{pid}/api/diagnostics/duplicates',
+                                dict(action='check',folder='20261201'),
+                                {'Origin':f'http://127.0.0.1:{server.server_port}'})
+        for pid,count in [('old',1),('annex',0)]:
+            code,raw=check(pid)
+            self.assertEqual(code,200,raw)
+            self.assertEqual(json.loads(raw.splitlines()[-1])['result']['exact_copies'],count)
+        self.connected['old']=False
+        self.assertEqual(check('old')[0],409)
+
     def test_reconnect_previous_paired_drive_only_for_cleanup(self):
         from ditnotes.multivolume import PremiereCleanup
         from ditnotes.premiere_bridge import PremiereBridge

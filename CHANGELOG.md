@@ -2,7 +2,14 @@
 
 Read the entries after the installed version through the selected target before updating. Version boundaries below were checked against Git commits, remote tag targets and published GitHub release metadata; dates for published releases use America/Los_Angeles. A withdrawn draft is not an install target. Detailed historical documents may describe development evidence rather than recipient-machine acceptance.
 
-## Unreleased
+## v0.1.0-alpha.32 — 2026-12-29
+
+[Release notes](docs/RELEASE-v0.1.0-alpha.32.md) · [Changes since alpha.31](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.31...v0.1.0-alpha.32)
+
+- **Duplicates** checks dated folders for identical recordings outside the index, matching camera previews and empty files from failed transfers. Only checked files are removed when the editor chooses permanent deletion.
+- **Check duplicates on disk** investigates one folder offline and can include results in a diagnostic export. Example file paths are optional.
+- Reload the Library. Preserve panel 0.1.20, backups, ingest configuration and existing analysis. No new models, database migration or reindex from alpha.31. Do not run cleanup during deployment. A rollback cannot undo deletions.
+- Local Chrome tests with 227 synthetic files verified full and selective cleanup after restart. Interruption and changed-file tests used disposable folders. Confirm the actual list on the field laptop.
 
 ## v0.1.0-alpha.31 — 2026-12-29
 

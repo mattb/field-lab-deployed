@@ -126,6 +126,14 @@ On startup Field Lab checks previous verified transfers again. If a card is stil
 
 The time beside the Library title totals video across the entire shoot, including cached durations from disconnected drives. It counts verified duplicates once and shows how many files still need a duration.
 
+### When Finder shows more copies than the Library
+
+In the Library, choose the day under **Files**. At the top right, choose **Check duplicates on disk** beside **Export diagnostics**. Check the drive and day, then choose **Check folder**. The check compares the cards inside that folder, including camera previews and files missing from the Library. It runs offline. Keep browsing or choose **Stop check** at any time.
+
+Expand a result to see examples. A leftover preview is separate from the original movie. Two movies can also have the same video and sound but different timing or camera information. Keep those files. The check never deletes or relinks anything.
+
+Choose **Save diagnostics with results** to download the report. Select **Include example file paths in the report** if you want support to see the folder and clip names. The ordinary **Export diagnostics** button still downloads a quick report without a disk check.
+
 ### Camera timecode and separate microphones
 
 Field Lab uses libltc to read timecode from camera audio. During setup or update, Codex can run `brew install libltc` before the candidate build. If unavailable, the built-in decoder keeps working offline. **Export diagnostics** reports the active decoder. When a later build has libltc, it revisits earlier fallback scans.
@@ -157,9 +165,11 @@ Once Premiere confirms a save, you can edit the sequence. Later metadata changes
 
 The Library shows each verified clip once per drive. Expand **2 locations** under the clip title to see both paths. While the background check runs, new clips can appear separately. Grouping leaves every file on disk.
 
-After transfers and backups finish, choose the connected drive in the Library and open **Duplicates**. AI indexing can keep running. Each row lists the extra file under **Delete** and its original under **Keep**. All eligible copies start checked when you open the list. Uncheck any you want to keep, or choose **Deselect all** and tick individual copies. **Select all** checks the whole list again. Use **Preview** to compare both locations. **Delete … permanently** applies only to checked copies. The count and size update as you choose. Shared storage blocks and snapshots can reduce the space recovered. There is no Trash or Undo.
+After transfers and backups finish, choose the connected drive in the Library and open **Duplicates**. AI indexing can keep running. Each row lists the extra file under **Delete** and its original under **Keep**. Let the card check finish. All eligible files start checked unless you have already changed the selection. Choose **Recordings**, **Camera previews** or **Empty files** to change a whole group. Checking a recording includes its matching preview. You can uncheck the preview separately. Uncheck any you want to keep, or choose **Deselect all** and tick individual copies. **Select all** checks the whole list again. For indexed recordings, use **Preview** to compare both locations. **Delete … permanently** applies only to checked copies. The count and size update as you choose. Shared storage blocks and snapshots can reduce the space recovered. There is no Trash or Undo.
 
-Field Lab keeps the earliest OffShoot transfer, using dated folders and card order when transfer times are missing or tied. It compares each later file byte for byte with the retained original, checks the recorded SHA-256 and checks that the original is still present and unchanged immediately before deletion. Missing or changed originals block removal.
+The card check covers dated folders on that drive. It can find an extra recording from a failed card even when the verified copy arrived later. It also finds matching LRF and LRV previews left by earlier cleanups. A failed transfer stays out of the index. **Empty files** lists zero-byte files from documented failed transfers with a nonempty counterpart. They contain no footage and take up no media space.
+
+For indexed recordings Field Lab keeps the earliest OffShoot transfer, using dated folders and card order when transfer times are missing or tied. It compares each later file byte for byte with the retained original, checks the recorded SHA-256 and checks that the original is still present and unchanged immediately before deletion. Missing or changed originals block removal.
 
 Leave the list open while the timer runs. New duplicates found during indexing stay unchecked. When the check finishes, the Library shows how many copies it deleted and their total size. If cleanup stops partway through, it reloads the list and keeps the remaining selections. Check those before trying again.
 

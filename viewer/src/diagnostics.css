@@ -1,0 +1,16 @@
+.diagnostic-actions{display:grid;justify-items:end;gap:6px;font-size:13px}
+.diagnostic-actions>.text-button{padding:0;text-align:right}
+.disk-check{width:min(490px,94vw);border:1px solid #bbb;padding:22px;color:#222;line-height:1.45;overflow-wrap:anywhere}
+.disk-check::backdrop{background:#0004}
+.disk-heading{display:flex;align-items:baseline;justify-content:space-between;gap:12px}
+.disk-heading h2{font-size:18px;margin:0}
+.disk-check label{display:block;margin:12px 0}
+.disk-check select{display:block;width:100%;margin-top:4px;padding:7px;background:white;border:1px solid #bbb}
+.disk-check .primary-button{margin:0 10px 0 0}
+.disk-check :disabled{opacity:.5;cursor:default}
+.disk-check progress{width:70%;vertical-align:middle;accent-color:#222}
+.disk-check details{padding:7px 0;border-top:1px solid #ddd}
+.disk-check summary{cursor:pointer}
+.disk-check ul{padding-left:20px;font-size:12px}
+.disk-check li{margin-bottom:6px}
+.disk-check .report-note{color:#555;font-size:12px}
