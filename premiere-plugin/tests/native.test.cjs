@@ -2097,3 +2097,180 @@ test('all deferred imports stay retryable without opening the importer',async()=
  assert.equal(second.status,'unchanged');
  assert.deepEqual(second.readback.skipped_assets,[{asset_id:a.asset_id,reason:'import'}]);
 });
+
+test('reopen 1000 masters with only 118/585 Tags and 0/186 People in the index, then sync twice',async()=>{
+ const f=shoot(1000);
+ f.e.projection_version=5;
+ const tags=Array.from({length:40},(_,i)=>({id:'tag_'+String(i).padStart(32,'0'),name:'Location '+i}));
+ const people=Array.from({length:20},(_,i)=>({id:'person_'+String(i).padStart(32,'0'),name:'Person '+i}));
+ const assignments=new Map();
+ function assign(query,i){
+  if(!assignments.has(query))assignments.set(query,[]);
+  assignments.get(query).push(i);
+ }
+ for(const [i,a] of f.e.assets.entries()){
+  a.tags=i<385?[tags[i%40]]:[];
+  if(i<200)a.tags.push(tags[(i+11)%40]);
+  a.people=i>=300&&i<486?[people[i%20]]:[];
+  for(const t of a.tags)assign(token(t.id),i);
+  for(const p of a.people)assign(token(p.id,'person'),i);
+ }
+ const initial=await f.adapter.apply(f.e);
+ assert.equal(initial.status,'saved');
+ const clips=f.clips;
+ for(const [i,c] of clips.entries())c.getId=()=>String(i);
+ clips[315].markers[0].name='Editor pick';
+ clips[315].metadata=JSON.stringify({...JSON.parse(clips[315].metadata),EditorComment:'Keep this cut'});
+ const before=clips.map(c=>JSON.parse(c.metadata));
+ // Saved project metadata is correct, but native Search Bins only show
+ // the first card's tags. A committed field notification updates the index.
+ const bins=f.all.filter(item=>item.query);
+ const indexed=new Map(clips.map((c,i)=>[c,new Set(i<59?['FieldLabTagIds']:[])]));
+ for(const bin of bins){
+  const rows=bin.getItems.bind(bin);
+  const field=bin.query.startsWith('FLPERSON_')?'FieldLabPersonIds':'FieldLabTagIds';
+  bin.getItems=async()=>(await rows()).filter(c=>indexed.get(c).has(field));
+ }
+ const write=f.ppro.Metadata.createSetProjectMetadataAction;
+ const touched=new Set();
+ f.ppro.Metadata.createSetProjectMetadataAction=(clip,packet,fields)=>()=>{
+  write(clip,packet,fields)();
+  touched.add(clip);
+  for(const field of fields)indexed.get(clip).add(field);
+ };
+ let base=initial.readback;
+ for(const revision of [2,3]){
+  const result=await nativeAdapter(f.ppro,{XMPMeta}).apply({...f.e,revision,operation_id:'repair-'+revision,base_readback:base});
+  assert.equal(result.status,'saved');
+  base=result.readback;
+  assert.equal(base.bin_membership.tag.matched,585);
+  assert.equal(base.bin_membership.person.matched,186);
+  assert.deepEqual([...touched].map(c=>Number(c.getId())).sort((a,b)=>a-b),
+   revision===2?Array.from({length:427},(_,i)=>i+59):[]);
+  touched.clear();
+  assert.deepEqual(f.all.filter(item=>item.query),bins);
+  assert.equal(f.clips.length,1000);
+  for(const bin of bins)assert.deepEqual((await bin.getItems()).map(c=>Number(c.getId())),assignments.get(bin.query));
+  assert.equal(clips[315].markers[0].name,'Editor pick');
+  assert.deepEqual(clips.map(c=>JSON.parse(c.metadata)),before);
+ }
+});
+
+test('one lagging bin does not keep retrying or rewrite offline, unreadable and healthy neighbours',async()=>{
+ const f=shoot(4);
+ f.e.projection_version=5;
+ for(const [i,a] of f.e.assets.entries())a.tags=[{id:'t'+i,name:'Label '+i}];
+ const initial=await f.adapter.apply(f.e);
+ const clips=f.clips;
+ for(const [i,c] of clips.entries())c.getId=()=>String(i);
+ const [stuck,offline]=clips;
+ const bin=i=>f.all.find(b=>b.query===token('t'+i));
+ bin(0).getItems=bin(1).getItems=async()=>[];
+ offline.isOffline=async()=>true;
+ bin(2).getItems=async()=>{throw Error('Search unavailable');};
+ const writes=[];
+ const write=f.ppro.Metadata.createSetProjectMetadataAction;
+ f.ppro.Metadata.createSetProjectMetadataAction=(clip,packet,fields)=>()=>{
+  writes.push(clip);
+  write(clip,packet,fields)();
+ };
+ const result=await nativeAdapter(f.ppro,{XMPMeta}).apply({...f.e,revision:2,operation_id:'retry',base_readback:initial.readback});
+ assert.equal(result.status,'saved');
+ const {tag}=result.readback.bin_membership;
+ assert.equal(tag.matched,1);
+ assert.equal(tag.expected,4);
+ assert.equal(tag.missing+tag.unavailable,3);
+ assert.ok(tag.examples.some(e=>e.asset_id==='a_2'&&e.reason==='unavailable'));
+ assert.ok(writes.length>0&&writes.length<=2);
+ assert.ok(writes.every(c=>c===stuck));
+ assert.equal(result.readback.search_repair.refreshed,1);
+ writes.length=0;
+ const again=await f.adapter.apply({...f.e,revision:3,operation_id:'later',base_readback:result.readback});
+ assert.equal(again.status,'saved');
+ assert.equal(again.readback.search_repair.attempted,0);
+ assert.equal(writes.length,0);
+ const manual=await f.adapter.apply({...f.e,revision:4,operation_id:'manual',retry_imports:true,base_readback:again.readback});
+ assert.equal(manual.readback.search_repair.refreshed,1);
+ assert.deepEqual(writes,[stuck]);
+});
+
+test('a failed save after index repair can be retried without importing clips or markers twice',async()=>{
+ const f=shoot(1);
+ f.e.projection_version=5;
+ f.e.assets[0].people=[{id:'lee',name:'Lee'}];
+ const initial=await f.adapter.apply(f.e);
+ const clip=f.clips[0],bin=f.all.find(i=>i.query);
+ clip.getId=()=> 'native-1';
+ const read=bin.getItems.bind(bin);
+ let notified=false;
+ bin.getItems=async()=>notified?read():[];
+ const write=f.ppro.Metadata.createSetProjectMetadataAction;
+ f.ppro.Metadata.createSetProjectMetadataAction=(item,packet,fields)=>()=>{
+  write(item,packet,fields)();
+  if(fields.includes('FieldLabPersonIds'))notified=true;
+ };
+ const save=f.project.save;
+ f.project.save=async()=>notified?false:save.call(f.project);
+ const retry={...f.e,revision:2,operation_id:'update',base_readback:initial.readback};
+ const partial=await nativeAdapter(f.ppro,{XMPMeta}).apply(retry);
+ assert.equal(partial.status,'applied');
+ f.project.save=save;
+ const resumed=await nativeAdapter(f.ppro,{XMPMeta}).apply(retry);
+ assert.equal(resumed.status,'saved');
+ assert.equal(resumed.readback.bin_membership.person.matched,1);
+ assert.equal(f.clips.length,1);
+ assert.equal(clip.markers.length,1);
+ assert.deepEqual(f.all.filter(i=>i.query),[bin]);
+});
+
+test('Premiere refusing empty XMP strings still clears last Tag and Person, reopens and restores them independently',async()=>{
+ const f=shoot(4),tag={id:'hut',name:'Hut'},person={id:'lee',name:'Lee'};
+ f.e.projection_version=5;
+ for(const a of f.e.assets){
+  a.tags=[tag];
+  a.people=a.visible_people=[person];
+ }
+ const initial=await f.adapter.apply(f.e);
+ assert.equal(initial.status,'saved');
+ const clips=f.clips;
+ for(const [i,c] of clips.entries())c.getId=()=>String(i);
+ const write=f.ppro.Metadata.createSetProjectMetadataAction;
+ let writes=0;
+ f.ppro.Metadata.createSetProjectMetadataAction=(clip,packet,fields)=>{
+  const old=JSON.parse(clip.metadata),next=JSON.parse(packet);
+  if(fields.some(key=>old[key]&&next[key]===''))throw Error('Cannot clear populated text');
+  writes++;
+  return write(clip,packet,fields);
+ };
+ let base=initial.readback;
+ for(const revision of [2,3,4]){
+  writes=0;
+  const restore=revision===4;
+  for(const [i,a] of f.e.assets.entries()){
+   a.tags=restore||i>=2?[tag]:[];
+   a.people=a.visible_people=restore||i%2?[person]:[];
+  }
+  const result=await nativeAdapter(f.ppro,{XMPMeta}).apply({...f.e,revision,operation_id:'clear-'+revision,base_readback:base});
+  assert.equal(result.status,'saved');
+  base=result.readback;
+  assert.equal(base.assets.length,4);
+  assert.ok(!base.metadata_issues?.length);
+  if(revision===3)assert.equal(writes,0);
+  for(const [kind,entry,indices] of [['tag',tag,[2,3]],['person',person,[1,3]]]){
+   const expected=restore?[0,1,2,3]:indices;
+   const bins=f.all.filter(b=>b.query===token(entry.id,kind));
+   assert.equal(bins.length,1);
+   assert.deepEqual((await bins[0].getItems()).map(c=>Number(c.getId())),expected);
+   assert.equal(base.bin_membership[kind].matched,expected.length);
+   assert.equal(base.bin_membership[kind].unexpected,0);
+   const [ids,label]=kind==='tag'?['FieldLabTagIds','FieldLabTags']:['FieldLabPersonIds','FieldLabVisiblePeople'];
+   for(const [i,clip] of clips.entries()){
+    const meta=JSON.parse(clip.metadata),fields=JSON.parse(meta.FieldLabManifest).fields;
+    assert.equal(meta[ids],expected.includes(i)?token(entry.id,kind):'\u200B');
+    assert.equal(meta[label],expected.includes(i)?entry.name:'\u200B');
+    assert.equal(fields[ids],expected.includes(i)?token(entry.id,kind):'');
+    assert.equal(fields[label],expected.includes(i)?entry.name:'');
+   }
+  }
+ }
+});

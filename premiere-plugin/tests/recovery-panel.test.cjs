@@ -436,9 +436,10 @@ for(const http of [true,false])test('updated panel resumes a pending metadata re
  assert.equal(p.receipts[0].status,'saved');
 });
 
-for(const http of [true,false])test('updated panel resumes a search-first repair via '+(http?'HTTP':'folder'),async()=>{
+for(const field of ['search_first_request','search_refresh_request'])
+for(const http of [true,false])test('updated panel resumes '+field+' via '+(http?'HTTP':'folder'),async()=>{
  const op={...request(),projection_version:5,search_first:true};
- const p=await panel({...wrapped(),identity_request:undefined,search_first_request:op},async()=>({status:'saved'}),{http});
+ const p=await panel({...wrapped(),identity_request:undefined,[field]:op},async()=>({status:'saved'}),{http});
  assert.equal(p.calls.length,1);
  assert.equal(p.calls[0].op.search_first,true);
  assert.equal(p.receipts[0].status,'saved');

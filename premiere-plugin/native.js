@@ -1,5 +1,5 @@
 'use strict';
-const BUILD_ID='native-e265df2c2dda';
+const BUILD_ID='native-fb540e1b28f3';
 // Deterministic native adapter. Source descriptions and transcripts are data.
 const NS='http://ns.adobe.com/premierePrivateProjectMetaData/1.0/';
 // Custom schema fields use their exact registered name; Column.* is for built-ins.
@@ -84,8 +84,24 @@ function nativeAdapter(ppro,xmp,ownershipStore){
  const castClip=i=>{try{return ppro.ClipProjectItem.cast(i);}catch{return null;}};
  const castFolder=i=>{try{return ppro.FolderItem.cast(i);}catch{return null;}};
  function transact(project,actions,label){if(!actions.length)return;let ok;try{project.lockedAccess(()=>{ok=project.executeTransaction(compound=>actions.forEach(a=>compound.addAction(a.make?a.make():a)),label);});if(ok===false)throw Error('Premiere rejected '+label);}catch(error){throw Error(label+': '+String(error.message||error));}}
- async function metadata(item){let packet;try{packet=await ppro.Metadata.getProjectMetadata(projectItem(item));}catch(error){throw Error('Read project metadata for '+item.name+': '+String(error.message||error));}const doc=new xmp.XMPMeta(packet||undefined);const read=k=>{const p=doc.getProperty(NS,PREFIX+k);return p==null?'':String(p.value??p);};return {doc,read};}
- function metaAction(item,doc,values){const fields=[];for(const [key,value]of Object.entries(values)){doc.setProperty(NS,PREFIX+key,String(value));fields.push(PREFIX+key);}return {make:()=>ppro.Metadata.createSetProjectMetadataAction(projectItem(item),doc.serialize(),fields)};}
+ async function metadata(item){let packet;try{packet=await ppro.Metadata.getProjectMetadata(projectItem(item));}catch(error){throw Error('Read project metadata for '+item.name+': '+String(error.message||error));}const doc=new xmp.XMPMeta(packet||undefined);const read=k=>{
+   const p=doc.getProperty(NS,PREFIX+k),v=p==null?'':String(p.value??p);
+   return v===EMPTY_FIELD?'':v;
+  };return {doc,read};}
+ // Premiere 27 rejects clearing a populated text field with an empty
+ // XMP string. Keep its project column visually blank and remove every
+ // searchable token. Never change how an absent property is initialized.
+ const EMPTY_FIELD='\u200B';
+ function metaAction(item,doc,values){
+  const fields=[];
+  for(const [key,value] of Object.entries(values)){
+   const name=PREFIX+key;
+   const clear=value===''&&doc.getProperty(NS,name)?.value;
+   doc.setProperty(NS,name,clear?EMPTY_FIELD:String(value));
+   fields.push(name);
+  }
+  return {make:()=>ppro.Metadata.createSetProjectMetadataAction(projectItem(item),doc.serialize(),fields)};
+ }
  async function ensureSchema(){for(const key of FIELDS){try{await ppro.Metadata.addPropertyToProjectMetadataSchema(key,LABELS[key]||key.replace('FieldLab','Field Lab '),ppro.Constants.MetadataType.TEXT);}catch(error){throw Error('Register metadata field '+key+': '+String(error.message||error));}}}
  async function ensureBin(project,parent,name,smartQuery){const items=await parent.getItems();const old=items.filter(i=>i.name===name);if(old.length>1)throw Error('Ambiguous bin: '+name);if(old[0]){const folder=castFolder(old[0]);if(!folder)throw Error('Name is already used by a clip: '+name);return folder;}transact(project,[{make:()=>smartQuery?parent.createSmartBinAction(name,smartQuery):parent.createBinAction(name,false)}],'Field Lab: '+name);const made=(await parent.getItems()).find(i=>i.name===name);if(!made)throw Error('Created bin was not readable: '+name);return castFolder(made);}
  // Tags may have groups. People use the same recovery and editor-override
@@ -298,13 +314,17 @@ function nativeAdapter(ppro,xmp,ownershipStore){
  // Search results reference the same native project item as the Media bin.
  // Compare those identities, not filenames, search strings or saved XMP.
  async function checkSearchBins(report,mapped,...checks){
-  const nativeIds=new Map();
+  const nativeIds=new Map(),missing=new Map();
   function identity(item){
    try{return projectItem(item).getId?.()||null;}catch{return null;}
   }
   for(const [assetId,{clip}] of mapped){
    const id=identity(clip);
    if(id)nativeIds.set(id,assetId);
+  }
+  function stale(source,kind){
+   if(!missing.has(source))missing.set(source,new Set());
+   missing.get(source).add(kind);
   }
   const known=new Set(nativeIds.values()),pending=[];
   report.bin_membership={};
@@ -342,10 +362,13 @@ function nativeAdapter(ppro,xmp,ownershipStore){
     counts.expected+=wanted.size;
     for(const source of wanted){
      if(found.has(source))counts.matched++;
-     else issue(source,readable&&known.has(source)?'missing':'unavailable');
+     else if(readable&&known.has(source)){
+      issue(source,'missing');
+      stale(source,kind);
+     }else issue(source,'unavailable');
     }
     if(unknown)issue(undefined,'unexpected',unknown);
-    for(const source of extra)issue(source,'unexpected');
+    for(const source of extra){issue(source,'unexpected');if(readable)stale(source,kind);}
    }
    for(const id of new Set([...expected.keys(),...bins.keys()]))await observe(id,false);
   }
@@ -355,7 +378,9 @@ function nativeAdapter(ppro,xmp,ownershipStore){
    await new Promise(resolve=>setTimeout(resolve,1500));
    for(const read of pending)await read();
   }
+  return missing;
  }
+
  async function readMarkers(clip,projectId){const owner=await ppro.Markers.getMarkers(clip);const list=owner.getMarkers();const owned={};for(const m of list){const comments=m.getComments();const suffix='[Field Lab '+projectId+':';const start=comments.lastIndexOf(suffix);if(start>=0&&comments.endsWith(']')){const id=comments.slice(start+suffix.length,-1);if(owned[id])throw Error('Duplicate owned marker: '+id);owned[id]={object:m,name:m.getName(),start:m.getStart().seconds,end:m.getStart().seconds+m.getDuration().seconds,comments:comments.slice(0,start).trimEnd()};}}return {owner,owned};}
  function cleanMarker(m){const ai=(m.source||'').startsWith('ai_');const human=m.source==='operator';return {id:m.id,name:(ai?'AI: ':'')+m.name,start:m.start,end:m.end,comments:(ai?'AI visual note\n':human?'Human note\n':'')+(m.comments||''),source:m.source||''};}
  function readMarker(id,m,source=''){return {id,name:m.name,start:m.start,end:m.end,comments:m.comments,source};}
@@ -1063,7 +1088,7 @@ function nativeAdapter(ppro,xmp,ownershipStore){
  // Premiere can reject transcript reads on already imported masters. Commit
  // the independent Search Bin fields for the entire shoot before the first
  // transcript API call. Keep a partial receipt only if annotations later fail.
- const searchable=new Map();
+ const searchable=new Map(),changedSearch=new Set();
  if(independent){
   for(const [index,asset] of expanded.entries()){
    if(index%BATCH===0){
@@ -1125,6 +1150,7 @@ function nativeAdapter(ppro,xmp,ownershipStore){
     const mismatch=Object.entries(wanted)
      .find(([name,value])=>after.read(name)!==value);
     if(mismatch){stage('membership_verify',mismatch[0]);issue(asset,'mismatch');continue;}
+    if(Object.keys(changes).length)changedSearch.add(id);
     if(!asset.alias)searchable.set(id,{asset_id:id,path:asset.path,tags,people});
    }catch(error){
     if(error.code==='PROJECT_CHANGED')throw error;
@@ -1241,7 +1267,48 @@ function nativeAdapter(ppro,xmp,ownershipStore){
  await progress('save');
  await checkpoint(true);
  if(!await project.save())return {status:'applied',message:'Applied in Premiere; project save did not complete',readback:report};
- if(independent)await checkSearchBins(report,mapped,tagCheck,personCheck);
+ if(independent){
+  report.search_refresh=true;
+  const missing=await checkSearchBins(report,mapped,tagCheck,personCheck);
+  // Premiere can persist private fields without refreshing its search index.
+  // Notify it once per affected master, using only already verified values.
+  const repair={attempted:0,refreshed:0,failed:0,tag_before:report.bin_membership.tag.matched,
+   person_before:report.bin_membership.person.matched};
+  if(missing.size)report.search_repair=repair;
+  let visited=0;
+  for(const [id,kinds] of missing){
+   const row=searchable.get(id);
+   if(!row||(!e.retry_imports&&e.base_readback?.search_refresh&&!changedSearch.has(id)&&
+    Object.values(e.base_readback.bin_membership||{}).some(c=>c.missing||c.unexpected)))continue;
+   if(visited++%BATCH===0)await progress('tags',visited-1,missing.size);
+   await checkpoint();
+   const {clip}=mapped.get(id);
+   try{
+    if(await sourcePath(clip)!==row.path||await clip.isOffline?.())continue;
+    const m=await metadata(clip);
+    if(m.read('FieldLabProjectId')!==e.project_id||m.read('FieldLabAssetId')!==id)continue;
+    const fields={};
+    for(const kind of kinds){
+     const person=kind==='person',key=person?'FieldLabPersonIds':'FieldLabTagIds';
+     const value=[...new Set((person?row.people:row.tags).map(t=>token(t.id,kind)))].join(' ');
+     if(m.read(key)===value)fields[key]=value;
+    }
+    if(!Object.keys(fields).length)continue;
+    repair.attempted++;
+    transact(project,[metaAction(clip,m.doc,fields)],'Field Lab: refresh search');
+    repair.refreshed++;
+   }catch(error){
+    if(error.code==='PROJECT_CHANGED')throw error;
+   }
+  }
+  repair.failed=repair.attempted-repair.refreshed;
+  if(repair.refreshed){
+   await progress('save');
+   await checkpoint(true);
+   if(!await project.save())return {status:'applied',message:'Save the project in Premiere to finish updating search.',readback:report};
+   await checkSearchBins(report,mapped,tagCheck,personCheck);
+  }
+ }
  return {status:'saved',readback:report};
  }
  async function showColumns(){const current=await ppro.Metadata.getProjectPanelMetadata();if(typeof current!=='string'||!current.includes('</md.paths>'))throw Error('Unsupported native column layout');let updated=current;for(const key of ['FieldLabTags','FieldLabNotes','FieldLabVisiblePeople','FieldLabSpeakers']){if(updated.includes('<entry_name>'+key+'</entry_name>'))continue;const entry='<metadata_path><internal>true</internal><namespace>'+NS+'</namespace><description>'+LABELS[key]+'</description><entry_name>'+key+'</entry_name><parent_id>'+NS+'</parent_id></metadata_path>';updated=updated.replace('</md.paths>',entry+'</md.paths>');}if(updated!==current&&!await ppro.Metadata.setProjectPanelMetadata(updated))throw Error('Premiere did not accept the column layout');return {previous:current,current:await ppro.Metadata.getProjectPanelMetadata()};}

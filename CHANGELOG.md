@@ -2,6 +2,15 @@
 
 Read the entries after the installed version through the selected target before updating. Version boundaries below were checked against Git commits, remote tag targets and published GitHub release metadata; dates for published releases use America/Los_Angeles. A withdrawn draft is not an install target. Detailed historical documents may describe development evidence rather than recipient-machine acceptance.
 
+## v0.1.0-alpha.33 — 2026-12-30
+
+[Release notes](docs/RELEASE-v0.1.0-alpha.33.md) · [Changes since alpha.32](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.32...v0.1.0-alpha.33)
+
+- Update existing Premiere panels to 0.1.21. Keep the current pairing, ingest destination and CCC tasks. No new models, database migration or full reindex required from alpha.32. Rolling back software leaves saved Premiere changes in place.
+
+- Premiere updates Search Bins when you remove the last tag or person from a clip. When an older save reported missing or extra matches, the Library queues a fresh sync automatically. Open the same project with the updated Field Lab panel and automatic sync on. No re-pairing or media reindex is needed.
+- If Premiere still misses matches after saving, Field Lab asks it to refresh the affected clips once and checks the actual results again. Export diagnostics includes the repair counts. The [Premiere 2027 trial](docs/PREMIERE-PRODUCTION-VALIDATION.md#premiere-2700-search-bins) describes the limits of local verification.
+
 ## v0.1.0-alpha.32 — 2026-12-29
 
 [Release notes](docs/RELEASE-v0.1.0-alpha.32.md) · [Changes since alpha.31](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.31...v0.1.0-alpha.32)

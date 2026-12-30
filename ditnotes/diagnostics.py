@@ -69,6 +69,10 @@ def metadata_issues(values, *, history=False):
     return result
 
 
+def search_repair_counts(values):
+    return _counts(values, ('attempted', 'refreshed', 'failed', 'tag_before', 'person_before'))
+
+
 def bin_membership(values, *, history=False):
     """Count assignments independently for Tags and People. Bin names can identify subjects."""
     result = {}
@@ -238,6 +242,8 @@ def premiere_summary(status):
             result['metadata_issues'] = issues
         if bins := bin_membership(snapshot.get('bin_membership')):
             result['bin_membership'] = bins
+        if repair := search_repair_counts(snapshot.get('search_repair')):
+            result['search_repair'] = repair
         for key in ('imported_assets', 'skipped_bins', 'membership_only'):
             if isinstance(snapshot.get(key), list):
                 result[key + '_count'] = len(snapshot[key])
@@ -437,6 +443,8 @@ def prior_session(data):
         result['premiere']['metadata_issues'] = issues
     if bins := bin_membership(data['premiere'].get('bin_membership'), history=True):
         result['premiere']['bin_membership'] = bins
+    if repair := search_repair_counts(data['premiere'].get('search_repair')):
+        result['premiere']['search_repair'] = repair
     if identity := identity_summary(data['premiere'].get('identity')):
         result['premiere']['identity'] = identity
     for key in ('skipped_assets', 'skipped_aliases'):

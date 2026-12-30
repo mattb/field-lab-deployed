@@ -8,7 +8,7 @@ Set `APP_HOME` to the managed application home found during discovery. Run the f
 
 ```sh
 bash deploy/bootstrap.sh premiere --home "$APP_HOME" status
-bash deploy/bootstrap.sh premiere --home "$APP_HOME" stage --version 0.1.20
+bash deploy/bootstrap.sh premiere --home "$APP_HOME" stage --version 0.1.21
 ```
 
 Use the returned `candidate_id` as `CANDIDATE`. Inspect the Adobe registration with the returned UPIA executable and `--list all`. If an attempt is outstanding, run `bash deploy/bootstrap.sh premiere --home "$APP_HOME" reconcile` first. An unresolved attempt, unexpected registration, higher installed version, or different build at this version needs review. Leave the current installation intact. If the exact candidate is current and Adobe lists it as enabled, resume at verification.
@@ -16,10 +16,10 @@ Use the returned `candidate_id` as `CANDIDATE`. Inspect the Adobe registration w
 Download the CCX from the selected release. With a previously downloaded copy, set `CCX` to its path and skip the download. Use `gh release download` with the same repository, tag and filename if the network requires authenticated access.
 
 ```sh
-CCX="$(mktemp -d)/Field-Lab-Premiere-0.1.20.ccx"
+CCX="$(mktemp -d)/Field-Lab-Premiere-0.1.21.ccx"
 curl --fail --location --retry 3 --output "$CCX" \
-  'https://github.com/mattb/field-lab-deployed/releases/download/v0.1.0-alpha.32/Field-Lab-Premiere-0.1.20.ccx'
-printf '%s  %s\n' '7e3868b16f675ef9e83437f00d4dd2c77e89793408ea42b524f5a2650ed84aed' "$CCX" | shasum -a 256 -c - &&
+  'https://github.com/mattb/field-lab-deployed/releases/download/v0.1.0-alpha.33/Field-Lab-Premiere-0.1.21.ccx'
+printf '%s  %s\n' '84b06e3066af2b7782fd0f21af270a689902a1815d17eb3ba913339f532e95bb' "$CCX" | shasum -a 256 -c - &&
   bash deploy/bootstrap.sh premiere --home "$APP_HOME" attach-ccx --candidate "$CANDIDATE" --ccx "$CCX"
 ```
 
@@ -61,4 +61,4 @@ If the Library has a named person, check **Field Lab → People** in the Project
 
 For a known matching camera take, compare **Synced audio** in the refreshed Library with **Field Lab → Synced Takes** in Premiere after background checks finish. Look for one editable track per matching WAV and a disabled timecode clip when the channel is separate. A combined stereo clip stays enabled for editing. Use **Export diagnostics** if the files are present but the links are missing. Leave unmatched or unfinished footage intact.
 
-For a previously incomplete sync, compare the saved revision with the last save before updating. Open **Details** for the People and Tags results in the new save. Confirm actual matches separately from clips updated for search only. Leave edited markers and transcripts intact. If matches are missing, export diagnostics and report the counts.
+If the last save had missing or extra Search Bin matches, let automatic sync run once. Keep the original pairing. For a previously incomplete sync, compare the saved revision with the last save before updating. Open **Details** for the People and Tags results in the new save. Confirm actual matches separately from clips updated for search only. Leave edited markers and transcripts intact. If matches are missing, choose **Export diagnostics** in the Library and report the counts, including search_repair if present. Do not repeatedly retry, recreate bins or change tags to trigger a sync.

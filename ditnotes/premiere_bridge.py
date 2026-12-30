@@ -19,6 +19,7 @@ import uuid
 from urllib.parse import unquote
 
 from .atomic import atomic_json
+from .diagnostics import search_repair_counts
 from .ingest_events import DATA_VOLUME
 from .project_store import ProjectStore
 from .premiere_transcript import project_transcript, transcript_summary
@@ -127,7 +128,8 @@ def _baseline(row):
         # A skipped master is not evidence of identity, but neither is it
         # a new import. Preserve this distinction after compacting a large save.
         keys = ('native_project_guid', 'skipped_assets', 'skipped_aliases', 'imported_assets',
-                'absent_assets', 'skipped_bins', 'bins', 'tag_layout', 'people_layout', 'bin_membership')
+                'absent_assets', 'skipped_bins', 'bins', 'tag_layout', 'people_layout', 'bin_membership',
+                'search_refresh')
         return {key: readback[key] for key in keys if key in readback} | {
             'assets': [{k:a[k] for k in ('asset_id', 'path', 'membership_only', 'reason') if k in a}
                        for a in readback['assets']]}
@@ -240,6 +242,13 @@ def _incomplete_search(base):
                for counts in (base or {}).get('bin_membership', {}).values())
 
 
+def _needs_search_refresh(base):
+    # Older panels read the bins without refreshing stale matches. One
+    # attempt by a capable panel is enough, even if some are still missing.
+    return (base and not base.get('search_refresh') and
+            any(c.get('missing') or c.get('unexpected') for c in base.get('bin_membership', {}).values()))
+
+
 def _can_retry_clips(base):
     return (any(base.get(key) for key in ('skipped_assets', 'skipped_aliases', 'skipped_bins'))
             or any(a.get('membership_only') for a in base['assets'])
@@ -264,6 +273,8 @@ def _summary(assets, revision, saved_at, readback, offline=()):
             paths = {a['asset_id']: a['relative_path'] for a in sources}
             result[key] = [dict(asset_id=r['asset_id'], reason=r['reason'], name=paths[r['asset_id']])
                            for r in readback[key]]
+    if repair := search_repair_counts(readback.get('search_repair')):
+        result['search_repair'] = repair
     partial = [a for a in readback.get('assets', []) if a.get('membership_only')]
     if partial or readback.get('metadata_issues') or readback.get('bin_membership'):
         paths = {a['asset_id']: a['relative_path'] for a in assets}
@@ -970,7 +981,8 @@ class PremiereBridge:
                 # in Premiere. Automatic polling must not resubmit unchanged data.
                 retry_clips = (retry_skipped and row and (row['status'] == 'unchanged' or
                                (row['status'] == 'saved' and _can_retry_clips(desired['base_readback']))))
-                if (retry_clips or retry_take is not None or not row or row['status']=='cancelled' or row['desired_hash'] != desired_hash
+                repair_bins = row and row['status'] == 'saved' and _needs_search_refresh(desired['base_readback'])
+                if (repair_bins or retry_clips or retry_take is not None or not row or row['status']=='cancelled' or row['desired_hash'] != desired_hash
                         or (refresh and row['revision'] < int(refresh[0]))):
                     operation_id = 'op_' + uuid.uuid4().hex
                     now = time.time()
@@ -1204,7 +1216,8 @@ class PremiereBridge:
                 # Older panels must leave the retry queued until the new panel opens.
                 field = 'membership_request'
             if repair:
-                field = 'search_first_request'
+                field = ('search_refresh_request' if _needs_search_refresh(request['base_readback'])
+                         else 'search_first_request')
             return {field:request, 'native_project_path':'the updated Field Lab panel',
                     'operation_id':row['operation_id'], 'revision':row['revision']}
         return request

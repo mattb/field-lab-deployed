@@ -30,3 +30,21 @@ Final local checks: 463 Python tests passed, one skipped; the two synthetic medi
 This is one existing development Mac, not a fresh laptop or an unplugged-network certification. Adobe installation/licensing and the ordinary UXP folder permission picker remain prerequisites. A locked Mac prevents further interactive inspection but does not imply that the saved project or local journal failed. Source-media hashes, existing metadata preservation, native tag-bin memberships and annotation receipts are recorded in the local trial evidence, separately from automated tests.
 
 The local service used the development checkout and a separately identified validation runtime. That is not evidence that a production application release was installed. The CCX installation/update tests are actual Adobe installer and host tests. OffShoot and CCC configuration was not changed.
+
+## Premiere 27.0.0 Search Bins
+
+Local trial, 2026-12-30. Use an isolated project and the installed Adobe panel. Generate 1,000 distinct numbered four-second H.264 clips across ten days and forty cards, with 100 timed notes and 250 synthetic transcript packets. Start with 118 tag assignments. Close and reopen the project, then expand to 40 tags in three groups and 20 people. For clip index i from 0 to 999, set j = (73i + offset) mod 1000. Assign tags j mod 40 for j < 385 and (j + 17) mod 40 for j < 200. Assign people j mod 20 for j < 146 and (j + 7) mod 20 for j < 40. Each advance of 17 removes the last tag from 17 clips and the last person from 17 others.
+
+| Save | Action | Tags matched | People matched | Extra Tags / People |
+| --- | --- | ---: | ---: | ---: |
+| 1 | Released panel, initial import | 118/118 | 0/0 | 0 / 0 |
+| 2 | Reopen, offset 0 | 585/585 | 186/186 | 0 / 0 |
+| 3 | Restart Premiere with offset 17 queued | 568/585 | 186/186 | 34 / 17 |
+| 4 | Install candidate, queue unchanged Library snapshot automatically, reopen | 585/585 | 186/186 | 0 / 0 |
+| 5 | Reopen, offset 34 | 585/585 | 186/186 | 0 / 0 |
+| 6 | Restart Premiere, add one timed note only | 585/585 | 186/186 | 0 / 0 |
+| 7 | Restart Premiere with offset 51 queued | 585/585 | 186/186 | 0 / 0 |
+
+The released panel reported both membership and annotation write failures for precisely the 34 clips losing their last assignment. Revision 4 used the ordinary Library snapshot queue without requesting a manual retry. For revisions 4–7 the installed candidate reported the same 60 native Search Bin identities as revision 2, 1,000 distinct masters, no unavailable memberships, 250 verified test transcripts and the expected timed notes. The panel checked returned project item IDs against each expected bin after the save. The test driver used the real Library database and bridge directly and supplied synthetic metadata. It did not test camera decoding, transcription quality or ingest.
+
+The live trial reproduced failed field clears. It did not reproduce the field project's exact counts. A separate automated test models an index returning only 118 of 585 tag assignments and zero of 186 people assignments despite correct metadata. It assumes Premiere indexes a fresh notification. Verify actual post-save memberships in Export diagnostics on the original project before claiming that case resolved. The transcript read failures on that project remain a separate question.

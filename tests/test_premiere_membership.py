@@ -44,7 +44,7 @@ class MembershipRepairTests(unittest.TestCase):
         worker = PremiereJournalWorker(self.project)
         worker.tick()
         envelope = self.request()
-        repair = envelope['search_first_request']
+        repair = envelope['search_refresh_request']
         self.assertEqual(repair['revision'], 2)
         self.assertTrue(repair['search_first'])
         self.assertNotEqual(envelope['native_project_path'], repair['native_project_path'])
@@ -57,16 +57,69 @@ class MembershipRepairTests(unittest.TestCase):
         PremiereJournalWorker(self.project).tick()
         self.assertIsNone(self.request())
 
-    def test_unexpected_match_allows_a_manual_retry_without_polling_forever(self):
+    def test_alpha32_stale_results_repair_once_even_when_counts_remain_partial(self):
+        self.cat['inventory_revision'] = 'unchanged'
+        self.write_catalog()
+        old = self.bridge.queue_snapshot()
+        previous = saved(old)
+        counts = {
+            'person': dict(expected=186, matched=0, missing=186, unexpected=0, unavailable=0),
+            'tag': dict(expected=585, matched=118, missing=467, unexpected=0, unavailable=0)}
+        previous['readback'].update(bin_membership=counts, padding='x'*270000)
+        # The installed panel can finish a pending operation during the update.
+        worker = PremiereJournalWorker(self.project)
+        worker.tick()
+        self.assertEqual(self.request(), old)
+        (self.bridge.exchange/'receipt.json').write_text(json.dumps(previous))
+        worker.tick()
+        envelope = self.request()
+        repair = envelope['search_refresh_request']
+        self.assertEqual(repair['desired_hash'], old['desired_hash'])
+        self.assertEqual(repair['revision'], 2)
+        self.assertNotEqual(envelope['native_project_path'], repair['native_project_path'])
+        self.assertNotIn('retry_imports', repair)
+        self.assertEqual(repair['base_readback']['bin_membership'], counts)
+        PremiereJournalWorker(self.project).tick()
+        self.assertEqual(self.request(), envelope)
+
+        # An unresolved match must not trigger more writes on every launch.
+        after = saved(repair)
+        totals = dict(attempted=490, refreshed=480, failed=10, tag_before=118, person_before=0)
+        after['readback'].update(bin_membership=counts, search_refresh=True, padding='x'*270000,
+                                 search_repair=dict(totals, detail='PRIVATE'))
+        self.assertEqual(self.bridge.acknowledge(after)['snapshot_summary']['search_repair'], totals)
+        worker.tick()
+        PremiereJournalWorker(self.project).tick()
+        self.assertIsNone(self.request())
+        self.assertEqual(self.bridge.queue_snapshot()['revision'], 2)
+        self.assertEqual(self.bridge.queue_snapshot(retry_skipped=True)['revision'], 3)
+
+    def test_matching_alpha32_search_results_need_no_new_save(self):
+        op = self.bridge.queue_snapshot()
+        receipt = saved(op)
+        receipt['readback']['bin_membership'] = {
+            'tag': dict(expected=585, matched=585, missing=0, unexpected=0, unavailable=0)}
+        self.bridge.acknowledge(receipt)
+        PremiereJournalWorker(self.project).tick()
+        self.assertIsNone(self.request())
+
+    def test_unexpected_match_refreshes_once_then_allows_a_manual_retry(self):
         op = self.bridge.queue_snapshot()
         receipt = saved(op)
         receipt['readback']['bin_membership'] = {
             'tag': dict(expected=2, matched=2, missing=0, unexpected=1, unavailable=0)}
         self.bridge.acknowledge(receipt)
         PremiereJournalWorker(self.project).tick()
+        refresh = self.request()['search_refresh_request']
+        self.assertEqual(refresh['revision'], 2)
+        after = saved(refresh)
+        after['readback'].update(bin_membership=receipt['readback']['bin_membership'], search_refresh=True)
+        self.bridge.acknowledge(after)
+        PremiereJournalWorker(self.project).tick()
         self.assertIsNone(self.request())
         retry = self.bridge.queue_snapshot(retry_skipped=True)
-        self.assertEqual(retry['revision'], 2)
+        self.assertTrue(retry['retry_imports'])
+        self.assertEqual(retry['revision'], 3)
         self.assertEqual(self.request()['search_first_request']['operation_id'], retry['operation_id'])
 
     @unittest.skipUnless(Path('/System/Volumes/Data/Users').is_dir() and Path.home().is_relative_to('/Users'),

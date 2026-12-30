@@ -1,5 +1,5 @@
 'use strict';
-const BUILD_ID='main-bf745459b439';
+const BUILD_ID='main-4c228fec20de';
 const ppro=require('premierepro');
 const {storage,xmp,host}=require('uxp');
 const version=String(host?.version||'0').split('.').map(Number);
@@ -220,7 +220,7 @@ async function sync(automatic=false,approval=null){
  try{
   const local=await bridgeFolder();
   const {request:packet,state}=await readQueue(local);
-  const request=packet?.search_first_request||packet?.membership_request||packet?.redirect_request||packet?.identity_request||packet;
+  const request=packet?.search_refresh_request||packet?.search_first_request||packet?.membership_request||packet?.redirect_request||packet?.identity_request||packet;
   if(waitingForProject?.id!==request?.operation_id){
    waitingForProject=null;
    offerConfirmation();

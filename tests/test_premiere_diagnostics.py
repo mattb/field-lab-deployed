@@ -20,7 +20,8 @@ class PremiereSupportTests(unittest.TestCase):
                                 name='PRIVATE', examples=[
                                     dict(asset_id=row['asset_id'], id=prefix+'b'*32,
                                          name='PRIVATE', reason='missing') for row in rows[:29]])
-        return dict(metadata_issues=rows, membership_only=rows, bin_membership=groups)
+        return dict(metadata_issues=rows, membership_only=rows, bin_membership=groups,
+                    search_repair=dict(attempted=200, refreshed=199, failed=1, tag_before=118, person_before=0))
 
     def test_partial_repair_export_and_restart(self):
         source = self.snapshot()
@@ -37,6 +38,7 @@ class PremiereSupportTests(unittest.TestCase):
                 tracker.close()
             self.assertEqual(data['membership_only_count'], 216)
             issues = data['metadata_issues']
+            self.assertEqual(data['search_repair'], source['search_repair'])
             self.assertEqual(issues['steps'], {'manifest': 215, 'marker_verify': 1})
             self.assertEqual(issues['fields'], {'FieldLabManifest': 215, 'marker': 1})
             self.assertEqual(issues['reasons'], {'invalid': 215, 'mismatch': 1})
@@ -55,6 +57,7 @@ class PremiereSupportTests(unittest.TestCase):
             other.start_history(root)
             try:
                 prior = other.sessions[-1]['premiere']
+                self.assertEqual(prior['search_repair'], source['search_repair'])
                 self.assertEqual(prior['metadata_issues']['steps'], issues['steps'])
                 self.assertEqual(prior['membership_only_count'], 216)
                 self.assertEqual(prior['bin_membership']['person']['missing'], 29)
@@ -70,13 +73,16 @@ class PremiereSupportTests(unittest.TestCase):
             person=dict(expected=100, matched=-1, missing=2**53, examples=[
                 {}, None, dict(reason=['missing']), dict(reason='PRIVATE'), dict(reason='unavailable',
                     asset_id='/PRIVATE', id='tag_PRIVATE', file='PRIVATE')]))
+        source['search_repair'] = dict(attempted=-2, refreshed=True, failed='PRIVATE', tag_before=0, name='PRIVATE')
         receipt = dict(status='conflict', readback=source)
         packet = premiere_summary(dict(last_receipt=receipt, snapshot_summary=self.snapshot()))
         self.assertEqual(packet['metadata_issues'], dict(steps=dict(membership_verify=1),
                                                          examples=[dict(step='membership_verify')]))
         self.assertEqual(packet['bin_membership'], dict(person=dict(expected=100,
             examples=[dict(reason='unavailable')])))
+        self.assertEqual(packet['search_repair'], dict(tag_before=0))
         self.assertNotIn('PRIVATE', json.dumps(packet))
+        packet['search_repair']['attempted'] = 'PRIVATE'
         packet['metadata_issues']['steps'].update(PRIVATE=99, markers=False)
         packet['metadata_issues']['examples'][0].update(field='PRIVATE')
         packet['bin_membership']['person']['examples'][0].update(id='PRIVATE')
@@ -88,5 +94,5 @@ class PremiereSupportTests(unittest.TestCase):
 
     def test_legacy_save_never_implies_a_successful_bin_audit(self):
         summary = premiere_summary(dict(snapshot_summary=dict(clips=671, tag_bins=25)))
-        for key in ('membership_only_count', 'metadata_issues', 'bin_membership'):
+        for key in ('membership_only_count', 'metadata_issues', 'bin_membership', 'search_repair'):
             self.assertNotIn(key, summary)
