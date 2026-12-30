@@ -143,7 +143,7 @@ In Premiere, open **Field Lab → Synced Takes** and double-click the camera seq
 
 Premiere links directly to a WAV on another connected ingest drive. If the recording goes offline, reconnect that drive. Leave both drives connected while editing or exporting.
 
-Once Premiere confirms a save, you can edit the sequence. Later metadata changes preserve your mix. Late microphones join the existing sequence on new tracks when Field Lab can follow the cuts. For speed changes, ambiguous edits or revised timing, look for a new sequence beside the original. If a take is missing, open **Premiere** at the top of the Library. Choose the take and **Retry take**, or use **Restore a deleted synced take → Restore missing sequence** if you deleted it.
+Once Premiere confirms a save, you can edit the sequence. Later metadata changes preserve your mix. Late microphones join the existing sequence on new tracks when Field Lab can follow the cuts. For speed changes or ambiguous edits, look for a new sequence in **Synced Takes**. When an existing mic’s timing changes, use the new **Synced · Corrected** sequence for fresh edits. Later corrections get a number. Existing cuts and mixes keep their original timing. If a take is missing, open **Premiere** at the top of the Library. Choose the take and **Retry take**, or use **Restore a deleted synced take → Restore missing sequence** if you deleted it.
 
 ### Notes, tags and People
 

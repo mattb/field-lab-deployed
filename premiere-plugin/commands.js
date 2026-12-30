@@ -1,5 +1,5 @@
 'use strict';
-const BUILD_ID='commands-5d3a3b74edff';
+const BUILD_ID='commands-084ec3987278';
 // Bounded native navigation/selects. This path never refreshes source metadata.
 const {stable}=require('./native-values.js');
 function commandAdapter(ppro,helpers){
@@ -113,6 +113,7 @@ function commandAdapter(ppro,helpers){
    if(manifest.extension?.added)manifest.extension.added=manifest.extension.added.map(canonical);
    return true;
   }
+  const history=new Map();
   let output;
   try{
    output=await ensureBin(project,managed,'Synced Takes');
@@ -128,6 +129,11 @@ function commandAdapter(ppro,helpers){
      const camera=manifest.command.ranges[0].asset_id;
      if(!redirectedTakes.has(camera))redirectedTakes.set(camera,[]);
      redirectedTakes.get(camera).push({sequence,manifest});
+    }
+    if(manifest.state==='complete'){
+     const camera=manifest.command.ranges?.[0]?.asset_id;
+     if(!history.has(camera))history.set(camera,[]);
+     history.get(camera).push(manifest);
     }
     const key=manifest.operation_id;
     existing.set(key,existing.has(key)?null:{sequence,manifest});
@@ -155,6 +161,22 @@ function commandAdapter(ppro,helpers){
   // Only extend an owned timeline. Never insert into a track an editor already
   // used. Limit automatic assembly to straight, full-speed camera cuts.
   const timing=mic=>[mic.start,mic.end,mic.offset_seconds];
+  // Compare the shared recordings, ignoring new mics and changes in clip length.
+  // Remember the number on the sequence so a rename or bin move leaves it intact.
+  function nextCorrection(take){
+   const previous=history.get(take.camera_id)||[];
+   let latest=0,coverage=0,changed=false;
+   for(const manifest of previous){
+    latest=Math.max(latest,manifest.correction||0);
+    const shared=take.mics.filter(m=>Number.isFinite(manifest.mic_timing?.[m.asset_id]?.[2]));
+    // A prior three-mic take cannot tell us whether mic four moved.
+    if(!shared.length||shared.length<coverage)continue;
+    const different=shared.some(m=>manifest.mic_timing[m.asset_id][2]!==m.offset_seconds);
+    changed=shared.length>coverage?different:changed&&different;
+    coverage=shared.length;
+   }
+   return changed?latest+1:0;
+  }
   async function extensionFor(take,prior){
    const candidates=prior?[prior]:[...existing.values()].filter(p=>p&&
     p.manifest.state==='complete'&&p.manifest.command.ranges?.[0]?.asset_id===take.camera_id&&
@@ -238,7 +260,7 @@ function commandAdapter(ppro,helpers){
      }
     }
     if(prior===null){reason='review';throw Error('Two copies of this take');}
-    const title=camera.name.replace(/\.[^.]+$/,'')+' · Synced · '+take.id.slice(0,6);
+    const prefix=camera.name.replace(/\.[^.]+$/,'')+' · Synced · ';
     const conflict=()=>{reason='review';throw Error('Existing edits have been kept.');};
     let expanded=null;
     if(!prior||prior.manifest.extension){
@@ -246,11 +268,18 @@ function commandAdapter(ppro,helpers){
      if(prior&&!expanded)conflict();
     }
     const extension=expanded?.extension;
+    let correction=(expanded||prior)?.manifest.correction;
     let sequence;
     if(expanded)sequence=expanded.sequence;
     else if(prior)sequence=prior.sequence;
     else{
-     let name=title;
+     correction=nextCorrection(take);
+     let name=prefix+take.id.slice(0,6);
+     if(correction){
+      const corrected=()=>prefix+'Corrected'+(correction>1?' '+correction:'');
+      while(names.has(corrected()))correction++;
+      name=corrected();
+     }
      if(names.has(name))conflict();
      names.add(name);
      sequence=await project.createSequenceFromMedia(name,[clips.get(take.camera_id)],projectItem(output));
@@ -268,7 +297,7 @@ function commandAdapter(ppro,helpers){
     const building=!prior||prior.manifest.state==='building';
     async function mark(state){
      const item=await sequence.getProjectItem(),meta=await metadata(item);
-     const manifest={operation_id:operation,state,camera_tracks:count,disabled_tracks:disabled,
+     const manifest={operation_id:operation,state,correction,camera_tracks:count,disabled_tracks:disabled,
       mic_ids:take.mics.map(m=>m.asset_id),extension,
       mic_timing:Object.fromEntries(take.mics.map(m=>[m.asset_id,timing(m)])),
       command:{kind:'sync',ranges:[{asset_id:take.camera_id,start:0,end:camera.duration}]}};

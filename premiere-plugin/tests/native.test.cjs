@@ -355,6 +355,7 @@ test('retimed camera edits stay intact and get a separate full take',async()=>{
  assert.equal((await project.getSequences()).length,2);
  assert.equal(sequence.tracks.length,13);
  assert.equal(sequence.video[0].speed,2);
+ assert.doesNotMatch(result.readback.synced_takes[0].name,/Corrected/);
 });
 
 test('unverified channel order on a pre-existing master stays enabled',async()=>{
@@ -439,6 +440,7 @@ test('a revised waveform offset creates a corrected take and preserves the edite
   assert.equal(take.id,e.synced_takes[0].id);
   assert.equal(take.extended,undefined);
   assert.equal(take.mics[0].source_start,12.081);
+  assert.equal(take.name,'a · Synced · Corrected');
   assert.equal((await project.getSequences()).length,2);
   assert.equal(original.name,'Editor mix');
   assert.equal(original.tracks[11].muted,true);
@@ -448,6 +450,81 @@ test('a revised waveform offset creates a corrected take and preserves the edite
   assert.deepEqual((await adapter.apply(e)).readback.synced_takes,[take]);
   assert.equal((await project.getSequences()).length,2);
  }
+});
+
+test('a retimed three-mic edit does not hide a later correction to the fourth mic',async()=>{
+ const {adapter,e,project,sequence}=await lateMicFixture();
+ sequence.video[0].speed=2;
+ const original=await adapter.apply(e);
+ assert.doesNotMatch(original.readback.synced_takes[0].name,/Corrected/);
+ e.synced_takes[0].mics[3].offset_seconds=2.4;
+ e.synced_takes[0].id='c'.repeat(20);
+ const result=await adapter.apply(e);
+ assert.equal(result.readback.synced_takes[0].name,'a · Synced · Corrected');
+ assert.equal((await project.getSequences()).length,3);
+ assert.equal(sequence.video[0].speed,2);
+});
+
+test('successive corrections are numbered across restarts and replay keeps the editor’s mix',async()=>{
+ const {adapter,e,project,ppro}=syncFixture();
+ await adapter.apply(e);
+ const [original]=await project.getSequences();
+ const originalName=original.name;
+ assert.doesNotMatch(originalName,/Corrected/);
+ for(const [index,offset] of [-12.081,-12.237].entries()){
+  const revision=index+2;
+  const request=structuredClone(e);
+  request.revision=revision;
+  request.operation_id='revision-'+revision;
+  request.synced_takes[0].id=String(revision).repeat(20);
+  request.synced_takes[0].mics[0].offset_seconds=offset;
+  const fresh=()=>nativeAdapter(ppro,{XMPMeta});
+  const {readback}=await fresh().apply(request);
+  const [take]=readback.synced_takes;
+  const name='a · Synced · Corrected'+(index?' 2':'');
+  assert.equal(take.name,name);
+  assert.equal(take.mics[0].source_start,-offset);
+  assert.deepEqual((await fresh().apply(request)).readback.synced_takes,[take]);
+  const sequences=await project.getSequences();
+  assert.equal(sequences.length,revision);
+  assert.equal(sequences.at(-1).name,name);
+  if(!index){
+   sequences[1].tracks[11].muted=true;
+   sequences[1].video[0].input=1;
+  }
+ }
+ const [old,first,second]=await project.getSequences();
+ assert.equal(old.name,originalName);
+ assert.equal(old.tracks[10].getTrackItems()[0].input,12.16);
+ assert.equal(first.name,'a · Synced · Corrected');
+ assert.equal(first.tracks[10].getTrackItems()[0].input,12.081);
+ assert.equal(first.tracks[11].muted,true);
+ assert.equal(first.video[0].input,1);
+ assert.equal(second.video[0].input,0);
+});
+
+test('retry after interrupted corrected mic placement resumes the same named sequence',async()=>{
+ const {adapter,e,project,ppro}=syncFixture();
+ await adapter.apply(e);
+ e.synced_takes[0].id='d'.repeat(20);
+ e.synced_takes[0].mics[0].offset_seconds=-12.237;
+ const transact=project.executeTransaction;
+ project.executeTransaction=function(fn,label){
+  const success=transact(fn,label);
+  if(label.endsWith('place microphone'))throw Error('simulated interruption');
+  return success;
+ };
+ const interrupted=await adapter.apply(e);
+ assert.equal(interrupted.readback.deferred_takes[0].reason,'assembly');
+ project.executeTransaction=transact;
+ const [original,partial]=await project.getSequences();
+ assert.equal(partial.name,'a · Synced · Corrected');
+ const {readback}=await nativeAdapter(ppro,{XMPMeta}).apply(e);
+ assert.equal(readback.synced_takes[0].name,partial.name);
+ assert.equal(readback.synced_takes[0].mics.length,4);
+ assert.equal(readback.synced_takes[0].mics[0].source_start,12.237);
+ assert.equal(original.tracks[10].getTrackItems()[0].input,12.16);
+ assert.deepEqual(await project.getSequences(),[original,partial]);
 });
 
 test('Premiere can floor the raw WAV to a frame before trimming, while final offsets stay sample-close',async()=>{
