@@ -1,4 +1,4 @@
-# Field Lab alpha.32
+# v0.1.0-alpha.32 — Recover space after interrupted transfers
 
 ## Recover space after repeated or interrupted transfers
 
