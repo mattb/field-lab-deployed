@@ -77,7 +77,7 @@ For one tag, choose **+** to make a group and drag the tag into it. You can also
 
 ## Development
 
-The [Premiere bridge prototype](docs/PREMIERE-BRIDGE.md) includes a disposable synthetic MP4 corpus, local web controls, and a native UXP panel for tags, notes, transcripts, previews and selects. See the [native test results](docs/PREMIERE-NATIVE-VALIDATION.md) for what was actually demonstrated and the remaining gaps. It is development work, not a published field deployment.
+Read [Building Field Lab inside Premiere](docs/PREMIERE-GOTCHAS.md) before changing the panel or bridge. It covers editorial ownership, timeline timing, recovery and the field reports that changed our tests. The [original prototype](docs/PREMIERE-BRIDGE.md), [native trials](docs/PREMIERE-NATIVE-VALIDATION.md) and [installed panel trials](docs/PREMIERE-PRODUCTION-VALIDATION.md) document different stages of development.
 
 Application source is in `ditnotes/`, `search/`, `viewer/` and `native-progress/`. Deployment scripts are in `deploy/`. See [CONTRIBUTING.md](CONTRIBUTING.md). Earlier research and experiments are retained under `docs/research/` and `development/` as historical context; their old paths and benchmark results are not installation defaults or portable certification.
 

@@ -4,6 +4,8 @@ Field Lab helps a filmmaker get footage off cards, find and annotate it, back it
 
 The checkout contains source. The installed application lives separately. For development, start with [Design for the person on location](#design-for-the-person-on-location). For installation or updates, read `docs/OPERATIONS.md` and the applicable prompt in `docs/prompts/`.
 
+**Always read [PREMIERE-GOTCHAS.md](docs/PREMIERE-GOTCHAS.md) in full before starting any work on the Premiere integration**, including diagnosis, planning, implementation, testing and deployment.
+
 ## Update requests from a repository URL
 
 For a request such as “Update this laptop’s Field Lab installation from https://github.com/mattb/field-lab-deployed”, start at `docs/UPDATE.md`. No large pasted prompt or explicit “adopt backups” phrase is required. Resolve the newest published release INCLUDING prereleases unless a ref is specified, pin it, read its `FIELD-LAB-RELEASE.json`, deploy it and apply its listed workflow migrations. Main-branch code is not itself a published release. Read current repository instructions even when an installed skill is stale.
