@@ -1,5 +1,8 @@
-// Show the clock the camera supplied. Parsing a zoneless recording with Date
-// would silently apply the editor's current time zone.
+// Locale controls the label format. The browser supplies the laptop's zone.
+const localStamp = new Intl.DateTimeFormat('en-NZ', {
+  day:'numeric', month:'short', year:'numeric', hourCycle:'h23',
+  hour:'2-digit', minute:'2-digit', second:'2-digit', timeZoneName:'short',
+});
 const months = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ');
 function displayStamp(value) {
   if (typeof value !== 'string') return '';
@@ -10,9 +13,11 @@ function displayStamp(value) {
       +day > new Date(Date.UTC(+year, +month, 0)).getUTCDate()) return '';
   const date = +day + ' ' + months[+month-1] + ' ' + year;
   if (!hour) return date;
-  const zone = !offset ? '' : /^(Z|[+-]00:?00)$/i.test(offset) ? ' UTC' :
-    ' UTC' + offset.replace(/^(.[0-9]{2})([0-9]{2})$/, '$1:$2');
-  return date + ', ' + hour + ':' + minute + ':' + second + zone;
+  // Ingest folders, filenames and recorder clocks without an offset are already local.
+  const time = hour + ':' + minute + ':' + second;
+  if (!offset) return date + ', ' + time;
+  const zone = offset.toUpperCase().replace(/^([+-]\d{2})(\d{2})$/, '$1:$2');
+  return localStamp.format(new Date(year + '-' + month + '-' + day + 'T' + time + zone));
 }
 
 function clock(tags = {}) {

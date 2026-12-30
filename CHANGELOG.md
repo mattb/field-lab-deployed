@@ -4,6 +4,13 @@ Read the entries after the installed version through the selected target before 
 
 ## Unreleased
 
+## v0.1.0-alpha.30 — 2026-12-29
+
+[Release notes](docs/RELEASE-v0.1.0-alpha.30.md) · [Changes since alpha.29](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.29...v0.1.0-alpha.30)
+
+- Reload open Library tabs after updating. No reindexing or changes to the shoot, CCC or Premiere panel 0.1.19 are required.
+- Library timestamps use the laptop’s time zone, including daylight saving on the recording date. Ingest folder dates and camera clocks without a time zone stay as recorded.
+
 ## v0.1.0-alpha.29 — 2026-12-28
 
 [Release notes](docs/RELEASE-v0.1.0-alpha.29.md) · [Changes since alpha.28](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.28...v0.1.0-alpha.29)
