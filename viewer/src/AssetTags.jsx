@@ -16,7 +16,7 @@ function TagOption({children,classNames,option,choose,...props}){
  </div>;
 }
 
-export function AssetTags({browseTags,contentId,assetId,aliases=[],projectId,onPending,onChanged,apiBase='',readOnly=false,refreshKey}){
+export function AssetTags({browseTags,contentId,assetId,aliases=[],projectId,onPending,onChanged,apiBase='',readOnly=false,refreshKey,children}){
  const [text,setText]=useState(''),[saved,setSaved]=useState([]),[vocabulary,setVocabulary]=useState([]);
  const [loaded,setLoaded]=useState(false),[loading,setLoading]=useState(true),[saving,setSaving]=useState(false);
  const [error,setError]=useState(''),[conflict,setConflict]=useState(false),[status,setStatus]=useState('');
@@ -177,7 +177,7 @@ export function AssetTags({browseTags,contentId,assetId,aliases=[],projectId,onP
    remember(next,true);
    const done=sameTags(parseTags(next),savedRef.current);
    if(!done)resave.current=true;
-   if(done)onChanged(!!savedRef.current.length);
+   if(done)onChanged(!!savedRef.current.length,savedRef.current);
    if(!alive.current)return;
    setSaved(savedRef.current);refreshVocabulary(data.vocabulary);setText(next);
    setStatus(sameTags(parseTags([next,query.current].join(', ')),savedRef.current)?'Saved':'');
@@ -191,7 +191,7 @@ export function AssetTags({browseTags,contentId,assetId,aliases=[],projectId,onP
    if(!blocked.current&&!retry.current&&resave.current&&!sameTags(body.tags,parseTags(textRef.current))){
     if(sameTags(parseTags(textRef.current),savedRef.current)){
      remember(textRef.current,true);
-     onChanged(!!savedRef.current.length);
+     onChanged(!!savedRef.current.length,savedRef.current);
     }
     return;
    }
@@ -239,6 +239,7 @@ export function AssetTags({browseTags,contentId,assetId,aliases=[],projectId,onP
    onAdd={choose} onDelete={remove} onInput={typeQuery}
    onFocus={()=>{if(loaded)void load(false);}} onBlur={()=>requestAnimationFrame(()=>{if(alive.current&&query.current.trim()&&!root.current?.contains(document.activeElement))void save();})}
    ariaErrorMessage={error?id+'-error':undefined} isInvalid={!!error}/>
+  {children}
   {!readOnly&&loaded&&error&&(dirty||retry.current)&&!saving&&!conflict&&<button type="submit">Retry save</button>}
   {needsChoice&&!saving&&!error&&<span className="asset-tags-status" role="status">Choose a tag or create “{pending}”.</span>}
   {(saving||status&&!needsChoice)&&<span className="asset-tags-status" role="status">{saving?'Saving…':status}</span>}

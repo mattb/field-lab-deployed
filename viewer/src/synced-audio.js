@@ -1,5 +1,16 @@
 // Link both directions from the same overlap. Only the video stores the relationship.
 export function relatedAudio(selected, assets, locations) {
+  return resolveRecordings(selected,assets,locations,'synced_audio');
+}
+
+// Suggestions are video-only. Keep them out of the player, transcripts and reverse links.
+export function possibleAudio(selected, assets, locations, synced) {
+  if(selected?.kind!=='video'||!selected.audio_candidates?.length)return [];
+  return resolveRecordings(selected,assets,locations,'audio_candidates')
+    .filter(link=>link.alignment && link.target.available!==false && !synced.some(item=>item.target.id===link.target.id));
+}
+
+function resolveRecordings(selected, assets, locations, field) {
   if (!selected) return [];
   const volume = assets;
   const local = new Map(volume.map(a => [JSON.stringify([a.primary_id,a.original_asset_id || a.id]), a]));
@@ -9,7 +20,7 @@ export function relatedAudio(selected, assets, locations) {
   for (const video of volume) {
     const camera = resolve(video.id);
     if (!camera || video.kind !== 'video' || (selected.kind === 'video' && camera !== selected)) continue;
-    for (const link of video.synced_audio || []) {
+    for (const link of video[field] || []) {
       const audio = resolve((ids.get(link.asset_id) || local.get(JSON.stringify([video.primary_id,link.asset_id])))?.id);
       if (audio?.kind !== 'audio' || (selected.kind === 'audio' && audio !== selected)) continue;
       const {start,end,offset_seconds:offset} = link;
@@ -73,6 +84,8 @@ export function hasCleanAudio(asset) {
 export function matchMessage(asset){
   if(asset.audio_check_pending)return '';
   switch(asset.audio_match_reason){
+    case 'checking_audio': return 'Checking mic recordings…';
+    case 'possible_match': return '';
     case 'no_same_day': return 'No timecoded WAV found for this recording day.';
     case 'no_overlap': return 'The WAV recordings from this day don’t overlap this video.';
     case 'clock_conflict': return 'The recorded clocks disagree. You can link the recordings by hand.';

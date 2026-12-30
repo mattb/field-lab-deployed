@@ -12,6 +12,7 @@ import subprocess
 from . import ltc_native
 
 VERSION = 1
+MATCH_VERSION = 2
 DECODER = "libltc" if ltc_native.decoder else "builtin"
 DETECTOR_RECIPE = "audio-scan-" + DECODER
 EXTENSIONS = {".mov", ".mp4", ".wav", ".wave"}
@@ -182,10 +183,12 @@ def decode_ltc(signal, hint=None):
     ]
     if len(lengths) < 4:
         return None
-    measured = 48000 / float(np.mean(lengths))
+    # libltc can extrapolate the first frame boundary. A few samples of
+    # startup error can turn 23.976 into 24 on a short burst. The picture
+    # rate may itself be rounded, so prefer the observed audio cadence.
+    typical = np.median(lengths)
+    measured = 48000 / float(np.mean([n for n in lengths if abs(n - typical) <= 5] or lengths))
     rate = min(RATES, key=lambda r: abs(r - measured))
-    if len(lengths) < 20 and hint and min(abs(hint / r - 1) for r in (rate, rate * 2)) < 0.002:
-        rate = min(RATES, key=lambda r: min(abs(r - hint), abs(r * 2 - hint)))
     if abs(rate - measured) > 0.12:
         return None
     nominal = round(rate)
@@ -197,6 +200,8 @@ def decode_ltc(signal, hint=None):
         )):
             continue
         number = seconds * nominal + frame - (2 * (minutes - minutes // 10) if drop else 0)
+        if rows[0][1] > 23 * 3600 and seconds < 3600:
+            number += 86400 * nominal - (2592 if drop else 0)
         starts.append(number / rate - pos / 48000)
     if len(starts) < 6:
         return None
@@ -216,7 +221,7 @@ def _embedded(info, video):
     fmt = info.get("format", {})
     tagged = [s for s in info.get("streams", []) if s.get("codec_tag_string") == "tmcd"]
     for stream in tagged + [video, fmt]:
-        label = stream.get("tags", {}).get("timecode", "")
+        label = stream.get("tags", {}).get("timecode") or ""
         match = re.fullmatch(r"(\d\d):(\d\d):(\d\d)([:;])(\d\d)", label)
         if not match:
             continue
@@ -241,7 +246,12 @@ def _embedded(info, video):
             if not skipped or (m % 10 and not s and frame < skipped):
                 continue
             number -= skipped * (minutes - minutes // 10)
-        origin = float(stream.get("start_time", fmt.get("start_time", 0))) - float(fmt.get("start_time", 0))
+        try:
+            origin = float(stream.get("start_time", fmt.get("start_time", 0))) - float(fmt.get("start_time", 0))
+        except (TypeError, ValueError):
+            continue  # Bad tmcd metadata mustn't discard decoded audio timecode.
+        if not math.isfinite(origin):
+            continue
         return dict(
             kind="embedded",
             clock=number / known - origin,
@@ -328,7 +338,8 @@ def _camera(path, wave=None, *, deep=False):
                 if result:
                     clock, rate = result
                     tone.add(i)
-                    observations.append((clock - offset - t, rate))
+                    observations.append(dict(clock=clock - offset - t, rate=rate, at=offset + t,
+                                             stream=stream["index"], channel=i))
         routes.append(
             dict(
                 stream=stream["index"],
@@ -338,11 +349,45 @@ def _camera(path, wave=None, *, deep=False):
             )
         )
     if not observations:
-        return wave if wave is not None else _embedded(info, video)
+        if wave is not None:
+            return wave
+        counter = _embedded(info, video)
+        if counter and not routes:
+            counter["has_clean_audio"] = False
+        return counter
     anchor = next(r for r in routes if r["ltc_channels"])
     # LTC is the shared recorder clock. A camera's independent tmcd track may
     # have a different source. Keep muting if the audio clocks disagree.
-    clock, rate = observations[0]
+    # A window past midnight can project the clip start into the previous
+    # day. A non-drop 23.976 clock wraps after 24 hours of labelled frames.
+    for row in observations:
+        r = row["rate"]
+        if row["clock"] < 0:
+            periods = [86400 * round(r) / r]
+            if r == 30000 / 1001:
+                periods.append((86400 * 30 - 2592) / r)
+            for other in observations:
+                if other["rate"] == r and other["clock"] > 23 * 3600:
+                    row["clock"] += min(periods, key=lambda p: abs(row["clock"] + p - other["clock"]))
+                    break
+
+    # Vote within each channel. Two matching windows can rescue a dropout
+    # or a bad section. Duplicating one feed across channels must never
+    # override an independent, conflicting timecode feed.
+    channels = {}
+    for row in observations:
+        channels.setdefault((row["stream"], row["channel"]), []).append(row)
+    choices = []
+    conflict = False
+    for windows in channels.values():
+        def peers(sample):
+            return [w for w in windows if w["rate"] == sample["rate"]
+                    and abs(w["clock"] - sample["clock"]) <= 1 / sample["rate"]]
+        majority = max((peers(w) for w in windows), key=len)
+        if len(majority) <= len(windows) / 2:
+            conflict = True
+        choices.append((float(np.median([w["clock"] for w in majority])), majority[0]["rate"]))
+    clock, rate = choices[0]
     day = wave.get("day") if wave is not None else _camera_day(fmt)
     result = dict(
         anchor,
@@ -352,7 +397,15 @@ def _camera(path, wave=None, *, deep=False):
         day=day,
         audio_streams=routes,
     )
-    if any(r != rate or abs(c - clock) > 1 / rate for c, r in observations):
+    if wave is None:
+        embedded = _embedded(info, video)
+        if embedded:
+            result["embedded"] = embedded
+    result["ltc_windows"] = len(observations)
+    result["ltc_agree"] = sum(r["rate"] == rate and abs(r["clock"] - clock) <= 1 / rate
+                              for r in observations)
+    result["ltc_observations"] = observations[:15]
+    if conflict or any(r != rate or abs(c - clock) > 1 / rate for c, r in choices):
         result["clock_conflict"] = True
     if wave and (
         wave.get("clock_conflict")
@@ -416,6 +469,13 @@ def recording_day(relative, record):
     # over a later card dump when its timestamp agrees with the file date.
     if stamp and (stamp == modified or stamp == folder):
         return stamp
+    # A recorder can write its modification time at the end of a take
+    # that began before local midnight. Keep the corroborated start date.
+    duration = record.get("duration") or 0
+    if stamp and mtime and duration > 0:
+        start = datetime.fromtimestamp(mtime / 1e9 - duration)
+        if start.date().isoformat() == stamp:
+            return stamp
     # A card may be offloaded days after recording. OffShoot preserves the
     # original modification timestamp, even with a stale MOV creation tag.
     if folder and modified and modified < folder:
@@ -430,13 +490,21 @@ def link_audio(assets, records):
     for asset in assets:
         rec = records[asset["relative_path"]]
         asset["audio_check_pending"] = Path(asset["relative_path"]).suffix.lower() in EXTENSIONS and not clock_current(rec)
-        for key in ("timecode_audio", "recording_day", "audio_overrides"):
+        for key in ("timecode_audio", "recording_day", "audio_overrides", "audio_match_version", "alternate_wave_day"):
             asset.pop(key, None)
         if rec.get("audio_overrides"):
             asset["audio_overrides"] = rec["audio_overrides"]
         if rec.get("timecode_audio"):
             asset["timecode_audio"] = dict(rec["timecode_audio"])
             asset["recording_day"] = recording_day(asset["relative_path"], rec)
+            # A recorder may stamp local wall time while the laptop has since
+            # crossed the date line. Use the preserved file date only to
+            # propose a sound check, never to publish a clock-only match.
+            mtime = (rec.get("stat") or {}).get("mtime_ns")
+            if mtime and asset["timecode_audio"]["kind"] == "wave" and asset["recording_day"]:
+                local = datetime.fromtimestamp(mtime / 1e9).date()
+                if abs((local - date.fromisoformat(asset["recording_day"])).days) == 1:
+                    asset["alternate_wave_day"] = local.isoformat()
     match_audio(assets, records)
 
 
@@ -462,7 +530,7 @@ def canonical_choices(choices, aliases, prefix=""):
     return result
 
 
-def match_audio(assets, records=None):
+def match_audio(assets, records=None, *, measure=None):
     """Join time intervals on the recording day, including takes crossing midnight."""
     from collections import defaultdict
     from bisect import bisect_left
@@ -482,18 +550,22 @@ def match_audio(assets, records=None):
         code = asset.get("timecode_audio") or {}
         day = asset.get("recording_day")
         asset.pop("synced_audio", None)
+        asset.pop("audio_candidates", None)
         asset.pop("audio_match_reason", None)
+        if code.get("clock") is not None and code.get("kind") != "wave":
+            asset["audio_match_version"] = MATCH_VERSION
         if aliases.get(asset["id"], asset["id"]) != asset["id"]:
             continue
         if asset["id"] in overrides:
             cameras.append(asset)
-        if code.get("clock_conflict"):
+        if code.get("clock_conflict") and code.get("kind") == "wave":
             asset["audio_match_reason"] = "clock_conflict"
-            code["explanation"] = "The clocks disagree. Choose a recording to sync by hand."
         elif not day or code.get("clock") is None or not asset.get("duration"):
             asset["audio_match_reason"] = "no_clock"
         elif code["kind"] == "wave":
             waves[date.fromisoformat(day).toordinal()].append((code["clock"],asset["id"]))
+            if asset.get("alternate_wave_day"):
+                waves[date.fromisoformat(asset["alternate_wave_day"]).toordinal()].append((code["clock"],asset["id"]))
         elif asset["id"] not in overrides:
             cameras.append(asset)
     for group in waves.values():
@@ -502,28 +574,53 @@ def match_audio(assets, records=None):
         code = camera.get("timecode_audio") or {}
         explicit = overrides.get(camera["id"], {})
         choices = explicit.copy()
+        methods = {}
+        alternatives = {}
+        candidates = []
         links = []
         day = camera.get("recording_day")
         if day and camera.get("duration") and not camera.get("audio_match_reason"):
             ordinal = date.fromisoformat(day).toordinal()
             reason = "no_overlap" if waves.get(ordinal) else "no_same_day"
-            # Adjacent days are considered only for intervals spanning midnight.
-            for delta in (-1,0,1):
-                group = waves.get(ordinal+delta, [])
-                start = code["clock"] - delta*86400
-                for i in range(bisect_left(group, (start + camera["duration"],))):
-                    clock, identity = group[i]
-                    if identity in choices:
-                        continue
-                    wav = by_id[identity]
-                    shift = clock - start
-                    if shift + wav["duration"] <= 0:
-                        continue
-                    rate = wav["timecode_audio"].get("rate")
-                    if rate and code.get("rate") and not _same_rate(rate, code["rate"]):
-                        reason = "rate_mismatch"
-                        continue
-                    choices[identity] = shift
+            # Prefer a stable tone over the camera
+            # counter, but try the counter first when tone readings are split.
+            clocks = [code]
+            if code.get("embedded"):
+                clocks.insert(0 if code.get("clock_conflict") else 1, code["embedded"])
+            for source in clocks:
+                for delta in (-1, 0, 1):
+                    group = waves.get(ordinal + delta, [])
+                    start = source["clock"] - delta * 86400
+                    for i in range(bisect_left(group, (start + camera["duration"],))):
+                        clock, identity = group[i]
+                        if identity in explicit:
+                            continue
+                        wav = by_id[identity]
+                        shift = clock - start
+                        if shift + wav["duration"] <= 0:
+                            continue
+                        if identity in choices:
+                            # A long WAV can overlap *both* clocks. Keep one job
+                            # and one cached result even if the first clock fails.
+                            if len(clocks) > 1 and source is clocks[1] and abs(shift - choices[identity]) > .5:
+                                alternatives[identity] = dict(offset_seconds=shift, start=max(0., shift),
+                                    end=min(camera["duration"], shift + wav["duration"]))
+                            continue
+                        rate = wav["timecode_audio"].get("rate")
+                        if wav["recording_day"] != date.fromordinal(ordinal + delta).isoformat():
+                            method = "day_recovery"
+                        elif rate and source.get("rate") and not _same_rate(rate, source["rate"]):
+                            method = "rate_recovery"
+                        elif source is not code:
+                            method = "embedded_recovery"
+                        elif (code.get("clock_conflict")
+                              or code.get("ltc_agree", 0) < code.get("ltc_windows", 0)
+                              or (code.get("embedded") and abs(code["embedded"]["clock"] - source["clock"]) > .5)):
+                            method = "ltc_recovery"
+                        else:
+                            method = source["kind"]
+                        methods[identity] = method
+                        choices[identity] = shift
             camera["audio_match_reason"] = reason
         for identity, shift in choices.items():
             wav = by_id.get(identity)
@@ -540,15 +637,32 @@ def match_audio(assets, records=None):
                         channel_label=label[0] if label else wav["name"])
             if identity in explicit:
                 link["manual"] = True
-            elif records and records[camera["relative_path"]].get("audio_alignment"):
+                link["match_method"] = "manual"
+            else:
                 from .audio_alignment import apply_alignment, current_alignment
-                result = current_alignment(records[camera["relative_path"]], records[wav["relative_path"]], link)
+                link["match_method"] = methods[identity]
+                if identity in alternatives:
+                    link["alternate_clock"] = alternatives[identity]
+                if methods[identity] != "ltc":
+                    link["requires_waveform"] = True
+                result = None
+                if measure:
+                    result = measure(camera, wav, link)
+                elif records and records[camera["relative_path"]].get("audio_alignment"):
+                    result = current_alignment(records[camera["relative_path"]], records[wav["relative_path"]], link)
                 if result:
                     apply_alignment(link, result, camera["duration"], wav["duration"])
+                if link.get("requires_waveform") and not link.get("alignment", {}).get("verified"):
+                    candidates.append(link)
+                    continue
             if link["end"]-link["start"] < 1 and not link.get("manual"):
                 link["brief_overlap"] = True
             links.append(link)
             wav["audio_match_reason"] = "linked"
+        if candidates:
+            camera["audio_candidates"] = candidates
+            camera["audio_match_reason"] = ("checking_audio" if any("alignment" not in l for l in candidates)
+                                            else "possible_match")
         if links:
             camera["audio_match_reason"] = "manual" if any(l.get("manual") for l in links) else "linked"
             camera["synced_audio"] = sorted(links,key=lambda x:(x["start"],x["channel_label"],x["asset_id"]))

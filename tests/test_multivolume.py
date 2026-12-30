@@ -100,7 +100,7 @@ class MultiVolumeTests(unittest.TestCase):
         camera = copy.deepcopy(self.library._snapshot('old'))
         mic = copy.deepcopy(self.library._snapshot('annex'))
         camera['catalog']['assets'][0].update(duration=10,kind='video',recording_day='2026-12-24',
-            timecode_audio=dict(kind='camera',clock=100))
+            timecode_audio=dict(kind='ltc',clock=100))
         mic['catalog']['assets'][0].update(duration=20,kind='audio',recording_day='2026-12-24',
             name='TX1.wav',timecode_audio=dict(kind='wave',clock=103))
         self.connected['annex']=False
@@ -150,7 +150,7 @@ class MultiVolumeTests(unittest.TestCase):
         result.write_text(json.dumps({'tracks':[track()]}))
         mic = asset('TX1.wav',100,20,'wave',[dict(start=10,end=12,text='Sea ice, changes.')])
         mic['result_url'] = '/notes/.objects/TX1.wav/profile/result.json'
-        cameras = [asset('A.mov',106,5,'camera'),asset('B.mov',111,5,'camera')]
+        cameras = [asset('A.mov',106,5,'ltc'),asset('B.mov',111,5,'ltc')]
         local = [*cameras,mic]
         match_audio(local)
         add_combined_transcripts(local,notes)
@@ -181,7 +181,7 @@ class MultiVolumeTests(unittest.TestCase):
         from ditnotes.premiere_bridge import build_snapshot
         from ditnotes.project_store import ProjectStore
         from ditnotes.catalog_index import Snapshots
-        for pid,kind,clock in [('old','embedded',100),('annex','wave',101)]:
+        for pid,kind,clock in [('old','ltc',100),('annex','wave',101)]:
             notes = self.project(pid)/'_DIT_NOTES'
             (notes/'current.json').unlink()
             name = 'TX02.wav' if pid=='annex' else 'clip.mp4'
@@ -227,7 +227,8 @@ class MultiVolumeTests(unittest.TestCase):
             self.library.refresh()
             self.assertTrue(started.wait(2))
             before = self.library.catalog()['catalog_revision']
-            self.assertEqual(camera(self.library)['synced_audio'][0]['offset_seconds'],1)
+            self.assertNotIn('synced_audio',camera(self.library))
+            self.assertEqual(camera(self.library)['audio_candidates'][0]['offset_seconds'],1)
             finish.set()
             self.library._audio_worker.join(5)
             self.assertNotEqual(self.library.catalog()['catalog_revision'],before)
@@ -243,7 +244,8 @@ class MultiVolumeTests(unittest.TestCase):
             restarted._audio_worker.join(5)
             measure.assert_called_once()
             restarted._snapshot('annex')['catalog']['assets'][0]['content_id']='new'
-            self.assertEqual(camera(restarted)['synced_audio'][0]['offset_seconds'],1)
+            self.assertNotIn('synced_audio',camera(restarted))
+            self.assertEqual(camera(restarted)['audio_candidates'][0]['offset_seconds'],1)
             restarted._snapshot('annex')['catalog']['assets'][0]['content_id']='hash-annex'
             restarted._snapshot('old')['catalog']['assets'][0]['audio_overrides']={'annex::source':2}
             self.assertEqual(camera(restarted)['synced_audio'][0]['offset_seconds'],2)

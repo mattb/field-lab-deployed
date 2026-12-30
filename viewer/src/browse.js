@@ -1,3 +1,4 @@
+import {confirmedContents} from './tag-review.js';
 export function compareEntries(mode){return (a,b)=>
  (mode==='newest'?(b.created_at||0)-(a.created_at||0):mode==='count'?(b.count||0)-(a.count||0):0)||a.name.localeCompare(b.name,undefined,{numeric:true})||a.id.localeCompare(b.id);}
 export function folderTree(assets,times={}){
@@ -12,6 +13,7 @@ export function folderTree(assets,times={}){
 // In a shoot, the per-volume view uses the IDs the selected volume can edit.
 export function withTagGroups(raw,assets,volumeId='',tagEdits=[]){
  const data={tags:[],asset_times:{},...raw,...raw?.by_primary?.[volumeId]};
+ data.tags=confirmedContents(data.tags,tagEdits);
  const counts=new Map(),tagged=new Set();
  for(const a of assets){const id=a.content_id||a.id;counts.set(id,(counts.get(id)||0)+1);}
  const groups=new Map();

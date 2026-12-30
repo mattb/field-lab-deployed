@@ -1,5 +1,6 @@
 """Bounded, allowlisted local support report. Never collect request bodies or paths."""
-from collections import Counter, deque
+from collections import Counter, defaultdict, deque
+from itertools import zip_longest
 from datetime import datetime, timezone
 import json
 import stat
@@ -257,14 +258,82 @@ def premiere_summary(status):
 
 
 MATCH_REASONS = ('pending', 'no_clock', 'clock_conflict', 'manual', 'linked', 'excluded',
-                 'no_same_day', 'rate_mismatch', 'no_overlap', 'duration_pending', 'unmatched')
+                 'no_same_day', 'rate_mismatch', 'no_overlap', 'duration_pending', 'unmatched',
+                 'checking_audio', 'possible_match')
+CLOCKS = ('ltc','embedded','wave','none')
+MATCH_METHODS = ('ltc','embedded','ltc_recovery','embedded_recovery','rate_recovery','day_recovery','manual','unknown')
+ALIGNMENTS = ('manual','verified','unverified','unchecked','inconclusive','unavailable','drift')
 ISSUES = tuple(code for _,code in PROBLEMS) + ('drive_offline','revision_conflict','connection_dropped','other')
+
+
+def _measurements(row, *keys):
+    return {k:row[k] for k in keys if type(row.get(k)) in (int,float) and -1e6 <= row[k] <= 1e6}
+
+
+def _pair_result(link):
+    alignment = link.get('alignment')
+    alignment = alignment if isinstance(alignment,dict) else {}
+    method = link.get('match_method')
+    status = alignment.get('status')
+    if link.get('manual') or method == 'manual':
+        return 'manual','manual'
+    if status in ('offset','confirmed'):
+        status = 'verified' if alignment.get('verified') is True else 'unverified'
+    elif status not in ('inconclusive','unavailable','drift'):
+        status = 'unchecked'
+    return method if method in MATCH_METHODS else 'unknown', status
+
+
+def _audio_example(identity, reason, kind, tc, links, candidates):
+    # Export differences between clocks, never the recording date or time of day.
+    row = dict(asset=identity, reason=reason, clock=kind, links=len(links), candidates=len(candidates))
+    row.update(_measurements(tc,'rate'))
+    row.update(_counts(tc,('ltc_windows','ltc_agree')))
+    embedded = tc.get('embedded')
+    if isinstance(embedded,dict):
+        if _measurements(embedded,'rate'):
+            row['embedded_rate'] = embedded['rate']
+        if _measurements(tc,'clock') and _measurements(embedded,'clock'):
+            row['embedded_delta_seconds'] = round(embedded['clock']-tc['clock'],6)
+    observations = tc.get('ltc_observations')
+    if isinstance(observations,list):
+        clocks = [obs['clock'] for obs in observations[:15] if isinstance(obs,dict) and _measurements(obs,'clock')]
+        if clocks:
+            row['ltc_spread_seconds'] = round(max(clocks)-min(clocks),6)
+    pairs = []
+    for candidate, group in ((True,candidates),(False,links)):
+        # Reserve evidence for published links on partially matched takes.
+        limit = 2 if candidate and links else 4-len(pairs)
+        for link in group[:limit]:
+            if not isinstance(link,dict):
+                continue
+            method, verdict = _pair_result(link)
+            pair = dict(_clip_sample(link), method=method, alignment=verdict, candidate=candidate)
+            pair.update(_measurements(link,'offset_seconds','clock_offset_seconds'))
+            evidence = link.get('alignment')
+            if isinstance(evidence,dict):
+                if evidence.get('applied') is True:
+                    pair['applied'] = True
+                if evidence.get('alternate'):
+                    pair['alternate_clock'] = True
+                if evidence.get('method') == 'wide':
+                    pair['waveform'] = 'wide'
+                if evidence.get('status') in ('offset','confirmed','inconclusive','drift','unavailable'):
+                    pair['status'] = evidence['status']
+                pair.update(_counts(evidence,('matches','checks')))
+                pair.update(_measurements(evidence,'correction_seconds','drift_seconds','envelope_score'))
+            pairs.append(pair)
+    if pairs:
+        row['pairs'] = pairs
+    return row
 
 
 def audio_summary(assets):
     """Bound sample size regardless of project size. Prefer conflicts and unmatched clocks."""
     reasons = Counter()
-    samples = [[], [], []]
+    samples = defaultdict(list)
+    video_results = defaultdict(Counter)
+    methods, outcomes, possible = Counter(), Counter(), Counter()
     from .audio_timecode import DECODER
     summary = dict(decoder=DECODER, videos_with_ltc=0, embedded=0, wav_clocks=0, linked_videos=0, links=0,
                    transcripts=0, no_speech=0, pending=0)
@@ -275,7 +344,18 @@ def audio_summary(assets):
         tc = tc if isinstance(tc,dict) else {}
         kind = tc.get('kind')
         links = asset.get('synced_audio')
-        count = len(links) if isinstance(links,list) else 0
+        links = links if isinstance(links,list) else []
+        count = len(links)
+        candidates = asset.get('audio_candidates')
+        candidates = candidates if isinstance(candidates,list) else []
+        for link in links:
+            if isinstance(link,dict):
+                method, verdict = _pair_result(link)
+                methods[method] += 1
+                outcomes[verdict] += 1
+        for link in candidates:
+            if isinstance(link,dict):
+                possible[_pair_result(link)[1]] += 1
         pending = bool(asset.get('audio_check_pending'))
         summary['videos_with_ltc'] += kind == 'ltc'
         summary['embedded'] += kind == 'embedded'
@@ -302,13 +382,22 @@ def audio_summary(assets):
             else:
                 reason = 'unmatched' if asset.get('duration') else 'duration_pending'
         reasons[reason] += 1
+        clock = kind if kind in CLOCKS else 'none'
+        if (clock != 'wave' and asset.get('kind') != 'audio'
+                and not str(asset.get('relative_path','')).lower().endswith(('.wave','.wav'))):
+            video_results[clock][reason] += 1
         priority = 2 if reason in ('linked','manual') else 1 if reason in ('pending','no_clock') else 0
+        bucket = samples[priority,clock,reason]
         identity = asset.get('original_asset_id') or asset.get('id')
-        if len(samples[priority]) < 32 and isinstance(identity,str) and re.fullmatch('[a-f0-9]{32}',identity):
-            samples[priority].append(dict(asset=identity[:12],
-                reason=reason, clock=kind if kind in ('ltc','embedded','wave') else 'none', links=count))
-    rows = (samples[0]+samples[1]+samples[2])[:32]
-    return dict(summary, reasons=dict(reasons), examples=rows, omitted=sum(reasons.values())-len(rows))
+        if len(bucket) < 32 and isinstance(identity,str) and re.fullmatch('[a-f0-9]{32}',identity):
+            bucket.append((identity[:12],reason,clock,tc,links,candidates))
+    # Round robin across outcomes so a large early card cannot hide a different failure.
+    groups = [samples[key] for key in sorted(samples)]
+    examples = [item for batch in zip_longest(*groups) for item in batch if item][:32]
+    rows = [_audio_example(*item) for item in examples]
+    return dict(summary, reasons=dict(reasons), examples=rows, omitted=sum(reasons.values())-len(rows),
+                video_results=dict(video_results), link_methods=dict(methods),
+                alignment=dict(outcomes), candidate_alignment=dict(possible))
 
 
 CLEANUP_ISSUES = ('busy', 'database', 'storage', 'selection', 'mismatch', 'review', 'project', 'session')
@@ -359,12 +448,17 @@ def prior_session(data):
                                'library_failed','queue_unavailable'), {'issue':ISSUES})
     result['audio'] = clean(data['audio'], ('at','videos_with_ltc','embedded','wav_clocks','linked_videos','pending'), {'decoder':('libltc','builtin')})
     result['audio']['reasons'] = clean(data['audio'].get('reasons',{}), MATCH_REASONS, {})
+    for key, labels in (('link_methods',MATCH_METHODS),('alignment',ALIGNMENTS),('candidate_alignment',ALIGNMENTS)):
+        result['audio'][key] = _counts(data['audio'].get(key), labels)
+    videos = data['audio'].get('video_results')
+    if isinstance(videos,dict):
+        result['audio']['video_results'] = {kind:_counts(videos[kind], MATCH_REASONS) for kind in CLOCKS if kind in videos}
     examples = []
-    for row in data['audio'].get('examples',[])[:32]:
+    for row in data['audio'].get('examples',[])[:8]:
         identifier = row.get('asset')
         if isinstance(identifier,str) and re.fullmatch('[a-f0-9]{12}', identifier):
             examples.append(dict(asset=identifier, **clean(row, ('links',),
-                {'reason':MATCH_REASONS,'clock':('ltc','embedded','wave','none')})))
+                {'reason':MATCH_REASONS,'clock':CLOCKS})))
     result['audio']['examples'] = examples
     return result
 

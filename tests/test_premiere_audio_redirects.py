@@ -34,7 +34,7 @@ class RemoteMicCleanup(unittest.TestCase):
             if pid == 'camera':
                 self.camera = project
                 # Deliberately collide with the removed WAV's local ID.
-                self.publish(project, identity, [('later', 'camera.mp4')], 'embedded', verified=True)
+                self.publish(project, identity, [('later', 'camera.mp4')], 'ltc', verified=True)
             else:
                 self.recorder, self.identity = project, identity
                 self.mics = [('first','A/take.wav'), ('later','B/take.wav')]

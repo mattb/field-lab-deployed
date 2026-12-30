@@ -12,7 +12,7 @@ export function SyncedFiles({links,asset,mediaRef,onOpen}) {
       onClick={()=>onOpen(link.target,correspondingTime(link,mediaRef.current?.currentTime||0))}>
       <span>{link.label} ↗</span>
       {camera&&link.label!==link.target.name&&<small>{link.target.name}</small>}
-      <small>{link.manual?'Manual offset':'Timecode'} · {link.brief?'Under 1 s of overlap':stamp(link.from)+'–'+stamp(link.to)}</small>
+      <small>{link.manual?'Manual offset':link.alignment?.method==='wide'?'Matched by sound':'Timecode'} · {link.brief?'Under 1 s of overlap':stamp(link.from)+'–'+stamp(link.to)}</small>
       {camera&&<small>{link.shift===0?'Starts with video':'Starts '+Math.abs(link.shift).toFixed(3)+' s '+(link.shift<0?'before':'after')+' video'}</small>}
       {alignmentLabel(link.alignment)&&<small>{alignmentLabel(link.alignment)}</small>}
     </button>)}</div>

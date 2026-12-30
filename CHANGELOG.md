@@ -4,6 +4,19 @@ Read the entries after the installed version through the selected target before 
 
 ## Unreleased
 
+## v0.1.0-alpha.31 — 2026-12-29
+
+[Release notes](docs/RELEASE-v0.1.0-alpha.31.md) · [Changes since alpha.30](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.30...v0.1.0-alpha.31)
+
+- In the Library, open **Tags → Missing tags** for the current volume view, or **Missing tags in this folder** for a day or card. Pick **Groups to check**. The browser remembers the choice for this project and volume view. Each file appears once if any checked group is missing. **Untagged** still means no tags at all.
+- Fill a gap in the checklist or open a thumbnail to watch and tag one clip at a time. **Undo** reverses the last checklist addition during review. Reload open tabs after updating. Uses existing tags with no database changes, model downloads or reindex. Rolling back leaves saved tags in place.
+- Tested on a disposable Library in Chrome with Lake Bonney footage and a 1,000-clip project, including delayed saves, Undo, reload and returning to a long list. Field laptop acceptance pending.
+
+- The Library checks both the camera counter and the recorded timecode tone. A bad section of tone no longer rules out the whole take. When clocks disagree, Field Lab checks the sound before adding a mic to the transcript or a new synced take. It can correct offsets up to 15 seconds when the recordings overlap and share enough sound.
+- Under **Possible matches**, listen to an uncertain recording or choose **Set up link** to adjust its start. Saved manual links and unlinks take priority. Export diagnostics includes clock differences and match evidence without recording names or absolute times in the audio report.
+- After updating, reload the Library and leave the ingest drives connected. Older unmatched takes and unconfirmed offsets are checked in the background. No full AI reindex, new media copies or panel update. Existing Premiere sequences are left in place. A corrected timing can create a new synced take.
+- Tested locally with four DJI WAVs and a Ninja MOV, simulated clock faults, a browser against the Library server and Premiere snapshot export. The affected field recordings and live Premiere save remain unverified. To roll back, restore the previous application and reload the Library. Its older matching rules apply on catalog rebuild.
+
 ## v0.1.0-alpha.30 — 2026-12-29
 
 [Release notes](docs/RELEASE-v0.1.0-alpha.30.md) · [Changes since alpha.29](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.29...v0.1.0-alpha.30)

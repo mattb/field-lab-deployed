@@ -197,6 +197,7 @@ export function TagNavigation({tags,data,selection,onSelect,compare,open,toggle,
    {chooseVolume&&<p className="tag-volume-hint">Choose a volume to manage tags.</p>}
    {pairs.length>0&&<button className="nav-entry tag-review" disabled={busy} aria-haspopup="dialog"
     onClick={()=>setPanel('duplicates')}>Possible duplicates <small>({pairs.length})</small></button>}
+   {data.missingCount!=null&&row('missing','','Missing tags',data.missingCount,1)}
    {row('untagged','','Untagged',data.untaggedCount??0,1)}
    {groups.map(g=>groupRows(g,buckets.get(g.id)))}
    {groups.length&&data.ungrouped?groupRows(data.ungrouped,loose):loose.map(t=>tagRow(t,1))}

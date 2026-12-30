@@ -1,7 +1,7 @@
 import React,{useState} from 'react';
-import {suggestedOffset} from './synced-audio.js';
+import {correspondingTime,suggestedOffset} from './synced-audio.js';
 
-export function SyncEditor({asset,links,assets,onChanged}){
+export function SyncEditor({asset,links,assets,onChanged,suggestions=[],onOpen,mediaRef}){
  const [open,setOpen]=useState(false),[choice,setChoice]=useState(''),[offset,setOffset]=useState('0');
  const [busy,setBusy]=useState(false),[message,setMessage]=useState('');
  if(asset.available===false||asset.kind!=='video'||!/[.](mov|mp4)$/i.test(asset.name))return null;
@@ -17,7 +17,7 @@ export function SyncEditor({asset,links,assets,onChanged}){
  const valid=offset.trim()&&overlaps(value);
  function pick(id){
   setChoice(id);setMessage('');
-  const link=links.find(l=>l.target.id===id);
+  const link=links.find(l=>l.target.id===id)||suggestions.find(l=>l.target.id===id);
   setOffset(link?String(+link.shift.toFixed(6)):'0');
  }
  async function change(action,seconds=value){
@@ -35,14 +35,25 @@ export function SyncEditor({asset,links,assets,onChanged}){
   finally{setBusy(false);}
  }
  const option=a=><option key={a.id} value={a.id}>{a.primary_label? a.primary_label+' / ':''}{a.relative_path}</option>;
- return <details className="sync-editor" open={open} onToggle={e=>setOpen(e.currentTarget.open)}>
+ return <>
+ {suggestions.length>0&&<section className="synced-files">
+  <strong>Possible matches</strong>
+  <div>{suggestions.map(link=><div key={link.key}>
+   <button title={link.target.relative_path} onClick={()=>onOpen(link.target,correspondingTime(link,mediaRef.current?.currentTime||0))}>
+    Listen to {link.target.name} ↗
+   </button>
+   <button disabled={busy} onClick={()=>{pick(link.target.id);setOpen(true);}}>Set up link</button>
+  </div>)}</div>
+ </section>}
+ <details className="sync-editor" open={open} onToggle={e=>setOpen(e.currentTarget.open)}>
   <summary>{links.length?'Adjust audio sync':'Link a WAV recording'}</summary>
   {open&&<fieldset disabled={busy}>
-   {!asset.timecode_audio&&asset.audio_match_reason==='no_clock'&&<span>No matching timecode. Set an offset to sync by hand.</span>}
+   {!suggestions.length&&!asset.timecode_audio&&asset.audio_match_reason==='no_clock'&&<span>No matching timecode. Set an offset to sync by hand.</span>}
    <label>Recording <select value={choice} onChange={e=>pick(e.target.value)}>
     <option value="">Choose a WAV file</option>
     {links.length>0&&<optgroup label="Linked">{links.map(l=>option(l.target))}</optgroup>}
-    <optgroup label="Available">{candidates.map(option)}</optgroup>
+    {suggestions.length>0&&<optgroup label="Possible matches">{suggestions.map(l=>option(l.target))}</optgroup>}
+    <optgroup label="Available">{candidates.filter(a=>!suggestions.some(l=>l.target.id===a.id)).map(option)}</optgroup>
    </select></label>
    {chosen&&<>
     <label>Offset (seconds) <input type="number" step="any" value={offset} onChange={e=>setOffset(e.target.value)}/></label>
@@ -61,5 +72,5 @@ export function SyncEditor({asset,links,assets,onChanged}){
    <div><button onClick={()=>change('rescan')}>Check timecode again</button></div>
    <span role="status">{message}</span>
   </fieldset>}
- </details>;
+ </details></>;
 }

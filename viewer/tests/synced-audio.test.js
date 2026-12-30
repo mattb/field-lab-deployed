@@ -100,3 +100,19 @@ test('fallback search indexes the combined transcript on the corrected video tim
 test('Osmo recordings without a camera preview explain how to start transcription',()=>{
   assert.match(emptyTranscript({status:'library_only',transcript_state:'pending'},null,false),/matching .LRF.*restart Field Lab/);
 });
+
+import {possibleAudio} from '../src/synced-audio.js';
+test('possible matches preview at the suggested time and never enter playback or transcripts',()=>{
+ const {assets,related}=fixture(),camera=assets[0];
+ const [first,second,third]=camera.synced_audio;
+ camera.synced_audio=[{...third,manual:true}];
+ camera.audio_candidates=[{...first,alignment:{status:'inconclusive'}},second,{...third,alignment:{status:'offset'}}];
+ const choices=possibleAudio(camera,assets,clipLocations(assets),related(camera));
+ assert.deepEqual(choices.map(l=>l.target.id),['p:tx1']);
+ assert.equal(correspondingTime(choices[0],2),14);
+ assert.deepEqual(related(camera).map(l=>l.target.id),['p:tx3']);
+ assert.equal(transcriptRows(camera,related(camera)).some(row=>row.sourceId==='p:tx1'),false);
+ assert.equal(related(assets[1]).some(l=>l.target.id===camera.id),false);
+ assert.equal(matchMessage({audio_match_reason:'checking_audio'}),'Checking mic recordings…');
+ assert.equal(matchMessage({audio_match_reason:'possible_match',timecode_audio:{}}),'');
+});

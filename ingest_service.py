@@ -162,10 +162,10 @@ class Controller:
             return result
     def preview_loop(self, config):
         """Discover arrivals during long clips, then probe durations without holding a writer lock."""
-        from ditnotes.library import reconcile, publish_durations, probe_duration, _read, _safe_source
+        from ditnotes.library import reconcile, publish_durations, probe_duration, preview_requests, _safe_source
         from ditnotes.primary_routing import (profile_configs, available, event_for_payload, read_registry,
                                              for_payload, OfflinePrimary, UnknownPrimary)
-        from ditnotes.audio_timecode import clock_current, EXTENSIONS, probe_evidence
+        from ditnotes.audio_timecode import probe_evidence
         from ditnotes.audio_alignment import AlignmentPass
         comparisons = {}
         repairs = set()
@@ -224,25 +224,11 @@ class Controller:
                             self.unverified=sorted((set(self.unverified)-labels)|incomplete)
                         self.discovered_jobs.update(arrivals)
                         cursors.pop(project, None)
-                    notes = project/'_DIT_NOTES'
                     if cursors.get(project) is None and time.monotonic() >= retry_probes.get(project, float('inf')):
                         cursors.pop(project, None)
                         retry_probes.pop(project)
                     if project not in cursors:
-                        paths = _read(notes/'state.json', {}).get('paths', {})
-                        # Some older sealed results are complete but lack a
-                        # duration. Repair those without re-probing good clips.
-                        timed = {a['id'] for a in _read(notes/'catalog.json', {}).get('assets', [])
-                                 if a.get('duration')}
-                        todo = []
-                        for rel,r in paths.items():
-                            if r.get('status') == 'library_only':
-                                continue  # Reconciliation schedules a restored camera LRF.
-                            duration_missing = r['asset_id'] not in timed and not r.get('duration')
-                            check_audio = Path(rel).suffix.lower() in EXTENSIONS and not clock_current(r)
-                            if duration_missing or check_audio:
-                                todo.append((rel,r.get('stat'),duration_missing,check_audio,r.get('deep_audio_retry')))
-                        cursors[project] = iter(sorted(todo,key=lambda item:not item[2]))
+                        cursors[project] = preview_requests(project)
                     if cursors[project] is None:
                         if not self.stop.is_set():
                             comparison = comparisons.setdefault(project, AlignmentPass())

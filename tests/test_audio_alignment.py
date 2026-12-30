@@ -27,6 +27,8 @@ class AlignmentTests(unittest.TestCase):
         with patch("ditnotes.audio_alignment.subprocess.run") as run:
             result = compare_audio("missing", "missing", link, no_mic)
             self.assertEqual(result["status"], "inconclusive")
+            silent = compare_audio("missing", "missing", link, dict(kind="embedded", has_clean_audio=False))
+            self.assertEqual(silent["status"], "inconclusive")
             run.assert_not_called()
             run.side_effect = FileNotFoundError("private path")
             result = compare_audio("missing", "missing", link, dict(kind="embedded"))

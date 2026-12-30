@@ -484,6 +484,55 @@ def probe_duration(path):
     return None
 
 
+def _legacy_ltc(record):
+    code = record.get('timecode_audio') or {}
+    return (code.get('kind') == 'ltc' and 'ltc_observations' not in code
+            and record.get('clock_recipe') == audio_timecode.DETECTOR_RECIPE)
+
+
+def preview_requests(project):
+    """Check new arrivals first, then revisit old LTC where a better reading can help."""
+    notes = project / NOTES
+    paths = _read(notes/'state.json', {}).get('paths', {})
+    published = {a['id']: a for a in _read(notes/'catalog.json', {}).get('assets', [])}
+    todo, refresh = [], []
+    republish = False
+    for relative, record in paths.items():
+        if record.get('status') == 'library_only':
+            continue  # Reconciliation schedules a restored camera LRF.
+        asset = published.get(record['asset_id'], {})
+        missing = not asset.get('duration') and not record.get('duration')
+        check = Path(relative).suffix.lower() in CLOCK_MEDIA and not clock_current(record)
+        deep = record.get('deep_audio_retry')
+        code = record.get('timecode_audio') or {}
+        queue = todo
+        if code.get('clock') is not None and code.get('kind') != 'wave':
+            # Upgrade old matching rules even when every clock was already read.
+            # Also recover a state write interrupted before catalog publication.
+            if asset.get('audio_match_version') != audio_timecode.MATCH_VERSION or (
+                    'ltc_observations' in code and 'ltc_observations' not in (asset.get('timecode_audio') or {})):
+                republish = True
+        if _legacy_ltc(record):
+            links = asset.get('synced_audio', [])
+            verified = links and all(link.get('manual') or link.get('alignment', {}).get('verified')
+                                     or link.get('alignment', {}).get('applied')
+                                     for link in links)
+            if code.get('clock_conflict') or not verified:
+                deep = deep or code.get('clock_conflict')
+                if not missing and not check:
+                    queue = refresh
+                check = True
+        if missing or check:
+            queue.append((relative, record.get('stat'), missing, check, deep))
+    if republish:
+        with _lock(notes):
+            identity = _read(notes/'project.json', None)
+            fresh = _read(notes/'state.json', None)
+            if identity and fresh:
+                _catalog(notes, identity, fresh['paths'], changed=set())
+    return iter(sorted(todo, key=lambda item: not item[2]) + refresh)
+
+
 def publish_durations(project, measured):
     notes = project/NOTES
     with _lock(notes):
@@ -499,11 +548,17 @@ def publish_durations(project, measured):
                 if _safe_source(project/relative, project) and _stat(project/relative) == stat:
                     if duration and math.isfinite(duration) and duration > 0:
                         record['duration'] = duration
-                    if routing and not clock_current(record):
+                    if routing and (not clock_current(record) or _legacy_ltc(record)):
                         old = record.get('timecode_audio') or {}
-                        set_clock(record, routing[0])
+                        new = routing[0]
+                        if _legacy_ltc(record) and (new.get('kind') != 'ltc' or
+                                                   (new.get('clock_conflict') and not old.get('clock_conflict'))):
+                            # A completed but weaker reread mustn't unmute the tone
+                            # or drop an existing link. Don't retry it on every card.
+                            new = dict(old, ltc_observations=new.get('ltc_observations', []))
+                        set_clock(record, new)
                         # A late probe can also change routing during active analysis.
-                        repair |= source_profile('', old, relative) != source_profile('', routing[0], relative)
+                        repair |= source_profile('', old, relative) != source_profile('', new, relative)
                     changed = True
         if changed:
             _save(notes/'state.json', state)

@@ -668,7 +668,7 @@ class MultiVolumeLibrary:
                 if pending is not None:
                     if not available:continue
                     original = {k:original[k] for k in ('id','content_id','name','relative_path','duration',
-                        'timecode_audio','recording_day','provisional','audio_overrides','recording_ids',
+                        'timecode_audio','recording_day','alternate_wave_day','provisional','audio_overrides','recording_ids',
                         'retired_ids','copy_rank') if k in original}
                 asset=_rewrite(original,pid);asset.update(primary_id=pid,primary_label=profile.get('label',pid),available=available,offline=not available,
                     original_asset_id=str(original.get('id',original.get('content_id',''))),original_content_id=str(original.get('content_id',original.get('id',''))),
@@ -681,36 +681,40 @@ class MultiVolumeLibrary:
                 doc['path']=pid+'/'+original.get('path','');documents.append(doc)
         if len(registry['profiles']) > 1:
             from .audio_timecode import match_audio
-            from .audio_alignment import apply_alignment, clock_link, VERSION
+            from .audio_alignment import clock_link, usable_measurement, VERSION
             from .combined_transcript import add_combined_transcripts
             old = {a['id']:a.get('synced_audio',[]) for a in assets}
-            match_audio(assets)
+            prior_links = {a['id']:{l['asset_id']:l for l in old[a['id']] + a.get('audio_candidates',[])}
+                           for a in assets}
+
+            def measure(camera, mic, link):
+                if camera['primary_id'] == mic['primary_id']:
+                    prior = prior_links[camera['id']].get(mic['id'], {})
+                    if 'alignment' in prior:
+                        raw = clock_link(prior)
+                        if all(raw[k] == link[k] for k in ('offset_seconds','start','end')):
+                            return prior['alignment']
+                elif not camera.get('provisional') and not mic.get('provisional'):
+                    signature = [VERSION,link, *[[a['id'],a['content_id'],a['duration'],a['timecode_audio']]
+                                                for a in (camera,mic)]]
+                    key = hashlib.sha256(json.dumps(signature,sort_keys=True).encode()).hexdigest()
+                    if usable_measurement(evidence.get(key)):
+                        return evidence[key]
+                    if evidence and link['match_method'] in ('ltc','embedded'):
+                        original = {k:v for k,v in link.items() if k not in ('match_method','requires_waveform')}
+                        legacy = [1,original,*signature[2:]]
+                        saved = evidence.get(hashlib.sha256(json.dumps(legacy,sort_keys=True).encode()).hexdigest())
+                        if usable_measurement(saved) and saved.get('status') in ('confirmed','offset'):
+                            return saved
+                    if pending is not None:
+                        pending.append((key,camera,mic,link))
+
+            match_audio(assets, measure=measure)
             changed = {}
             by_id = {a['id']:a for a in assets}
             for camera in assets:
                 previous = {l['asset_id']:l for l in old[camera['id']]}
                 links = camera.get('synced_audio',[])
-                for link in links:
-                    mic = by_id[link['asset_id']]
-                    if (camera['primary_id'] != mic['primary_id'] and not link.get('manual')
-                            and not camera.get('provisional') and not mic.get('provisional')
-                            and link['end'] - link['start'] >= 4):
-                        signature = [VERSION,link, *[[a['id'],a['content_id'],a['duration'],a['timecode_audio']]
-                                                   for a in (camera,mic)]]
-                        key = hashlib.sha256(json.dumps(signature,sort_keys=True).encode()).hexdigest()
-                        if key in evidence:
-                            try:
-                                apply_alignment(link, evidence[key],camera['duration'],mic['duration'])
-                            except (TypeError,ValueError,KeyError,AttributeError):
-                                link.pop('alignment',None)
-                        elif pending is not None:
-                            pending.append((key,camera,mic,link))
-                        continue
-                    prior = previous.get(link['asset_id'],{})
-                    if 'alignment' in prior and not link.get('manual'):
-                        raw = clock_link(prior)
-                        if all(raw[k] == link[k] for k in ('offset_seconds','start','end')):
-                            apply_alignment(link, prior['alignment'], camera['duration'], by_id[link['asset_id']]['duration'])
                 if pending is not None:continue
                 links.sort(key=lambda l:(l['start'],l['channel_label'],l['asset_id']))
                 if links != old[camera['id']]:

@@ -103,4 +103,4 @@ def edit_audio(server, values):
         shoot.refresh(video["primary_id"])
         updated = shoot.catalog()
     camera = next(a for a in updated["assets"] if a["id"] == video_id)
-    return {name: camera.get(name, []) for name in ("synced_audio", "combined_transcript", "synced_transcript")}
+    return {name: camera.get(name, []) for name in ("synced_audio", "audio_candidates", "combined_transcript", "synced_transcript")} | {"audio_match_reason": camera.get("audio_match_reason")}
