@@ -14,8 +14,9 @@ Read the entries after the installed version through the selected target before 
 
 - The Library checks both the camera counter and the recorded timecode tone. A bad section of tone no longer rules out the whole take. When clocks disagree, Field Lab checks the sound before adding a mic to the transcript or a new synced take. It can correct offsets up to 15 seconds when the recordings overlap and share enough sound.
 - Under **Possible matches**, listen to an uncertain recording or choose **Set up link** to adjust its start. Saved manual links and unlinks take priority. Export diagnostics includes clock differences and match evidence without recording names or absolute times in the audio report.
-- After updating, reload the Library and leave the ingest drives connected. Older unmatched takes and unconfirmed offsets are checked in the background. No full AI reindex, new media copies or panel update. Existing Premiere sequences are left in place. A corrected timing can create a new synced take.
-- Tested locally with four DJI WAVs and a Ninja MOV, simulated clock faults, a browser against the Library server and Premiere snapshot export. The affected field recordings and live Premiere save remain unverified. To roll back, restore the previous application and reload the Library. Its older matching rules apply on catalog rebuild.
+- After updating, reload the Library and leave the ingest drives connected. Older unmatched takes and unconfirmed offsets are checked in the background. No full AI reindex or new media copies.
+- Revised alpha.31 replaces panel 0.1.19 from the initial release at `714e24a` with 0.1.20. Update the panel before resuming sync. In **Field Lab → Synced Takes**, look for **Synced · Corrected** when an existing microphone’s offset changes. Further corrections get a number. Existing sequences keep their names, edits, mix and previous timing.
+- Tested locally with four DJI WAVs and a Ninja MOV, simulated clock faults, a browser against the Library server and Premiere snapshot export. In Premiere 2027 the packaged panel saved a corrected sequence with four separate mic tracks and preserved the original cuts and mute. Field recordings still need confirmation. To roll back, restore the previous application and reload the Library. Its older matching rules apply on catalog rebuild.
 
 ## v0.1.0-alpha.30 — 2026-12-29
 
