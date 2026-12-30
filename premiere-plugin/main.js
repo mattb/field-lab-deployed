@@ -1,5 +1,5 @@
 'use strict';
-const BUILD_ID='main-4c228fec20de';
+const BUILD_ID='main-47dec53e9411';
 const ppro=require('premierepro');
 const {storage,xmp,host}=require('uxp');
 const version=String(host?.version||'0').split('.').map(Number);
@@ -97,6 +97,12 @@ function showOutcome(report,request,unchanged){
  const message=[],details=[];
  const partial=report?.membership_only?.length||report?.assets?.filter(a=>a.membership_only).length||0;
  const checks=report?.bin_membership;
+ const words=report?.transcript_counts;
+ if(words){
+  const pending=(words.unreadable||0)+(words.import||0)+(words.verify||0);
+  if(words.verified)details.push('Transcripts confirmed · '+words.verified);
+  if(pending)details.push('Transcripts waiting · '+pending+'. Choose Update Premiere in the Library to retry.');
+ }
  if(partial)details.push('People and Tags only · '+partial+' '+(partial===1?'clip':'clips')+'. Other clip details were left as they were.');
  for(const [key,name] of [['person','People'],['tag','Tags']]){
   const count=checks?.[key];
@@ -220,7 +226,7 @@ async function sync(automatic=false,approval=null){
  try{
   const local=await bridgeFolder();
   const {request:packet,state}=await readQueue(local);
-  const request=packet?.search_refresh_request||packet?.search_first_request||packet?.membership_request||packet?.redirect_request||packet?.identity_request||packet;
+  const request=packet?.transcript_request||packet?.search_refresh_request||packet?.search_first_request||packet?.membership_request||packet?.redirect_request||packet?.identity_request||packet;
   if(waitingForProject?.id!==request?.operation_id){
    waitingForProject=null;
    offerConfirmation();

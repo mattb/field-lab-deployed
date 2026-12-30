@@ -1,5 +1,5 @@
 'use strict';
-const BUILD_ID='native-fb540e1b28f3';
+const BUILD_ID='native-97d54cca1d40';
 // Deterministic native adapter. Source descriptions and transcripts are data.
 const NS='http://ns.adobe.com/premierePrivateProjectMetaData/1.0/';
 // Custom schema fields use their exact registered name; Column.* is for built-ins.
@@ -397,10 +397,51 @@ function nativeAdapter(ppro,xmp,ownershipStore){
   const raw=m.read('FieldLabManifest'),baseline=raw?JSON.parse(raw):null;
   stage('marker_read','marker');
   const markerData=await readMarkers(clip,projectId);
-  let transcript=null,transcriptError=null;
-  try{transcript=await ppro.Transcript.exportToJSON(clip);}
-  catch(error){transcriptError=String(error.message||error);}
-  return {clip,meta:m,markerData,baseline,transcript,transcriptError};
+  return {clip,meta:m,markerData,baseline,transcript:null};
+ }
+ // Premiere can throw when asked to export a transcript that doesn't exist.
+ // Older hosts lack hasTranscript. Never infer an empty editor clip from an
+ // export exception on an existing master.
+ async function readTranscript(state,asset,fresh){
+  const base=state.baseline;
+  if(base?.transcript_editor_owned){
+   if(asset.transcript_json)state.deferred='edited';
+   return;
+  }
+  const api=ppro.Transcript;
+  let present;
+  if(typeof api?.hasTranscript==='function'){
+   try{present=await api.hasTranscript(state.clip);}catch{}
+  }
+  if(!asset.transcript_json&&!base?.transcript_imported){
+   state.editorWords=present===true;
+   return;
+  }
+  if(present===false&&base?.transcript_pending&&asset.transcript_json&&!base.transcript_export_hash){
+   state.absent=true;
+   state.retryPending=true;
+   return;
+  }
+  if(present===false&&!base?.transcript_imported){
+   state.absent=true;
+   return;
+  }
+  for(let attempt=0;attempt<2;attempt++){
+   try{
+    state.transcript=await api.exportToJSON(state.clip);
+    if(transcriptInfo(state.transcript)){
+     if(!base?.transcript_imported)state.deferred='edited';
+     return;
+    }
+    if(!state.transcript&&present!==true&&!base?.transcript_imported){
+     state.absent=true;
+     return;
+    }
+   }catch{
+    if(fresh&&present!==true&&!base?.transcript_imported){state.absent=true;return;}
+   }
+  }
+  state.deferred=present===false?'missing':'unreadable';
  }
  function fieldsFor(asset,state){
   const fields={
@@ -445,7 +486,7 @@ function nativeAdapter(ppro,xmp,ownershipStore){
   // A snapshot can arrive between analysis passes. Never let that gap
   // turn an editor's correction into a new Field Lab baseline.
   if(base.transcript_pending){
-   if(!transcriptMatches(state.transcript,asset.transcript_json))
+   if(!state.retryPending&&!transcriptMatches(state.transcript,asset.transcript_json))
     transcriptConflict('An earlier transcript import was not verified. Review before restoring it.');
   }else if(base.transcript_imported){
    const exported=base.transcript_export_hash||(base.transcript_export?transcriptFingerprint(base.transcript_export):null);
@@ -886,17 +927,17 @@ function nativeAdapter(ppro,xmp,ownershipStore){
     if(!state.baseline?.fields||typeof state.baseline.fields!=='object'||
        !Array.isArray(state.baseline.markers))return hold(asset,'metadata');
    }else if(existing||prior.has(asset.asset_id)||asset.alias||state.baseline)return hold(asset,'metadata');
-   // Existing Premiere transcripts can predate Field Lab's first delivery.
-   // Do not assume ownership of those words, even on an interrupted import.
-   if(state.transcriptError&&asset.transcript_json&&!state.baseline?.transcript_imported&&!newMasters.has(asset.asset_id)){
-    stage('transcript_read','transcript');
-    state.transcript=await ppro.Transcript.exportToJSON(clip);
-   }
-   if(asset.transcript_json&&!state.baseline?.transcript_imported&&transcriptInfo(state.transcript))
-    return hold(asset,'edited',[{asset_id:asset.asset_id,field:'transcript'}]);
+   stage('transcript_read','transcript');
+   await readTranscript(state,asset,newMasters.has(asset.asset_id));
    stage('conflict');
    const edits=checkConflicts(state,asset);
-   if(edits.length)return hold(asset,'edited',edits);
+   if(state.deferred&&!edits.some(edit=>edit.field==='transcript'))
+    edits.push({asset_id:asset.asset_id,field:'transcript'});
+   if(independent&&edits.some(edit=>edit.field==='transcript')){
+    state.deferred ||= state.baseline?.transcript_pending?'verify':'edited';
+    const unrelated=edits.filter(edit=>edit.field!=='transcript');
+    if(unrelated.length)return hold(asset,'edited',unrelated);
+   }else if(edits.length)return hold(asset,'edited',edits);
    return state;
   }catch{return hold(asset,'metadata');}
  }
@@ -1081,6 +1122,11 @@ function nativeAdapter(ppro,xmp,ownershipStore){
  const manual=await reconnect(e,mapped,redirects,checkpoint,expanded,hold);
  const report={assets:[],bins:[],person_bins:[],capabilities:{native_transcript:!!ppro.Transcript?.importFromJSON,smart_bins:typeof managed.createSmartBinAction==='function'},native_project_guid:identity.observed};
  if(importsSaved)report.imported_assets=[...newMasters];
+ const counts={absent:0,imported:0,verified:0,edited:0,unreadable:0,import:0,verify:0,missing:0};
+ if(independent){
+  report.transcript_repair=true;
+  report.transcript_counts=counts;
+ }
  const absent=new Set([...prior,...skipped.keys()]);
  for(const asset of e.assets)absent.delete(asset.asset_id);
  if(absent.size)report.absent_assets=[...absent];
@@ -1172,21 +1218,26 @@ function nativeAdapter(ppro,xmp,ownershipStore){
   stage('markers','marker');
   const values=fieldsFor(asset,state),desiredMarkers=(asset.markers||[]).map(cleanMarker),actions=[];for(const old of state.baseline?.markers||[]){if(!desiredMarkers.some(m=>m.id===old.id)&&state.markerData.owned[old.id])actions.push({make:()=>state.markerData.owner.createRemoveMarkerAction(state.markerData.owned[old.id].object)});}
  for(const m of desiredMarkers){const now=state.markerData.owned[m.id];if(now&&markerEqual(now,m))continue;if(now)actions.push({make:()=>state.markerData.owner.createRemoveMarkerAction(now.object)});actions.push({make:()=>{try{return state.markerData.owner.createAddMarkerAction(m.name,'Comment',ppro.TickTime.createWithSeconds(m.start),ppro.TickTime.createWithSeconds(m.end-m.start),m.comments+ownership(e.project_id,m.id));}catch(error){throw Error('Create marker '+m.name+' at '+m.start+'–'+m.end+': '+String(error.message||error));}}});}
- stage('transcript','transcript');
- const previousInput=transcriptInput(state.baseline);
+ const previous=state.baseline,previousInput=transcriptInput(previous);
  const nextInput=asset.transcript_json?fingerprint(asset.transcript_json):previousInput;
- if(asset.transcript_json&&!transcriptInfo(asset.transcript_json))throw Error('No valid timed transcript words for '+asset.name);
- // Older versions discarded the input during an analysis gap. If the
- // existing transcript matches, resume tracking it without importing twice.
- const transcriptImported=!!asset.transcript_json&&(!state.baseline?.transcript_imported||
-  (!!previousInput&&previousInput!==nextInput&&!transcriptMatches(state.transcript,asset.transcript_json)));
- if(transcriptImported){
-  actions.push({make:()=>{
-   try{return ppro.Transcript.createImportTextSegmentsAction(ppro.Transcript.importFromJSON(JSON.stringify(asset.transcript_json)),state.clip);}
-   catch(error){throw Error('Import transcript '+asset.name+': '+String(error.message||error));}
-  }});
+ if(state.absent)counts.absent++;
+ // Preserve the last confirmed baseline when words are unavailable or edited.
+ // Write notes and markers independently before attempting any import.
+ const baseline={fields:values,markers:desiredMarkers,operation_id:e.operation_id,
+  transcript_imported:previous?.transcript_imported||false,
+  transcript_pending:previous?.transcript_pending||false,
+  transcript_export_hash:previous?.transcript_export_hash||
+   (previous?.transcript_export?transcriptFingerprint(previous.transcript_export):null),
+  transcript_input_hash:previousInput||null};
+ if(state.editorWords||previous?.transcript_editor_owned||(!baseline.transcript_imported&&state.deferred==='edited'))
+  baseline.transcript_editor_owned=true;
+ const deliver=!state.deferred&&asset.transcript_json&&(state.retryPending||!baseline.transcript_imported||
+  (previousInput&&previousInput!==nextInput&&!transcriptMatches(state.transcript,asset.transcript_json)));
+ if(!state.deferred&&!deliver&&baseline.transcript_imported&&state.transcript){
+  baseline.transcript_pending=false;
+  baseline.transcript_export_hash=transcriptFingerprint(state.transcript);
+  baseline.transcript_input_hash=nextInput;
  }
- const baseline={fields:values,markers:desiredMarkers,transcript_imported:transcriptImported||state.baseline?.transcript_imported||false,transcript_pending:transcriptImported,transcript_export_hash:state.transcript?transcriptFingerprint(state.transcript):null,transcript_input_hash:nextInput,operation_id:e.operation_id};
  // A new snapshot revision alone does not justify rewriting every clip's XMP.
  const unchanged=!actions.length && state.baseline &&
    same({...state.baseline,operation_id:e.operation_id},baseline) &&
@@ -1194,7 +1245,6 @@ function nativeAdapter(ppro,xmp,ownershipStore){
     .every(([key,value])=>state.meta.read(key)===value);
  stage('write');
  if(!unchanged)actions.push(metaAction(state.clip,state.meta.doc,{...values,FieldLabProjectId:e.project_id,FieldLabAssetId:asset.asset_id,FieldLabManifest:JSON.stringify(baseline)}));transact(project,actions,'Field Lab: '+asset.name);
- if(transcriptImported){stage('transcript_verify','transcript');let verified=false;for(let attempt=0;attempt<61;attempt++){try{state.transcript=await ppro.Transcript.exportToJSON(state.clip);verified=transcriptMatches(state.transcript,asset.transcript_json);}catch{}if(verified)break;if(attempt<60)await new Promise(resolve=>setTimeout(resolve,50));}if(!verified)throw Error('Native transcript readback failed for '+asset.name);baseline.transcript_pending=false;baseline.transcript_export_hash=transcriptFingerprint(state.transcript);const latest=await metadata(state.clip);transact(project,[metaAction(state.clip,latest.doc,{FieldLabManifest:JSON.stringify(baseline)})],'Field Lab: remember transcript');}
  if(!unchanged){
   stage('metadata_verify');
   const expected={...values,FieldLabProjectId:e.project_id,FieldLabAssetId:asset.asset_id,FieldLabManifest:JSON.stringify(baseline)};
@@ -1210,7 +1260,46 @@ function nativeAdapter(ppro,xmp,ownershipStore){
   }
  }
  stage('marker_verify','marker');
- const markerAfter=unchanged?state.markerData:await readMarkers(state.clip,e.project_id);for(const marker of desiredMarkers)if(!markerEqual(markerAfter.owned[marker.id],marker))throw Error('Marker readback failed: '+marker.name);if(!asset.alias)report.assets.push({asset_id:asset.asset_id,path:await state.clip.getMediaFilePath(),tags:asset.tags,people:asset.people,notes:asset.notes,markers:desiredMarkers,transcript_imported:baseline.transcript_imported,transcript_verified:!!transcriptInfo(state.transcript),transcript_summary:transcriptSummary(state.transcript),transcript_input_hash:baseline.transcript_input_hash,transcript_export_hash:baseline.transcript_export_hash,fields:values});}
+ const markerAfter=unchanged?state.markerData:await readMarkers(state.clip,e.project_id);for(const marker of desiredMarkers)if(!markerEqual(markerAfter.owned[marker.id],marker))throw Error('Marker readback failed: '+marker.name);
+ if(deliver){
+  stage('transcript','transcript');
+  await checkpoint();
+  try{
+   if(!transcriptInfo(asset.transcript_json))throw Error('No timed words');
+   const pending={...baseline,transcript_pending:true,transcript_imported:true,transcript_input_hash:nextInput};
+   const latest=await metadata(clip);
+   transact(project,[{make:()=>ppro.Transcript.createImportTextSegmentsAction(
+    ppro.Transcript.importFromJSON(JSON.stringify(asset.transcript_json)),clip)},
+    metaAction(clip,latest.doc,{FieldLabManifest:JSON.stringify(pending)})],'Field Lab: import transcript');
+   Object.assign(baseline,pending);
+   counts.imported++;
+   stage('transcript_verify','transcript');
+   for(let attempt=0;attempt<61;attempt++){
+    try{state.transcript=await ppro.Transcript.exportToJSON(clip);}catch{}
+    if(transcriptMatches(state.transcript,asset.transcript_json))break;
+    if(attempt<60)await new Promise(resolve=>setTimeout(resolve,50));
+   }
+   if(!transcriptMatches(state.transcript,asset.transcript_json))throw Error('Native transcript readback failed');
+   await checkpoint();
+   const confirmed={...baseline,transcript_pending:false,transcript_export_hash:transcriptFingerprint(state.transcript)};
+   const after=await metadata(clip);
+   transact(project,[metaAction(clip,after.doc,{FieldLabManifest:JSON.stringify(confirmed)})],'Field Lab: remember transcript');
+   Object.assign(baseline,confirmed);
+  }catch(error){
+   if(!independent||error.code==='PROJECT_CHANGED')throw error;
+   state.deferred=step==='transcript_verify'?'verify':'import';
+  }
+ }
+ const verified=!state.deferred&&!!transcriptInfo(state.transcript);
+ if(state.deferred)counts[state.deferred]++;
+ else if(verified)counts.verified++;
+ if(!asset.alias)report.assets.push({
+  asset_id:asset.asset_id,path:await state.clip.getMediaFilePath(),tags:asset.tags,people:asset.people,
+  notes:asset.notes,markers:desiredMarkers,transcript_imported:baseline.transcript_imported,
+  transcript_verified:verified,transcript_summary:transcriptSummary(verified?state.transcript:null),
+  ...(state.deferred?{transcript_deferred:state.deferred}:{}),
+  transcript_input_hash:baseline.transcript_input_hash,transcript_export_hash:baseline.transcript_export_hash,fields:values});
+ }
   catch(error){
    if(error.code==='PROJECT_CHANGED')throw error;
    await checkpoint(true);

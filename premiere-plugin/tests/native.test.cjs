@@ -1787,8 +1787,14 @@ test('216 inaccessible clip details recover in People and Tags after upgrade wit
   const rows=new Map(base.assets.map(a=>[a.asset_id,a]));
   for(let i=0;i<221;i++){
    const asset=f.e.assets[i],row=rows.get(asset.asset_id),meta=JSON.parse(clips[i].metadata);
-   assert.equal(row.membership_only,true,asset.asset_id);
-   assert.equal(row.reason,i<216?'metadata':'edited');
+   if(i>=162&&i<216){
+    assert.equal(row.transcript_deferred,'import');
+    assert.equal(row.transcript_verified,false);
+    assert.ok(!row.membership_only);
+   }else{
+    assert.equal(row.membership_only,true,asset.asset_id);
+    assert.equal(row.reason,i<216?'metadata':'edited');
+   }
    assert.deepEqual(row.tags,asset.tags);
    assert.deepEqual(row.people,asset.people);
    assert.equal(meta.EditorComment,'Select '+i);
@@ -2038,8 +2044,16 @@ test('People and Tags reach every assigned master before the first transcript re
  assert.equal(old[26].transcript,'edited words');
  assert.equal(f.transcriptImports.length,0);
  assert.equal(result.readback.assets.length,225);
- assert.ok(result.readback.assets.every(a=>a.membership_only));
- assert.equal(result.readback.metadata_issues.filter(a=>a.step==='transcript_read').length,225);
+ // A host without hasTranscript() cannot distinguish a blank clip from
+ // an inaccessible transcript. Preserve the words but deliver other fields.
+ for(const row of result.readback.assets){
+  if(row.asset_id==='a_10')assert.equal(row.membership_only,true);
+  else{
+   assert.equal(row.transcript_deferred,'unreadable');
+   assert.equal(row.transcript_verified,false);
+   assert.ok(!row.membership_only);
+  }
+ }
 });
 
 test('interrupted search-first repair resumes without duplicate masters or writes to editor-owned fields',async()=>{
@@ -2271,6 +2285,203 @@ test('Premiere refusing empty XMP strings still clears last Tag and Person, reop
     assert.equal(fields[ids],expected.includes(i)?token(entry.id,kind):'');
     assert.equal(fields[label],expected.includes(i)?entry.name:'');
    }
+  }
+ }
+});
+
+function transcriptFor(i){
+ const words=fixture().e.assets[0].transcript_json;
+ words.segments[0].words[0].text='Interview '+i;
+ return words;
+}
+
+test('156 transcripts arriving after 1000 clips reach the right masters once, including after reopen',async()=>{
+ const f=shoot(1000);
+ f.e.projection_version=5;
+ // Simulate Premiere 27. A blank master has no transcript to export.
+ const api=f.ppro.Transcript;
+ api.hasTranscript=clip=>!!clip.transcript;
+ api.exportToJSON=async clip=>{
+  if(!clip.transcript)throw Error('Nothing to export');
+  return clip.transcript;
+ };
+ for(const [i,a] of f.e.assets.entries()){
+  if(i%4===0)a.transcript_json=transcriptFor(i);
+  if(i%4===1&&i<124)a.tags=[{id:'interview',name:'Interview'}];
+ }
+ const initial=await f.adapter.apply(f.e);
+ assert.equal(initial.status,'saved');
+ assert.equal(f.transcriptImports.length,250);
+ const clips=f.clips;
+ for(const [i,c] of clips.entries()){
+  c.getId=()=>String(i);
+  if(i%4===1&&i<624)f.e.assets[i].transcript_json=transcriptFor(i);
+ }
+ const expected=f.e.assets.filter(a=>a.transcript_json);
+ assert.equal(expected.length,406);
+ let base=initial.readback;
+ for(const revision of [2,3]){
+  const result=await nativeAdapter(f.ppro,{XMPMeta}).apply({...f.e,revision,operation_id:'late-'+revision,base_readback:base});
+  assert.equal(result.status,'saved');
+  base=result.readback;
+  assert.equal(base.assets.length,1000);
+  assert.equal(base.bin_membership.tag.matched,31);
+  assert.equal(base.assets.filter(a=>a.transcript_verified).length,406);
+  assert.equal(base.transcript_repair,true);
+  assert.equal(base.transcript_counts.verified,406);
+  assert.equal(base.transcript_counts.imported,revision===2?156:0);
+  assert.equal(base.transcript_counts.unreadable,0);
+  assert.equal(f.transcriptImports.length,406);
+  assert.equal(new Set(f.transcriptImports).size,406);
+  const byId=new Map(base.assets.map(a=>[a.asset_id,a]));
+  for(const asset of expected){
+   const row=byId.get(asset.asset_id);
+   assert.equal(row.transcript_verified,true);
+   assert.equal(row.transcript_summary.first_text,asset.transcript_json.segments[0].words[0].text);
+  }
+ }
+});
+
+test('late words never replace corrections or deletions and do not block independent notes or markers',async()=>{
+ const f=shoot(5);
+ f.e.projection_version=5;
+ const api=f.ppro.Transcript;
+ api.hasTranscript=clip=>!!clip.transcript;
+ f.e.assets[0].transcript_json=transcriptFor(0);
+ f.e.assets[1].transcript_json=transcriptFor(1);
+ const initial=await f.adapter.apply(f.e);
+ const clips=f.clips;
+ clips[0].transcript=JSON.stringify(transcriptFor('editor replacement'));
+ clips[1].transcript='';
+ clips[2].transcript=JSON.stringify(transcriptFor('existing editor words'));
+ clips[3].transcript=JSON.stringify(transcriptFor('inaccessible editor words'));
+ const before=clips.map(c=>c.transcript);
+ api.exportToJSON=async clip=>{
+  if(clip===clips[3]||!clip.transcript)throw Error('Unavailable');
+  return clip.transcript;
+ };
+ let base=initial.readback;
+ for(const revision of [2,3]){
+  for(const [i,a] of f.e.assets.entries()){
+   a.notes=[{text:'Note '+revision,start:null}];
+   a.markers=[{...a.markers[0],name:'Select '+revision}];
+   a.transcript_json=transcriptFor('new '+i);
+  }
+  const result=await nativeAdapter(f.ppro,{XMPMeta}).apply({...f.e,revision,operation_id:'mixed-'+revision,base_readback:base});
+  assert.equal(result.status,'saved');
+  base=result.readback;
+  assert.equal(base.assets.length,5);
+  const rows=new Map(base.assets.map(a=>[a.asset_id,a]));
+  for(const [i,reason] of ['edited','missing','edited','unreadable'].entries()){
+   const row=rows.get('a_'+i);
+   assert.equal(row.transcript_deferred,reason);
+   assert.equal(row.transcript_verified,false);
+   assert.equal(clips[i].transcript,before[i]);
+   assert.equal(JSON.parse(clips[i].metadata).FieldLabNotes,'Note '+revision);
+   assert.deepEqual(clips[i].markers.map(m=>m.name),['Select '+revision]);
+  }
+  assert.equal(rows.get('a_4').transcript_verified,true);
+  assert.deepEqual(f.transcriptImports.map(c=>c.path),[clips[0].path,clips[1].path,clips[4].path]);
+ }
+});
+
+test('a rejected camera transcript leaves its timed note and synced take with four mics available',async()=>{
+ const f=syncFixture();
+ f.e.projection_version=5;
+ const {transcript_json}=f.e.assets[0];
+ f.e.assets[0].transcript_json=null;
+ const {synced_takes,...first}=f.e;
+ const saved=await f.adapter.apply(first);
+ const camera=f.clips.find(c=>c.path===f.e.assets[0].path);
+ f.e.assets[0].transcript_json=transcript_json;
+ f.e.assets[0].markers[0].name='New select';
+ f.ppro.Transcript.hasTranscript=clip=>!!clip.transcript;
+ const original=f.ppro.Transcript.createImportTextSegmentsAction;
+ f.ppro.Transcript.createImportTextSegmentsAction=()=>{throw Error('Import refused');};
+ const result=await f.adapter.apply({...f.e,base_readback:saved.readback,revision:2,operation_id:'late-take'});
+ assert.equal(result.status,'saved');
+ const row=result.readback.assets.find(a=>a.asset_id==='a');
+ assert.equal(row.transcript_deferred,'import');
+ assert.equal(row.transcript_verified,false);
+ assert.deepEqual(camera.markers.map(m=>m.name),['New select']);
+ assert.equal(result.readback.synced_takes[0].id,synced_takes[0].id);
+ assert.equal(result.readback.synced_takes[0].mics.length,4);
+ f.ppro.Transcript.createImportTextSegmentsAction=original;
+ const retry=await nativeAdapter(f.ppro,{XMPMeta}).apply({...f.e,base_readback:result.readback,revision:3,operation_id:'retry-take'});
+ assert.equal(retry.status,'saved');
+ assert.equal(retry.readback.assets.find(a=>a.asset_id==='a').transcript_verified,true);
+ assert.equal(f.transcriptImports.length,1);
+ assert.equal((await f.project.getSequences()).length,1);
+ assert.deepEqual(camera.markers.map(m=>m.name),['New select']);
+});
+
+test('an interrupted transcript confirmation reconciles after reopen without a second import or loss of corrections',async()=>{
+ const f=shoot(2);
+ f.e.projection_version=5;
+ f.ppro.Transcript.hasTranscript=clip=>!!clip.transcript;
+ const initial=await f.adapter.apply(f.e);
+ const clips=f.clips;
+ const write=f.ppro.Metadata.createSetProjectMetadataAction;
+ f.ppro.Metadata.createSetProjectMetadataAction=(clip,packet,fields)=>{
+  const manifest=JSON.parse(JSON.parse(packet).FieldLabManifest);
+  if(manifest.transcript_imported&&!manifest.transcript_pending)throw Error('Confirmation unavailable');
+  return write(clip,packet,fields);
+ };
+ for(const [i,a] of f.e.assets.entries()){
+  a.transcript_json=transcriptFor(i);
+  a.notes=[{text:'Keep after interruption',start:null}];
+ }
+ const partial=await f.adapter.apply({...f.e,revision:2,operation_id:'partial',base_readback:initial.readback});
+ assert.equal(partial.status,'saved');
+ assert.equal(partial.readback.transcript_counts.verify,2);
+ for(const row of partial.readback.assets){
+  assert.equal(row.transcript_verified,false);
+  assert.equal(row.transcript_deferred,'verify');
+ }
+ f.ppro.Metadata.createSetProjectMetadataAction=write;
+ const corrected=JSON.stringify(transcriptFor('human edit'));
+ clips[1].transcript=corrected;
+ const retry=await nativeAdapter(f.ppro,{XMPMeta}).apply({...f.e,revision:3,operation_id:'resume',base_readback:partial.readback});
+ assert.equal(retry.status,'saved');
+ const rows=new Map(retry.readback.assets.map(a=>[a.asset_id,a]));
+ assert.equal(rows.get('a_0').transcript_verified,true);
+ assert.equal(rows.get('a_1').transcript_verified,false);
+ assert.equal(rows.get('a_1').transcript_deferred,'verify');
+ assert.equal(clips[1].transcript,corrected);
+ assert.equal(f.transcriptImports.length,2);
+ for(const clip of clips)assert.equal(JSON.parse(clip.metadata).FieldLabNotes,'Keep after interruption');
+});
+
+test('deleting a Premiere-authored transcript before or after late Library delivery leaves it empty',async()=>{
+ const f=shoot(2);
+ f.e.projection_version=5;
+ f.ppro.Transcript.hasTranscript=clip=>!!clip.transcript;
+ const initial=await f.adapter.apply(f.e);
+ const clips=f.clips;
+ const human=JSON.stringify(transcriptFor('editor original'));
+ for(const clip of clips)clip.transcript=human;
+ // Only the first clip has new Library words on this pass. The other
+ // already has an editor transcript when Field Lab saves a new note.
+ f.e.assets[0].transcript_json=transcriptFor(0);
+ f.e.assets[1].notes=[{text:'Editor pick',start:null}];
+ const seen=await f.adapter.apply({...f.e,revision:2,operation_id:'seen',base_readback:initial.readback});
+ assert.equal(seen.status,'saved');
+ assert.ok(clips.every(c=>c.transcript===human));
+ for(const clip of clips)clip.transcript='';
+ let base=seen.readback;
+ for(const revision of [3,4]){
+  for(const [i,a] of f.e.assets.entries()){
+   a.transcript_json=transcriptFor(i);
+   a.notes=[{text:'Later note '+revision,start:null}];
+  }
+  const result=await nativeAdapter(f.ppro,{XMPMeta}).apply({...f.e,revision,operation_id:'later-'+revision,base_readback:base});
+  assert.equal(result.status,'saved');
+  base=result.readback;
+  assert.equal(base.assets.length,2);
+  assert.equal(f.transcriptImports.length,0);
+  for(const clip of clips){
+   assert.equal(clip.transcript,'');
+   assert.equal(JSON.parse(clip.metadata).FieldLabNotes,'Later note '+revision);
   }
  }
 });

@@ -2,6 +2,14 @@
 
 Read the entries after the installed version through the selected target before updating. Version boundaries below were checked against Git commits, remote tag targets and published GitHub release metadata; dates for published releases use America/Los_Angeles. A withdrawn draft is not an install target. Detailed historical documents may describe development evidence rather than recipient-machine acceptance.
 
+## v0.1.0-alpha.34 — 2026-12-30
+
+[Release notes](docs/RELEASE-v0.1.0-alpha.34.md) · [Changes since alpha.33](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.33...v0.1.0-alpha.34)
+
+- Update existing Premiere panels to 0.1.22 and reopen the paired project. Field Lab automatically revisits earlier transcript read failures, fills empty clips where Premiere confirms absence, and preserves editor corrections. Notes and markers can sync independently.
+- From alpha.33, reuse models and analysis with no new model storage, schema change or full reindex. Earlier versions follow [Update](docs/UPDATE.md). Keep OffShoot and CCC settings. Software rollback leaves saved project edits in place.
+- The [local Premiere 2027 trial](docs/PREMIERE-PRODUCTION-VALIDATION.md) recovered 156 of 156 late transcripts. Verify the recipient’s project separately.
+
 ## v0.1.0-alpha.33 — 2026-12-30
 
 [Release notes](docs/RELEASE-v0.1.0-alpha.33.md) · [Changes since alpha.32](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.32...v0.1.0-alpha.33)

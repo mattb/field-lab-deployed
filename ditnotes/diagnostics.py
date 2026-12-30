@@ -69,6 +69,10 @@ def metadata_issues(values, *, history=False):
     return result
 
 
+def transcript_counts(values):
+    return _counts(values, ('absent', 'imported', 'verified', 'edited', 'unreadable', 'import', 'verify', 'missing'))
+
+
 def search_repair_counts(values):
     return _counts(values, ('attempted', 'refreshed', 'failed', 'tag_before', 'person_before'))
 
@@ -242,6 +246,8 @@ def premiere_summary(status):
             result['metadata_issues'] = issues
         if bins := bin_membership(snapshot.get('bin_membership')):
             result['bin_membership'] = bins
+        if counts := transcript_counts(snapshot.get('transcript_counts')):
+            result['transcript_counts'] = counts
         if repair := search_repair_counts(snapshot.get('search_repair')):
             result['search_repair'] = repair
         for key in ('imported_assets', 'skipped_bins', 'membership_only'):
@@ -443,6 +449,8 @@ def prior_session(data):
         result['premiere']['metadata_issues'] = issues
     if bins := bin_membership(data['premiere'].get('bin_membership'), history=True):
         result['premiere']['bin_membership'] = bins
+    if counts := transcript_counts(data['premiere'].get('transcript_counts')):
+        result['premiere']['transcript_counts'] = counts
     if repair := search_repair_counts(data['premiere'].get('search_repair')):
         result['premiere']['search_repair'] = repair
     if identity := identity_summary(data['premiere'].get('identity')):

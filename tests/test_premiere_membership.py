@@ -44,7 +44,7 @@ class MembershipRepairTests(unittest.TestCase):
         worker = PremiereJournalWorker(self.project)
         worker.tick()
         envelope = self.request()
-        repair = envelope['search_refresh_request']
+        repair = envelope['transcript_request']
         self.assertEqual(repair['revision'], 2)
         self.assertTrue(repair['search_first'])
         self.assertNotEqual(envelope['native_project_path'], repair['native_project_path'])

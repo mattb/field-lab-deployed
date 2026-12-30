@@ -21,6 +21,8 @@ class PremiereSupportTests(unittest.TestCase):
                                     dict(asset_id=row['asset_id'], id=prefix+'b'*32,
                                          name='PRIVATE', reason='missing') for row in rows[:29]])
         return dict(metadata_issues=rows, membership_only=rows, bin_membership=groups,
+                    transcript_counts={'absent': 156, 'imported': 154, 'verified': 404, 'edited': 1,
+                                       'unreadable': 0, 'import': 1, 'verify': 1, 'missing': 0},
                     search_repair=dict(attempted=200, refreshed=199, failed=1, tag_before=118, person_before=0))
 
     def test_partial_repair_export_and_restart(self):
@@ -38,6 +40,7 @@ class PremiereSupportTests(unittest.TestCase):
                 tracker.close()
             self.assertEqual(data['membership_only_count'], 216)
             issues = data['metadata_issues']
+            self.assertEqual(data['transcript_counts'], source['transcript_counts'])
             self.assertEqual(data['search_repair'], source['search_repair'])
             self.assertEqual(issues['steps'], {'manifest': 215, 'marker_verify': 1})
             self.assertEqual(issues['fields'], {'FieldLabManifest': 215, 'marker': 1})
@@ -57,6 +60,7 @@ class PremiereSupportTests(unittest.TestCase):
             other.start_history(root)
             try:
                 prior = other.sessions[-1]['premiere']
+                self.assertEqual(prior['transcript_counts'], source['transcript_counts'])
                 self.assertEqual(prior['search_repair'], source['search_repair'])
                 self.assertEqual(prior['metadata_issues']['steps'], issues['steps'])
                 self.assertEqual(prior['membership_only_count'], 216)
@@ -74,6 +78,8 @@ class PremiereSupportTests(unittest.TestCase):
                 {}, None, dict(reason=['missing']), dict(reason='PRIVATE'), dict(reason='unavailable',
                     asset_id='/PRIVATE', id='tag_PRIVATE', file='PRIVATE')]))
         source['search_repair'] = dict(attempted=-2, refreshed=True, failed='PRIVATE', tag_before=0, name='PRIVATE')
+        source['transcript_counts'] = dict(absent=156, imported=True, edited=-1, missing='PRIVATE',
+                                           verified=2**53, error='PRIVATE', PRIVATE=888)
         receipt = dict(status='conflict', readback=source)
         packet = premiere_summary(dict(last_receipt=receipt, snapshot_summary=self.snapshot()))
         self.assertEqual(packet['metadata_issues'], dict(steps=dict(membership_verify=1),
@@ -82,6 +88,8 @@ class PremiereSupportTests(unittest.TestCase):
             examples=[dict(reason='unavailable')])))
         self.assertEqual(packet['search_repair'], dict(tag_before=0))
         self.assertNotIn('PRIVATE', json.dumps(packet))
+        self.assertEqual(packet['transcript_counts'], dict(absent=156))
+        packet['transcript_counts'].update(unreadable='PRIVATE', PRIVATE=887)
         packet['search_repair']['attempted'] = 'PRIVATE'
         packet['metadata_issues']['steps'].update(PRIVATE=99, markers=False)
         packet['metadata_issues']['examples'][0].update(field='PRIVATE')
@@ -89,10 +97,11 @@ class PremiereSupportTests(unittest.TestCase):
         packet['membership_only_count'] = 'PRIVATE'
         replay = prior_session(dict(premiere=packet, failures=[], edits=[], progress={}, audio={}))
         self.assertNotIn('PRIVATE', json.dumps(replay))
+        self.assertEqual(replay['premiere']['transcript_counts'], dict(absent=156))
         self.assertNotIn('markers', replay['premiere']['metadata_issues']['steps'])
         self.assertNotIn('membership_only_count', replay['premiere'])
 
     def test_legacy_save_never_implies_a_successful_bin_audit(self):
         summary = premiere_summary(dict(snapshot_summary=dict(clips=671, tag_bins=25)))
-        for key in ('membership_only_count', 'metadata_issues', 'bin_membership', 'search_repair'):
+        for key in ('membership_only_count', 'metadata_issues', 'bin_membership', 'search_repair', 'transcript_counts'):
             self.assertNotIn(key, summary)

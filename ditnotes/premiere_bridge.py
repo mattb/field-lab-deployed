@@ -19,7 +19,7 @@ import uuid
 from urllib.parse import unquote
 
 from .atomic import atomic_json
-from .diagnostics import search_repair_counts
+from .diagnostics import search_repair_counts, transcript_counts
 from .ingest_events import DATA_VOLUME
 from .project_store import ProjectStore
 from .premiere_transcript import project_transcript, transcript_summary
@@ -122,6 +122,10 @@ def _baseline(row):
     if not row:
         return None
     readback = json.loads(row['receipt']).get('readback')
+    if readback and not readback.get('transcript_repair') and any(
+            isinstance(issue, dict) and issue.get('step') == 'transcript_read'
+            for issue in readback.get('metadata_issues') or []):
+        readback['needs_transcript_repair'] = True
     # The native manifest owns conflict detection. For large libraries only
     # retain source and bin identities so later edits target the same items.
     if readback and len(row['receipt']) > 256 * 1024:
@@ -129,9 +133,9 @@ def _baseline(row):
         # a new import. Preserve this distinction after compacting a large save.
         keys = ('native_project_guid', 'skipped_assets', 'skipped_aliases', 'imported_assets',
                 'absent_assets', 'skipped_bins', 'bins', 'tag_layout', 'people_layout', 'bin_membership',
-                'search_refresh')
+                'search_refresh', 'needs_transcript_repair', 'transcript_repair', 'transcript_counts')
         return {key: readback[key] for key in keys if key in readback} | {
-            'assets': [{k:a[k] for k in ('asset_id', 'path', 'membership_only', 'reason') if k in a}
+            'assets': [{k:a[k] for k in ('asset_id', 'path', 'membership_only', 'reason', 'transcript_deferred') if k in a}
                        for a in readback['assets']]}
     return readback
 
@@ -191,7 +195,13 @@ def _latest_baseline(db, saved):
                 WHERE status='unchanged' AND json_array_length(receipt,'$.readback.imported_assets')>0
                 ORDER BY revision DESC LIMIT 1""").fetchone())
             if not baseline:
-                return None
+                return current if current.get('needs_transcript_repair') else None
+        # The latest pass may have held every clip. Use its transcript
+        # outcome so we neither overlook that pass nor replay an older one.
+        if current.get('needs_transcript_repair'):
+            baseline['needs_transcript_repair'] = True
+        else:
+            baseline.pop('needs_transcript_repair', None)
         for key in ('skipped_assets', 'skipped_aliases', 'skipped_bins', 'absent_assets'):
             baseline[key] = current.get(key, [])
         if current.get('imported_assets'):
@@ -251,7 +261,8 @@ def _needs_search_refresh(base):
 
 def _can_retry_clips(base):
     return (any(base.get(key) for key in ('skipped_assets', 'skipped_aliases', 'skipped_bins'))
-            or any(a.get('membership_only') for a in base['assets'])
+            or any(a.get('membership_only') or a.get('transcript_deferred') for a in base['assets'])
+            or any(transcript_counts(base.get('transcript_counts')).get(k) for k in ('unreadable', 'import', 'verify', 'missing'))
             or _incomplete_search(base))
 
 
@@ -273,6 +284,8 @@ def _summary(assets, revision, saved_at, readback, offline=()):
             paths = {a['asset_id']: a['relative_path'] for a in sources}
             result[key] = [dict(asset_id=r['asset_id'], reason=r['reason'], name=paths[r['asset_id']])
                            for r in readback[key]]
+    if counts := transcript_counts(readback.get('transcript_counts')):
+        result['transcript_counts'] = counts
     if repair := search_repair_counts(readback.get('search_repair')):
         result['search_repair'] = repair
     partial = [a for a in readback.get('assets', []) if a.get('membership_only')]
@@ -981,8 +994,17 @@ class PremiereBridge:
                 # in Premiere. Automatic polling must not resubmit unchanged data.
                 retry_clips = (retry_skipped and row and (row['status'] == 'unchanged' or
                                (row['status'] == 'saved' and _can_retry_clips(desired['base_readback']))))
-                repair_bins = row and row['status'] == 'saved' and _needs_search_refresh(desired['base_readback'])
-                if (repair_bins or retry_clips or retry_take is not None or not row or row['status']=='cancelled' or row['desired_hash'] != desired_hash
+                base = desired['base_readback'] or {}
+                repair_snapshot = row and (
+                    row['status'] == 'saved' and _needs_search_refresh(base)
+                    or row['status'] in ('saved','unchanged') and base.get('needs_transcript_repair'))
+                wake = store.db.execute("SELECT value FROM premiere_bridge_meta WHERE key='offline_retry_at'").fetchone()
+                retry_loading = wake and float(wake[0]) <= time.time() and row and row['status'] in ('saved','unchanged')
+                if retry_loading:
+                    store.db.execute("DELETE FROM premiere_bridge_meta WHERE key='offline_retry_at'")
+                    if row['desired_hash'] == desired_hash:
+                        encoded = canonical(dict(desired, retry_loading=True))
+                if (retry_loading or repair_snapshot or retry_clips or retry_take is not None or not row or row['status']=='cancelled' or row['desired_hash'] != desired_hash
                         or (refresh and row['revision'] < int(refresh[0]))):
                     operation_id = 'op_' + uuid.uuid4().hex
                     now = time.time()
@@ -1208,7 +1230,8 @@ class PremiereBridge:
         # An older panel can save a project with incomplete Search Bins.
         # Keep this repair queued until the panel knows how to apply it.
         repair = request.get('search_first') and _incomplete_search(request.get('base_readback'))
-        if redirects or retry or repair:
+        transcripts = row['operation_kind'] == 'snapshot' and (request.get('base_readback') or {}).get('needs_transcript_repair')
+        if redirects or retry or repair or transcripts:
             # Older panels treat aliases as mandatory and cannot repair an
             # offline master. They check the outer path before calling apply().
             field = 'redirect_request' if redirects else 'identity_request'
@@ -1218,6 +1241,8 @@ class PremiereBridge:
             if repair:
                 field = ('search_refresh_request' if _needs_search_refresh(request['base_readback'])
                          else 'search_first_request')
+            if transcripts:
+                field = 'transcript_request'
             return {field:request, 'native_project_path':'the updated Field Lab panel',
                     'operation_id':row['operation_id'], 'revision':row['revision']}
         return request
@@ -1310,6 +1335,13 @@ class PremiereBridge:
                     if any(asset.get('path') != expected[asset['asset_id']] for asset in actual):
                         raise ValueError('Native readback source path differs from the projected asset')
                     for asset in actual:
+                        if 'transcript_deferred' in asset:
+                            details = asset.get('transcript_summary')
+                            if (row['operation_kind'] != 'snapshot' or readback.get('transcript_repair') is not True
+                                    or asset.get('transcript_verified') is not False
+                                    or asset['transcript_deferred'] not in ('edited','unreadable','import','verify','missing')
+                                    or details is not None and (not isinstance(details, dict) or details.get('verified') is not False)):
+                                raise ValueError('Invalid deferred transcript result')
                         if 'membership_only' not in asset:
                             continue
                         source = projected_assets[asset['asset_id']]
@@ -1337,7 +1369,7 @@ class PremiereBridge:
                                     deferred[take['id']] = 'source'
                     if projected.get('projection_version', 0) >= 3 and not projected.get('command'):
                         for asset in actual:
-                            if asset.get('membership_only'):
+                            if asset.get('membership_only') or asset.get('transcript_deferred'):
                                 continue
                             transcript = projected_assets[asset['asset_id']].get('transcript_json')
                             if transcript is None:
@@ -1366,6 +1398,15 @@ class PremiereBridge:
                 store.db.execute('INSERT INTO premiere_bridge_receipts(receipt_hash,operation_id,received_at,receipt) VALUES(?,?,?,?)',
                                  (receipt_hash, receipt['operation_id'], time.time(), encoded_receipt))
                 saved_at = time.time()
+                # Premiere can report media offline during a cold open even for
+                # files the Library just located. Retry once after it settles.
+                if row['operation_kind']=='snapshot' and receipt['status'] in ('saved','unchanged'):
+                    store.db.execute("DELETE FROM premiere_bridge_meta WHERE key='offline_retry_at'")
+                    if not projected.get('retry_loading') and any(
+                            item['reason']=='offline' for key in ('skipped_assets','skipped_aliases')
+                            for item in readback.get(key, [])):
+                        store.db.execute("INSERT INTO premiere_bridge_meta VALUES('offline_retry_at',?)",
+                                         (str(saved_at+180),))
                 if row['operation_kind']=='snapshot' and receipt['status']=='saved':
                     # Commit the save and each outcome in the same transaction. Keep the
                     # delivery ledger across temporary disconnections and catalog changes.
@@ -1655,7 +1696,8 @@ class PremiereJournalWorker:
                 if store.db.execute("SELECT 1 FROM premiere_bridge_operations WHERE status NOT IN ('saved','cancelled','unchanged') LIMIT 1").fetchone():
                     return
         signature = self._input_signature()
-        if signature != self._source_signature or 'identity_refresh' in versions or 'redirect_snapshot' in versions:
+        loading_due = 'offline_retry_at' in versions and float(versions['offline_retry_at']) <= time.time()
+        if loading_due or signature != self._source_signature or 'identity_refresh' in versions or 'redirect_snapshot' in versions:
             self.bridge.queue_snapshot()
             self._source_signature = signature
         self.error = None
