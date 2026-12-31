@@ -68,6 +68,108 @@ class SavedSearchTests(unittest.TestCase):
             for private in ('PRIVATE', TOKEN, TAG, GUID, str(self.root)):
                 self.assertNotIn(private, json.dumps(result))
 
+    def _managed(self, member='b', extra='', query='', tag=TOKEN):
+        managed = f'''<PremiereData>
+          <ClipProjectItem ObjectUID="a"><FieldLabAssetId>asset</FieldLabAssetId>
+            <FieldLabProjectId>paired</FieldLabProjectId><FieldLabTagIds>{tag}</FieldLabTagIds>
+          </ClipProjectItem>
+          <ClipProjectItem ObjectUID="b"><FieldLabAssetId>other</FieldLabAssetId>
+            <FieldLabProjectId>paired</FieldLabProjectId></ClipProjectItem>
+          <SmartBinProjectItem ObjectUID="managed"><QueryDefinition ObjectRef="43"/><Items>
+            <Item ObjectURef="{member}"/></Items></SmartBinProjectItem>
+          <QueryDefinition ObjectID="43"><Operand>{TOKEN}</Operand>{query}</QueryDefinition>
+          {extra}</PremiereData>'''
+        self.path.write_bytes(gzip.compress(managed.encode()))
+        receipt = dict(project_id='paired', readback=dict(
+            assets=[dict(asset_id='asset', tags=[dict(id=TAG)]), dict(asset_id='other', tags=[])],
+            bins=[dict(tag_id=TAG, native_id='managed')]))
+        return receipt
+
+    def test_saved_snapshot_not_live_success_or_later_command(self):
+        receipt = self._managed()
+        db = sqlite3.connect(self.root/'_DIT_NOTES/project.sqlite3')
+        self.addCleanup(db.close)
+        with db:
+            db.execute("UPDATE premiere_bridge_config SET value=?",
+                       (json.dumps(dict(project_id='paired', native_project_path=str(self.path))),))
+            db.execute("CREATE TABLE premiere_bridge_operations(revision,status,operation_kind,receipt)")
+            db.executemany("INSERT INTO premiere_bridge_operations VALUES (?,?,?,?)",
+                           [(35, 'saved', 'snapshot', json.dumps(receipt)),
+                            (36, 'saved', 'command', '{}'), (37, 'error', 'snapshot', '{}')])
+        result = search.collect(self.root)
+        self.assertEqual(result['managed_bins']['tag'], dict(
+            bins=1, exact=0, expected=1, matched=0, missing=1, unexpected=1, unavailable=0))
+        self.assertNotIn(TAG, json.dumps(result))
+
+    def test_alias_editor_copy_and_other_project_do_not_trigger_repair(self):
+        receipt = self._managed('a', extra=f'''
+          <SmartBinProjectItem ObjectUID="legacy"><QueryDefinition ObjectRef="43"/></SmartBinProjectItem>
+          <ClipProjectItem ObjectUID="copy"><FieldLabAssetId>asset</FieldLabAssetId>
+            <FieldLabProjectId>unrelated</FieldLabProjectId><FieldLabTagIds>{TOKEN}</FieldLabTagIds>
+          </ClipProjectItem>
+          <ClipProjectItem ObjectUID="retained"><FieldLabAssetId>alias</FieldLabAssetId>
+            <FieldLabProjectId>paired</FieldLabProjectId><FieldLabTagIds>{TOKEN}</FieldLabTagIds>
+          </ClipProjectItem>''')
+        result = search.inspect_saved(self.path, {}, receipt)
+        self.assertEqual(result['saved_bins']['tag']['missing'], 5)
+        self.assertEqual(result['managed_bins']['tag'], dict(
+            bins=1, exact=1, expected=1, matched=1, missing=0, unexpected=0, unavailable=0))
+
+    def test_changed_fields_queries_and_ambiguous_masters_are_unavailable(self):
+        for kwargs in [dict(query='<IsEnabled>false</IsEnabled>'), dict(query='<Operator>1</Operator>'),
+                       dict(tag=''), dict(extra='''<ClipProjectItem ObjectUID="duplicate">
+                         <FieldLabAssetId>asset</FieldLabAssetId>
+                         <FieldLabProjectId>paired</FieldLabProjectId></ClipProjectItem>''')]:
+            with self.subTest(kwargs=kwargs):
+                receipt = self._managed(member='a', **kwargs)
+                result = search.inspect_saved(self.path, {}, receipt)['managed_bins']['tag']
+                self.assertEqual((result['unavailable'], result['missing'], result['unexpected']), (1, 0, 0))
+
+    def test_last_assignment_moves_but_old_bin_still_shows_clip(self):
+        from ditnotes.premiere_search_monitor import _verdict
+        for kind, field, layout, key, collection in [
+            ('tag', 'FieldLabTagIds', 'tag_layout', 'tags', 'bins'),
+            ('person', 'FieldLabPersonIds', 'people_layout', 'people', 'person_bins'),
+        ]:
+            def token(identity):
+                return 'FL'+kind.upper()+'_'+identity.encode('utf-16-be').hex()+'_END'
+
+            def bin_row(identity):
+                return {kind+'_id': identity, 'native_id': identity}
+
+            receipt = dict(project_id='paired', readback={
+                'assets': [{'asset_id': 'asset', key: [dict(id='A')]}],
+                collection: [bin_row('A')],
+                layout: {key: [bin_row(i) for i in ('A', 'B', 'edited', 'deleted')]},
+            })
+            for old_member in (True, False):
+                with self.subTest(kind=kind, old_member=old_member):
+                    xml = f'''<PremiereData>
+                      <ClipProjectItem ObjectUID="clip"><FieldLabAssetId>asset</FieldLabAssetId>
+                        <FieldLabProjectId>paired</FieldLabProjectId><{field}>{token("A")}</{field}>
+                      </ClipProjectItem>'''
+                    for identity in ('A', 'B', 'edited'):
+                        item = '<Item ObjectURef="clip"/>' if identity != 'B' or old_member else ''
+                        operand = token(identity) if identity != 'edited' else token('A')
+                        xml += f'''<SmartBinProjectItem ObjectUID="{identity}">
+                          <QueryDefinition ObjectRef="{identity}"/><Items>{item}</Items></SmartBinProjectItem>
+                          <QueryDefinition ObjectID="{identity}"><Operand>{operand}</Operand></QueryDefinition>'''
+                    self.path.write_bytes(gzip.compress((xml+'</PremiereData>').encode()))
+                    report = search.inspect_saved(self.path, {}, receipt)
+                    self.assertEqual(report['managed_bins'][kind], dict(
+                        bins=2, exact=2-int(old_member), expected=1, matched=1, missing=0,
+                        unexpected=int(old_member), unavailable=0))
+                    self.assertEqual(_verdict(report), 'stale' if old_member else 'current')
+
+    def test_legacy_receipt_keeps_whole_file_evidence(self):
+        receipt = self._managed()
+        receipt['readback']['bins'] = [dict(name='PRIVATE')]
+        result = search.inspect_saved(self.path, {}, receipt)
+        self.assertNotIn('managed_bins', result)
+        self.assertTrue(result['managed_unavailable'])
+        self.assertEqual(result['saved_bins']['tag']['missing'], 1)
+        self.assertNotIn('PRIVATE', json.dumps(result))
+
     def test_partial_export_and_recovery(self):
         self.assertEqual(search.collect(self.root)['state'], 'project_unavailable')
         self.path.write_bytes(b'broken')

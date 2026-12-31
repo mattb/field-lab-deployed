@@ -226,7 +226,7 @@ class _ProjectServer(ThreadingHTTPServer):
             self.metadata=primary_context(self.shoot_library,self.primary_id,self).metadata
             from .premiere_audio import inventory_provider
             provider = inventory_provider(self.catalog.inventory, library, primary)
-            self.premiere_worker=VerifiedPremiereWorker(self.project, provider).start()
+            self.premiere_worker=VerifiedPremiereWorker(self.project, provider).start(search_runtime=self.tool_root/'runtime')
         else:
             self.metadata=MetadataAPI(self)
             if self.check_project:
@@ -236,8 +236,8 @@ class _ProjectServer(ThreadingHTTPServer):
                         try:check()
                         except RuntimeError:return
                         return super().tick()
-                self.premiere_worker=MountedPremiereWorker(self.project,self.catalog.inventory,allow_unmounted=True).start()
-            elif not offline_bootstrap:self.premiere_worker=PremiereJournalWorker(self.project,self.catalog.inventory).start()
+                self.premiere_worker=MountedPremiereWorker(self.project,self.catalog.inventory,allow_unmounted=True).start(search_runtime=self.tool_root/'runtime')
+            elif not offline_bootstrap:self.premiere_worker=PremiereJournalWorker(self.project,self.catalog.inventory).start(search_runtime=self.tool_root/'runtime')
         if self.shoot_library:
             self.shoot_library.refresh()
             if offline_bootstrap:

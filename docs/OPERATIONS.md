@@ -227,3 +227,11 @@ The shoot library keeps derived metadata, indices and still previews on the lapt
 For a local shoot, select the mounted Data volume at `/System/Volumes/Data` and a relative destination such as `Users/your-account/Movies/Shoot/Ingests`. Use the actual account name. Open the same folder in Finder under Movies. Field Lab recognizes both spellings of this location. Check the destination shown in OffShoot before a transfer. A second folder on this Mac does not provide a separate backup.
 
 The doctor command reports software readiness separately. Overall readiness requires a configured, accessible ingest folder. Test a real transfer and a fresh Premiere save separately.
+
+## Repair Premiere search
+
+Open **Field Lab Library** on the Desktop and check the Premiere status at top right. If it offers **Repair Premiere search**, choose it when you can take a break from editing. Save your work and quit Premiere with ⌘Q. Leave the Library open and the project drive connected.
+
+Field Lab checks the latest save again. If it still needs repair, Field Lab makes a dated backup beside the project and moves only that project's Adobe search cache into a separate folder under `~/Library/Application Support/Field Lab/Search Repairs`. Allow space for the backup and a fresh index. Leave other projects and caches alone.
+
+When the Library asks, reopen the same project in Premiere. Give Premiere time to rebuild search. Press ⌘S when prompted. The Library checks the saved results. If it can't confirm them, choose **Export diagnostics**. Keep working in the original project. The backup is for recovery only.

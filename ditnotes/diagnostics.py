@@ -739,6 +739,8 @@ class Diagnostics:
         report['premiere_panel_activity'] = panel_activity(server.project)
         from .premiere_search_diagnostics import collect
         report["premiere_search"] = collect(server.project)
+        if getattr(worker, 'search', None):
+            report["premiere_search"]["monitor"] = worker.search.diagnostics()
         previews = getattr(worker,'osmo_previews',None)
         if previews:
             report['premiere_worker']['osmo'] = osmo_summary(getattr(previews,'status',None))

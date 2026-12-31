@@ -2137,7 +2137,7 @@ test('reopen 1000 masters with only 118/585 Tags and 0/186 People in the index, 
  clips[315].metadata=JSON.stringify({...JSON.parse(clips[315].metadata),EditorComment:'Keep this cut'});
  const before=clips.map(c=>JSON.parse(c.metadata));
  // Saved project metadata is correct, but native Search Bins only show
- // the first card's tags. A committed field notification updates the index.
+ // the first card's tags. Leave them in place until native index recovery.
  const bins=f.all.filter(item=>item.query);
  const indexed=new Map(clips.map((c,i)=>[c,new Set(i<59?['FieldLabTagIds']:[])]));
  for(const bin of bins){
@@ -2157,11 +2157,14 @@ test('reopen 1000 masters with only 118/585 Tags and 0/186 People in the index, 
   const result=await nativeAdapter(f.ppro,{XMPMeta}).apply({...f.e,revision,operation_id:'repair-'+revision,base_readback:base});
   assert.equal(result.status,'saved');
   base=result.readback;
-  assert.equal(base.bin_membership.tag.matched,585);
-  assert.equal(base.bin_membership.person.matched,186);
-  assert.deepEqual([...touched].map(c=>Number(c.getId())).sort((a,b)=>a-b),
-   revision===2?Array.from({length:427},(_,i)=>i+59):[]);
-  touched.clear();
+  assert.equal(touched.size,0);
+  assert.equal(base.bin_membership.tag.matched,revision===2?118:585);
+  assert.equal(base.bin_membership.person.matched,revision===2?0:186);
+  if(revision===2){
+   assert.equal(base.search_repair.refreshed,0);
+   // Model the separate, editor-requested index rebuild before reopening.
+   for(const fields of indexed.values())for(const key of ['FieldLabTagIds','FieldLabPersonIds'])fields.add(key);
+  }
   assert.deepEqual(f.all.filter(item=>item.query),bins);
   assert.equal(f.clips.length,1000);
   for(const bin of bins)assert.deepEqual((await bin.getItems()).map(c=>Number(c.getId())),assignments.get(bin.query));
@@ -2484,4 +2487,43 @@ test('deleting a Premiere-authored transcript before or after late Library deliv
    assert.equal(JSON.parse(clip.metadata).FieldLabNotes,'Later note '+revision);
   }
  }
+});
+
+test('a reassignment persists the observed member rather than the previous same-size result',async()=>{
+ const f=shoot(2),tag={id:'snow',name:'Snow'};
+ f.e.projection_version=5;
+ const [a,b]=f.e.assets;
+ a.tags=[tag];b.tags=[];
+ const initial=await f.adapter.apply(f.e);
+ const [one,two]=f.clips;
+ one.getId=()=> 'one';two.getId=()=> 'two';
+ const bin=f.all.find(i=>i.query===token(tag.id));
+ let indexed=one,persisted=one;
+ bin.getItems=async()=>{indexed=two;return [indexed];};
+ f.project.save=async()=>{persisted=indexed;return true;};
+ a.tags=[];b.tags=[tag];
+ const updated=await f.adapter.apply({...f.e,operation_id:'switch',revision:2,base_readback:initial.readback});
+ assert.equal(updated.readback.bin_membership.tag.matched,1);
+ assert.equal(persisted.getId(),'two');
+});
+
+test('a separate unreadable bin cannot prevent saving a reassignment that settles during save',async()=>{
+ const f=shoot(3),snow={id:'snow',name:'Snow'},other={id:'other',name:'Other'};
+ f.e.projection_version=5;
+ const [a,b,c]=f.e.assets;
+ a.tags=[snow];c.tags=[other];
+ const initial=await f.adapter.apply(f.e);
+ const [one,two,three]=f.clips;
+ one.getId=()=> 'one';two.getId=()=> 'two';three.getId=()=> 'three';
+ let indexed=one,persisted=one;
+ f.all.find(i=>i.query===token(snow.id)).getItems=async()=>[indexed];
+ f.all.find(i=>i.query===token(other.id)).getItems=async()=>{throw Error('unavailable');};
+ // Save serializes the old result before Premiere makes the new one visible.
+ f.project.save=async()=>{persisted=indexed;indexed=two;return true;};
+ a.tags=[];b.tags=[snow];
+ const updated=await f.adapter.apply({...f.e,operation_id:'late-switch',revision:2,base_readback:initial.readback});
+ assert.equal(updated.status,'saved');
+ assert.equal(updated.readback.bin_membership.tag.matched,1);
+ assert.equal(updated.readback.bin_membership.tag.unavailable,1);
+ assert.equal(persisted.getId(),'two');
 });

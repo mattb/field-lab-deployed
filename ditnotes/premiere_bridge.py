@@ -1630,6 +1630,7 @@ class PremiereJournalWorker:
         self.next_check_at = None
         self._source_signature = None
         self._receipt_signature = object()
+        self.search = None
 
     @staticmethod
     def _file_signature(path):
@@ -1666,12 +1667,18 @@ class PremiereJournalWorker:
         if not (self.bridge.notes / 'project.sqlite3').is_file():
             return
         with self.bridge._store() as store:
-            if not self.bridge._config(store) or self.stop.is_set():
+            config = self.bridge._config(store)
+            if not config or self.stop.is_set():
                 return
+            if self.search:
+                revision = store.db.execute("""SELECT max(revision) FROM premiere_bridge_operations
+                    WHERE status='saved' AND operation_kind='snapshot'""").fetchone()[0]
             versions = dict(store.db.execute("SELECT key,value FROM premiere_bridge_meta"))
             abandoned = store.db.execute('''SELECT operation_id FROM premiere_bridge_operations
                 WHERE operation_kind='relink' AND status IN ('queued','error','conflict')
                 AND created_at<? LIMIT 1''',(time.time()-RELINK_TIMEOUT-30,)).fetchone()
+        if self.search:
+            self.search.observe(Path(config['native_project_path']), revision)
         if abandoned:
             self.bridge.cancel(abandoned[0], 'Cleanup interrupted. Check Duplicates to retry.')
         if versions.get('published') != versions['generation']:
@@ -1718,15 +1725,20 @@ class PremiereJournalWorker:
             self.next_check_at = self.last_checked_at + self.interval
             self.stop.wait(self.interval)
 
-    def start(self):
+    def start(self, *, search_runtime=None):
         if self.thread is not None:
             return self
+        if search_runtime is not None:
+            from .premiere_search_monitor import SearchMonitor
+            self.search = SearchMonitor(self.bridge.project, search_runtime)
         self.thread = threading.Thread(target=self._loop, name='premiere-journal', daemon=True)
         self.thread.start()
         return self
 
     def close(self, timeout=3.0):
         self.stop.set()
+        if self.search:
+            self.search.close()
         if self.thread:
             self.thread.join(timeout=max(0, float(timeout)))
 

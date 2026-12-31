@@ -60,6 +60,39 @@ function failedImports(summary){
  return (summary?.skipped_assets||[]).filter(row=>row.reason==='import');
 }
 
+// Only a saved-project check can request repair. A panel receipt can describe
+// an earlier save, including after a successful rebuild without a new sync.
+const searchSteps={
+ stale:{title:'Premiere search is out of date',next:'Open to repair search',
+  message:'Some People or Tag bins don’t match the saved clips. Field Lab will back up your project after you quit Premiere.'},
+ waiting_for_quit:{title:'Premiere search',next:'Save your work and quit Premiere',active:true,
+  message:'Save your work and quit Premiere (⌘Q). Keep the Library open. We’ll let you know when to reopen your project.'},
+ preparing:{title:'Preparing Premiere search repair…',next:'Keep Premiere closed',active:true,
+  message:'Keep Premiere closed while Field Lab backs up the project and prepares the repair.'},
+ reopen:{title:'Ready to rebuild Premiere search',next:'Reopen the project in Premiere',active:true,
+  message:'Reopen this project in Premiere. Keep it open while search rebuilds. We’ll let you know when to save.'},
+ rebuilding:{title:'Rebuilding Premiere search…',next:'Keep the project open',active:true,
+  message:'Keep the project open in Premiere. You can browse the Library while you wait.'},
+ save:{title:'Premiere search',next:'Save the project in Premiere',active:true,
+  message:'In Premiere, choose File → Save (⌘S). Field Lab will check the saved bins.'},
+ verifying:{title:'Checking saved Premiere bins…',next:'',active:true,
+  message:'Field Lab is checking the saved People and Tag bins. You can keep working.'},
+ repaired:{title:'Premiere search is up to date',next:'',
+  message:'The saved People and Tag bins match the clip details.'},
+ failed:{title:'Premiere search repair paused',next:'Choose Export diagnostics',
+  message:'Field Lab couldn’t prepare the repair. Choose Export diagnostics to share the details.'},
+ incomplete:{title:'Premiere search is still out of date',next:'Choose Export diagnostics',
+  message:'Some bins still don’t match the saved clips. Choose Export diagnostics to share the details.'}
+};
+
+export function searchStep(state){
+ const key=state?.search?.state;
+ if(!state?.paired||!Object.hasOwn(searchSteps,key)||/^Reconnect the footage drive/.test(state.journal?.error))return null;
+ const step=searchSteps[key];
+ if(!step.active&&(state.pending?.length||['applied','error','conflict'].includes(state.state)))return null;
+ return step;
+}
+
 export function premiereStatus(state,error){
  const summary=state?.snapshot_summary;
  const savedAt=Math.max(state?.last_saved_at||0,summary?.saved_at||0,summary?.imports_saved_at||0)||null;
@@ -68,6 +101,9 @@ export function premiereStatus(state,error){
  if(!state.paired)return {title:'Premiere not connected',next:''};
  const count=state.pending?.length||0;
  const normal=(title,next='')=>({title,next,attention:false,savedAt});
+ const step=searchStep(state);
+ if(step&&(step.active||(!failedImports(summary).length&&!state.journal?.error)))
+  return {title:step.title,next:step.next,attention:!!step.next&&!['preparing','rebuilding'].includes(state.search.state),savedAt};
  if(unchangedConflict(state))return {title:'Premiere · no clips updated',next:'Open to review and retry',attention:true,savedAt};
  if(['error','conflict'].includes(state.state))return {title:'Premiere sync paused',
   next:state.state==='error'?'Open for steps to retry':'Sync paused until reviewed',attention:true,savedAt};

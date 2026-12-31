@@ -1,5 +1,5 @@
 'use strict';
-const BUILD_ID='native-97d54cca1d40';
+const BUILD_ID='native-852b33709a96';
 // Deterministic native adapter. Source descriptions and transcripts are data.
 const NS='http://ns.adobe.com/premierePrivateProjectMetaData/1.0/';
 // Custom schema fields use their exact registered name; Column.* is for built-ins.
@@ -267,6 +267,7 @@ function nativeAdapter(ppro,xmp,ownershipStore){
       await rename(target,item,await freeName(target,entry.name,kind));
     }else{
      item=await ensureBin(project,target,await freeName(target,entry.name,kind),token(entry.id,kind));
+     check.created=true;
      ids.delete(target);
     }
     const row={[idKey]:entry.id,name:item.name,native_id:nativeId(item)};
@@ -578,7 +579,8 @@ function nativeAdapter(ppro,xmp,ownershipStore){
    if(parent){parent.children.push(bin);bins.push(bin);}
    // The inventory pass reads the standard Media subtree itself.
    if(!all&&name==='Media'&&parent?.name==='Field Lab'&&!parent.parent?.parent)return bin;
-   const items=await folder.getItems();
+   // During reopen a Search Bin may include null placeholders.
+   const items=(await folder.getItems()).filter(Boolean);
    bin.searchRoots=items.some(i=>searchRoot(i)&&castFolder(i));
    const managedShape=name==='Field Lab'||items.some(i=>i.name==='Media'&&castFolder(i));
    // A renamed root can list its search bins before its physical sources.
@@ -1353,19 +1355,45 @@ function nativeAdapter(ppro,xmp,ownershipStore){
   report.synced_takes=results;
   if(deferred.length)report.deferred_takes=deferred;
  }
- await progress('save');
- await checkpoint(true);
- if(!await project.save())return {status:'applied',message:'Applied in Premiere; project save did not complete',readback:report};
+ // Imported media already has its own early save. Premiere can index a
+ // membership change between save() and the receipt. Observe it before
+ // committing, then check the live result again. Never schedule a delayed
+ // save outside this operation (it could include later editorial work).
+ async function saveSnapshot(){
+  await progress('save');
+  await checkpoint(true);
+  return project.save();
+ }
+ const observe=async()=>checkSearchBins(report,mapped,tagCheck,personCheck);
+ const settled=()=>Object.values(report.bin_membership).every(
+   c=>!c.missing&&!c.unexpected&&!c.unavailable);
+ async function settleAndSave(changed){
+  let late=false;
+  if(changed){
+   await checkpoint(true);
+   await observe();
+   late=!settled();
+  }
+  if(!await saveSnapshot())return null;
+  if(!independent)return new Map();
+  const missing=await observe();
+  // Some builds only publish new results as save completes.
+  if(late&&!await saveSnapshot())return null;
+  return missing;
+ }
+ const missing=await settleAndSave(independent&&(changedSearch.size>0||tagCheck.created||personCheck.created));
+ if(!missing)return {status:'applied',message:'Applied in Premiere; project save did not complete',readback:report};
  if(independent){
   report.search_refresh=true;
-  const missing=await checkSearchBins(report,mapped,tagCheck,personCheck);
   // Premiere can persist private fields without refreshing its search index.
   // Notify it once per affected master, using only already verified values.
   const repair={attempted:0,refreshed:0,failed:0,tag_before:report.bin_membership.tag.matched,
    person_before:report.bin_membership.person.matched};
   if(missing.size)report.search_repair=repair;
   let visited=0;
-  for(const [id,kinds] of missing){
+  // A large group of stale results calls for index recovery. Rewriting
+  // hundreds of already correct fields did not restore the field project.
+  if(missing.size<=8)for(const [id,kinds] of missing){
    const row=searchable.get(id);
    if(!row||(!e.retry_imports&&e.base_readback?.search_refresh&&!changedSearch.has(id)&&
     Object.values(e.base_readback.bin_membership||{}).some(c=>c.missing||c.unexpected)))continue;
@@ -1391,12 +1419,8 @@ function nativeAdapter(ppro,xmp,ownershipStore){
    }
   }
   repair.failed=repair.attempted-repair.refreshed;
-  if(repair.refreshed){
-   await progress('save');
-   await checkpoint(true);
-   if(!await project.save())return {status:'applied',message:'Save the project in Premiere to finish updating search.',readback:report};
-   await checkSearchBins(report,mapped,tagCheck,personCheck);
-  }
+  if(repair.refreshed&&!await settleAndSave(true))
+   return {status:'applied',message:'Save the project in Premiere to finish updating search.',readback:report};
  }
  return {status:'saved',readback:report};
  }

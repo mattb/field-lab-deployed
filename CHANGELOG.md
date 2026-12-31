@@ -2,6 +2,14 @@
 
 Read the entries after the installed version through the selected target before updating. Version boundaries below were checked against Git commits, remote tag targets and published GitHub release metadata; dates for published releases use America/Los_Angeles. A withdrawn draft is not an install target. Detailed historical documents may describe development evidence rather than recipient-machine acceptance.
 
+## v0.1.0-alpha.36 — 2026-12-31
+
+[Release notes](docs/RELEASE-v0.1.0-alpha.36.md) · [Changes since alpha.35](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.35...v0.1.0-alpha.36)
+
+- Panel 0.1.23 checks changed People and Tag Search Bins before saving and avoids rewriting hundreds of clips for a stale search index.
+- The Library checks the saved project in the background and offers [Repair Premiere search](docs/OPERATIONS.md#repair-premiere-search) when needed. A requested rebuild keeps a project backup and sets aside this project's search data.
+- Update existing panels, keep the pairing and reload the Library. No new models, database migration or media scan from alpha.35. Software rollback leaves Premiere saves and backups intact.
+
 ## v0.1.0-alpha.35 — 2026-12-30
 
 [Release notes](docs/RELEASE-v0.1.0-alpha.35.md) · [Changes since alpha.34](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.34...v0.1.0-alpha.35)

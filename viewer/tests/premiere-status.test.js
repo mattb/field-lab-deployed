@@ -165,3 +165,28 @@ test('missed imports remain visible across commands until retry succeeds',()=>{
  assert.equal(premiereStatus(saved).attention,false);
  assert.match(updateFeedback(saved,{revision:6,previous:5}),/saved the update/);
 });
+
+test('search repair stays quiet unless needed, guides the editor and never infers success from a receipt',()=>{
+ const base={paired:true,state:'saved',snapshot_summary:{clips:900,saved_at:18,bin_membership:{
+  person:{matched:0,expected:186,missing:186}
+ }}};
+ const check=(state,extra={},error='')=>premiereStatus({...base,search:{state},...extra},error);
+ for(const state of ['idle','checking','current','unknown'])
+  assert.deepEqual(check(state),premiereStatus(base));
+ assert.match(check('stale').title,/search/i);
+ assert.match(check('stale').next,/repair/i);
+ assert.equal(check('stale').savedAt,18);
+ assert.match(check('waiting_for_quit').next,/quit/i);
+ assert.match(check('preparing').title,/preparing/i);
+ assert.match(check('reopen').next,/open/i);
+ assert.match(check('rebuilding').next,/keep the project open/i);
+ assert.match(check('save').next,/save/i);
+ assert.match(check('verifying').title,/checking saved/i);
+ assert.match(check('repaired').title,/up to date/i);
+ for(const state of ['failed','incomplete'])assert.match(check(state).next,/diagnostics/i);
+ assert.match(check('repaired',{},'offline').next,/Reconnecting/);
+ assert.match(check('stale',{pending:[{}]}).title,/pending/);
+ assert.match(check('repaired',{state:'conflict'}).title,/paused/);
+ assert.match(check('waiting_for_quit',{pending:[{}]}).next,/quit/i);
+ assert.match(check('reopen',{journal:{error:'Reconnect the footage drive.'}}).next,/Reconnect/);
+});

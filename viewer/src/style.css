@@ -37,3 +37,7 @@
 
 .premiere-controls .sync-details{margin-top:10px}
 .premiere-controls summary{cursor:pointer;padding:4px 0}
+.premiere-controls .search-repair{margin:8px 0 12px;padding:10px 12px;background:#f3f6f6;color:#222;font-size:13px;line-height:1.5}
+.premiere-controls .search-repair p{margin:0}
+.premiere-controls .search-repair button{margin:9px 0 0}
+.premiere-controls .search-repair .primary-button{color:#fff;background:#222;border-color:#222}

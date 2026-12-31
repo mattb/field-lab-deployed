@@ -23,6 +23,7 @@ def handle(handler, head=False):
         authorization = handler.headers.get('Authorization', '')
         token = authorization.removeprefix('Bearer ') if authorization.startswith('Bearer ') else None
         path = parsed.path.removeprefix('/api/premiere/')
+        search = getattr(getattr(handler.server, 'premiere_worker', None), 'search', None)
         if handler.command in ('GET', 'HEAD'):
             if path == 'status':
                 if authorization:
@@ -75,7 +76,13 @@ def handle(handler, head=False):
             value = json.loads(handler.rfile.read(length))
             if not isinstance(value, dict):
                 raise ValueError('Expected a JSON object')
-            if path == 'prepare':
+            if path == 'repair-search':
+                if search is None:
+                    raise ValueError('Open the Library for the paired project to repair search.')
+                if value not in ({}, {'cancel': True}):
+                    raise ValueError('Unexpected search repair options.')
+                result = search.request(cancel=bool(value))
+            elif path == 'prepare':
                 result = api.prepare(value['native_project_path'])
             elif path == 'retry-take':
                 if not isinstance(value.get('id'),str):
@@ -100,6 +107,8 @@ def handle(handler, head=False):
                 return True
         else:
             raise ValueError('Unsupported request method')
+        if search and isinstance(result, dict) and 'paired' in result:
+            result['search'] = search.status()
         handler._json(result, head)
     except PermissionError as error:
         handler._json({'error': str(error)}, head, 403)
