@@ -183,11 +183,15 @@ If interrupted, reconnect the drive and start Field Lab AI Progress. The next in
 
 Double-click **Field Lab Library** on the Desktop and choose **Export diagnostics** in the header. If possible, do this while the problem is happening. Send the downloaded JSON to support with the time and what you clicked. If the Library won’t open, take a photo of **Field Lab AI Progress** and include the time.
 
-The report covers the current session and brief summaries of up to three earlier sessions. It includes save outcomes, indexing progress, audio matches, duplicate counts and cleanup outcomes, Osmo previews, Premiere sync, storage and software versions. It leaves out footage, paths, names, note text, transcripts and credentials. The file stays on your laptop until you share it.
+The report covers the current session and brief summaries of up to three earlier sessions. It includes save outcomes, indexing progress, audio matches, duplicate counts and cleanup outcomes, Osmo previews, Premiere sync, storage and software versions. It may include clip filenames and timing corrections. It leaves out footage, note text, transcripts and credentials. The file stays on your laptop until you share it.
 
 If Premiere paused while creating a bin, open the paired project and updated Field Lab panel in Premiere. In the Library choose **Premiere → Retry sync** and look for **Last save confirmed**. Keep the existing project and card contents intact.
 
-For Premiere sync issues, export while the Field Lab panel is open. The report can include the expected and observed Premiere project IDs, whether the path matched, the number of matching clips, retry count and recovery decision. You can leave the project paired while support checks these details.
+For missing People or Tags in Premiere, leave the project drive connected and choose **Export diagnostics**. Premiere can be closed. The Library checks the last saved project without opening Premiere, saving edits or changing the cache. If a check can’t finish, the rest of the report still downloads.
+
+For support, compare `premiere_search.panel_snapshot` (the last recorded panel check of managed assignments) with `saved_bins` (all matching project items per saved Field Lab query, including repeated queries and aliases). Their totals can differ. Check missing and unexpected members in each scope and use `panel_missing_sample` to trace specific misses. Unresolved examples lack a unique clip or query. The cache samples record file size and modification times at Premiere 27’s observed default location during this read. A quiet or absent file alone cannot establish a failed index. Unsaved changes and current live bin contents are outside this check.
+
+For issues during sync, export while the Field Lab panel is open if possible. The report can include the expected and observed Premiere project IDs, whether the path matched, the number of matching clips, retry count and recovery decision. You can leave the project paired while support checks these details.
 
 ## Interrupted work and recovery
 

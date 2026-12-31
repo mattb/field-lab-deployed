@@ -2,6 +2,13 @@
 
 Read the entries after the installed version through the selected target before updating. Version boundaries below were checked against Git commits, remote tag targets and published GitHub release metadata; dates for published releases use America/Los_Angeles. A withdrawn draft is not an install target. Detailed historical documents may describe development evidence rather than recipient-machine acceptance.
 
+## v0.1.0-alpha.35 — 2026-12-30
+
+[Release notes](docs/RELEASE-v0.1.0-alpha.35.md) · [Changes since alpha.34](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.34...v0.1.0-alpha.35)
+
+- [Export diagnostics](docs/OPERATIONS.md#export-diagnostics) checks the paired Premiere project’s saved People and Tag bins offline. It includes the last recorded panel counts and observations of the local metadata cache. No Premiere launch, panel change, sync or media scan required.
+- From alpha.34 keep panel 0.1.22. Older installations follow the [update guide](docs/UPDATE.md). No model downloads, database changes or reindex. Rolling back removes this diagnostic section. Tested locally on saved Premiere 27 project copies. Field laptop cache behavior remains unverified.
+
 ## v0.1.0-alpha.34 — 2026-12-30
 
 [Release notes](docs/RELEASE-v0.1.0-alpha.34.md) · [Changes since alpha.33](https://github.com/mattb/field-lab-deployed/compare/v0.1.0-alpha.33...v0.1.0-alpha.34)
